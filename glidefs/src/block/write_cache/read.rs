@@ -303,10 +303,14 @@ impl WriteCache<Active> {
         // Box to keep the parent future small — locate_block /
         // fetch_coalesced have deep async call trees that inflate the
         // state machine.
-        Box::pin(self.resolve_read_plan_cold(
+        let cold = || self.resolve_read_plan_cold(
             offset, len, start_chunk, end_chunk, clean_cache,
             pack_index_cache, volume_manifest, content_store, metrics,
-        )).await
+        );
+        match Box::pin(cold()).await {
+            Err(e) if e.is_damaged_block() => Box::pin(cold()).await,
+            plan => plan,
+        }
     }
 
     /// Cold path for resolve_read_plan: locate blocks and fetch from S3.
@@ -442,11 +446,32 @@ impl WriteCache<Active> {
 
     /// Read via VolumeManifest → PackIndexCache → clean_cache → S3.
     ///
+    /// A block that fails its hash has dropped its pack's cached index (`fetch_with_window`): the read is made once more, index and all, then
+    /// fails.
+    ///
     /// Chunks are resolved concurrently — a multi-block read that spans multiple
     /// chunks fetches them in parallel.
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip(self, clean_cache, pack_index_cache, volume_manifest, content_store, metrics), fields(offset = offset, len = len))]
     pub async fn read(
+        &self,
+        offset: u64,
+        len: usize,
+        clean_cache: &dyn BlockCache,
+        pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
+        volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
+        content_store: &ContentStore,
+        metrics: &super::super::metrics::ExportMetrics,
+    ) -> Result<Bytes, CacheError> {
+        let once = || self.read_once(offset, len, clean_cache, pack_index_cache, volume_manifest, content_store, metrics);
+        match once().await {
+            Err(e) if e.is_damaged_block() => once().await,
+            read => read,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_once(
         &self,
         offset: u64,
         len: usize,
@@ -501,13 +526,14 @@ impl WriteCache<Active> {
             #[allow(clippy::cast_possible_truncation)]
             let start_block_idx = start_block as usize; // usize >= u64 on 64-bit systems
             let block_data = self
-                .resolve_block(
+                .resolve_block_once(
                     start_block_idx,
                     clean_cache,
                     pack_index_cache,
                     volume_manifest,
                     content_store,
                     Some(metrics),
+                    self.inner.readahead_window_bytes.load(Ordering::Relaxed),
                 )
                 .await?;
             let block_start_byte = start_block * block_size;
@@ -885,6 +911,24 @@ impl WriteCache<Active> {
         metrics: Option<&super::super::metrics::ExportMetrics>,
         window: u32,
     ) -> Result<Bytes, CacheError> {
+        let once = || self.resolve_block_once(block_index, clean_cache, pack_index_cache, volume_manifest, content_store, metrics, window);
+        match once().await {
+            Err(e) if e.is_damaged_block() => once().await,
+            block => block,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_block_once(
+        &self,
+        block_index: usize,
+        clean_cache: &dyn BlockCache,
+        pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
+        volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
+        content_store: &ContentStore,
+        metrics: Option<&super::super::metrics::ExportMetrics>,
+        window: u32,
+    ) -> Result<Bytes, CacheError> {
         let location = self
             .locate_block(
                 block_index,
@@ -1048,8 +1092,17 @@ impl WriteCache<Active> {
         }
 
         if !leftover.is_empty() {
-            let fetched =
-                Self::fetch_coalesced(&leftover, content_store, clean_cache, metrics).await?;
+            let fetched = Self::fetch_coalesced(&leftover, content_store, clean_cache, metrics)
+                .await
+                .inspect_err(|e| {
+                    if e.is_damaged_block() {
+                        crate::block::pack::DAMAGED_BLOCK.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(error = %e, packs = ?leftover.iter().map(|l| l.1.to_string()).collect::<Vec<_>>(), "a stored block is damaged");
+                        for l in &leftover {
+                            pack_index_cache.remove(l.1);
+                        }
+                    }
+                })?;
             for (i, data) in fetched {
                 out.insert(i, data);
             }
@@ -1221,6 +1274,9 @@ impl WriteCache<Active> {
                 for (idx, expected_hash, offset, comp_len) in blocks {
                     let local_start = (offset - range_start) as usize;
                     let local_end = local_start + comp_len as usize;
+                    if local_end > coalesced.len() {
+                        return Err(CacheError::DecompressFailed(format!("pack {pack_id}: short reply for the block at {offset}")));
+                    }
                     let compressed = coalesced.slice(local_start..local_end);
 
                     let decompressed = decompress_block(&compressed)

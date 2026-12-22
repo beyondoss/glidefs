@@ -13,7 +13,7 @@
 //! Mutations (each must go red in Verus and in the named production test):
 //! * `mut_cid_no_domain`: the domain ignores the version; Verus red on `thm_cids_of_different_format_versions_never_collide`;
 //!   `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version`.
-//! * `mut_pack_trailer_diverges`: the trailer's reserved bytes are not zero; Verus red on `trailer`'s `ensures`;
+//! * `mut_pack_trailer_diverges`: the trailer names another format version; Verus red on `trailer`'s `ensures`;
 //!   `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object`.
 
 use vstd::prelude::*;
@@ -25,7 +25,7 @@ pub const MAGIC: [u8; 4] = [0x47, 0x4C, 0x50, 0x4B];
 /// The trailer magic (`GLIX`).
 pub const TRAILER_MAGIC: [u8; 4] = [0x47, 0x4C, 0x49, 0x58];
 /// The format version this build writes.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 pub open spec fn le16(x: u16) -> Seq<u8> {
     seq![(x % 256) as u8, (x / 256) as u8]
@@ -132,17 +132,17 @@ pub fn entry(hash: &[u8; 16], chunk_offset: u32, offset: u32, comp_length: u32) 
     ]
 }
 
-/// The 8-byte trailer: block count, 2 reserved zero bytes, the trailer magic.
+/// The 8-byte trailer: block count, format version, the trailer magic. A suffix read never sees the header, so the trailer says the version.
 pub open spec fn trailer_spec(block_count: u16) -> Seq<u8> {
-    le16(block_count) + seq![0u8, 0u8] + trailer_magic_spec()
+    le16(block_count) + le16(VERSION) + trailer_magic_spec()
 }
 
 pub fn trailer(block_count: u16) -> (t: [u8; 8])
     ensures
         t@ == trailer_spec(block_count),
 {
-    let reserved: u8 = if cfg!(feature = "mut_pack_trailer_diverges") { 1 } else { 0 };
-    [(block_count % 256) as u8, (block_count / 256) as u8, reserved, reserved, 0x47, 0x4C, 0x49, 0x58]
+    let version: u16 = if cfg!(feature = "mut_pack_trailer_diverges") { 1 } else { VERSION };
+    [(block_count % 256) as u8, (block_count / 256) as u8, (version % 256) as u8, (version / 256) as u8, 0x47, 0x4C, 0x49, 0x58]
 }
 
 } // verus!
