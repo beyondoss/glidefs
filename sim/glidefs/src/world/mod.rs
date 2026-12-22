@@ -43,7 +43,7 @@ struct Line {
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
-    let world = Arc::new(World::start(plan.seed, plan.nodes));
+    let world = Arc::new(World::start(plan.seed, plan.nodes, plan.setup.unfenced));
     lanes::run(&world, &plan.steps);
     world.settle(plan);
     world.history.events()
@@ -51,7 +51,7 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
 
 impl World {
     /// Nodes that are up, one cloud between them and a caller that knows of no volume. Once per simulation.
-    fn start(seed: u64, nodes: NodeId) -> World {
+    fn start(seed: u64, nodes: NodeId, unfenced: bool) -> World {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
@@ -68,7 +68,7 @@ impl World {
             n.start();
             assert!(n.wait_up(DEADLINE), "a healthy node starts");
         }
-        World { history, cloud, collector, nodes, lines, healers: Mutex::default(), control: control::Control::new() }
+        World { history, cloud, collector, nodes, lines, healers: Mutex::default(), control: control::Control::new(unfenced) }
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {

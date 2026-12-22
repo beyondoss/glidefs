@@ -488,7 +488,10 @@ pub fn plan(seed: u64) -> Plan {
         g.now += if g.chance(1) { 30_000 + g.below(90_000) } else { g.below(20) };
     }
     g.steps.truncate(150);
-    Plan { seed, nodes, setup: Setup::default(), steps: g.steps }
+    // Half of the stories with a handoff have no tokens, so that some of them take a volume over.
+    let handoff = g.steps.iter().any(|s| matches!(s.act, Act::Chaos(Fault::Handoff { .. })));
+    let setup = Setup { unfenced: handoff && g.chance(50), ..Setup::default() };
+    Plan { seed, nodes, setup, steps: g.steps }
 }
 
 #[cfg(test)]

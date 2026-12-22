@@ -46,6 +46,8 @@ const SNAPSHOT: Duration = Duration::from_secs(900);
 const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
 
 pub struct Control {
+    /// Claim no placement ([`plan::Setup::unfenced`]).
+    unfenced: bool,
     /// Locked only to read or write it: never around a call.
     state: Mutex<State>,
     /// Requests whose next reply is lost after the node has handled them.
@@ -202,8 +204,9 @@ fn code(status: u16, reply: &str) -> String {
 }
 
 impl Control {
-    pub fn new() -> Control {
+    pub fn new(unfenced: bool) -> Control {
         Control {
+            unfenced,
             state: Mutex::default(),
             #[cfg(test)]
             lose: Mutex::default(),
@@ -389,6 +392,9 @@ impl Control {
 
     /// The token of a new placement on `on`.
     fn claim(&self, run: &Run, on: NodeId) -> Token {
+        if self.unfenced {
+            return Token::default();
+        }
         let mut state = self.state();
         state.generation += 1;
         let generation = state.generation;

@@ -8,10 +8,14 @@ const PAGES: u32 = 4;
 
 /// The history of `steps` under `seed`: the events, and the bytes that said them.
 fn history(name: &str, seed: u64, steps: &[Value]) -> (Vec<Value>, Vec<u8>) {
+    history_with(name, seed, false, steps)
+}
+
+fn history_with(name: &str, seed: u64, unfenced: bool, steps: &[Value]) -> (Vec<Value>, Vec<u8>) {
     let steps: Vec<Value> = steps.iter().zip(1..).map(|(s, id)| json!({"id": id, "gap_ms": s[0], "act": s[1]})).collect();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let file = dir.join(format!("{name}-{seed}.json"));
-    std::fs::write(&file, json!({"seed": seed, "nodes": 1, "steps": steps}).to_string()).expect("a plan file");
+    std::fs::write(&file, json!({"seed": seed, "nodes": 1, "setup": {"heads": "Dynamo", "path": "Handler", "flush_blocks": null, "unfenced": unfenced}, "steps": steps}).to_string()).expect("a plan file");
     let out = Command::new(env!("CARGO_BIN_EXE_glidefs-sim"))
         .args(["replay", file.to_str().expect("a name"), "--events"])
         .current_dir(dir)
@@ -136,17 +140,20 @@ fn handoff() -> Value {
     json!({"Handoff": {"node": 0}})
 }
 
-/// Writes that no flush covers, the daemon restarted under them by `restart`, then a read of them, a write, a flush and a read of that.
-fn across_a_restart(name: &str, seed: u64, restart: &[Value]) -> Vec<Value> {
-    let mut steps = vec![create(), write(10_000)];
+/// Writes, the daemon restarted under them by `restart` at 30 s, then at 70 s a read of them, a write, a flush and a read of that. `fua` for a
+/// restart that promises only what the guest had made durable.
+fn across_a_restart(name: &str, seed: u64, unfenced: bool, fua: bool, restart: &[Value]) -> Vec<Value> {
+    let mut first = write(10_000);
+    first[1]["Guest"][1]["Write"]["fua"] = json!(fua);
+    let mut steps = vec![create(), first];
     steps.extend([read(60_000), write(10), flush(10), read(10)]);
     steps.extend(restart.iter().cloned());
-    history(name, seed, &steps).0
+    history_with(name, seed, unfenced, &steps).0
 }
 
 /// Every acknowledged byte is there afterwards, and the daemon serves on: the guest was asked nothing and told of no failure.
 fn serves_on(name: &str, h: &[Value]) {
-    assert_eq!(answer(h, 3).map(|a| a.0), Some(&written(2)), "{name}: a write no flush covered: {h:?}");
+    assert_eq!(answer(h, 3).map(|a| a.0), Some(&written(2)), "{name}: the write before the restart: {h:?}");
     assert_eq!(answer(h, 5).map(|a| a.0), Some(&json!("Ok")), "{name}: the flush: {h:?}");
     assert_eq!(answer(h, 6).map(|a| a.0), Some(&written(4)), "{name}: {h:?}");
 }
@@ -154,7 +161,7 @@ fn serves_on(name: &str, h: &[Value]) {
 #[test]
 fn a_handoff_keeps_every_acknowledged_write() {
     for seed in 1..=8 {
-        let h = across_a_restart("handoff", seed, &[chaos(30_000, handoff())]);
+        let h = across_a_restart("handoff", seed, true, false, &[chaos(30_000, handoff())]);
         assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "seed {seed}: {h:?}");
         serves_on("handoff", &h);
     }
@@ -167,7 +174,8 @@ fn writes_go_on_through_a_handoff() {
         steps.push(write(10_000));
         steps.extend((0..40).map(|_| write(5)));
         steps.extend([read(60_000), chaos(10_010, handoff())]);
-        let h = history("handoff-busy", seed, &steps).0;
+        let h = history_with("handoff-busy", seed, true, &steps).0;
+        assert_eq!(boots(&h), vec![1, 2], "seed {seed}: {h:?}");
         let last = (2..=42).rev().find(|&s| answer(&h, s).is_some_and(|a| a.0 == "Ok")).expect("an acknowledged write");
         let got = &answer(&h, 43).expect("a read").0["Pages"][0]["Written"];
         assert!(got.as_u64().expect("a page of a write") >= last, "seed {seed}: the last acknowledged write is {last}, found {got}: {h:?}");
@@ -179,7 +187,7 @@ fn a_successor_that_dies_leaves_the_daemon_serving() {
     let mut cut = 0;
     for seed in 1..=8 {
         let kill = chaos(20, json!({"KillSuccessor": {"node": 0}}));
-        let h = across_a_restart("successor-dies", seed, &[chaos(30_000, handoff()), kill]);
+        let h = across_a_restart("successor-dies", seed, true, false, &[chaos(30_000, handoff()), kill]);
         // Whether it died in time is the seed's: then the daemon never changed.
         if boots(&h) == vec![1] {
             cut += 1;
@@ -193,7 +201,7 @@ fn a_successor_that_dies_leaves_the_daemon_serving() {
 fn a_daemon_killed_during_its_handoff_restarts_on_its_disk() {
     for seed in 1..=8 {
         let kill = chaos(20, json!({"Kill": {"node": 0, "down_ms": 500}}));
-        let h = across_a_restart("killed-in-handoff", seed, &[chaos(30_000, handoff()), kill]);
+        let h = across_a_restart("killed-in-handoff", seed, true, true, &[chaos(30_000, handoff()), kill]);
         serves_on("killed-in-handoff", &h);
     }
 }
@@ -201,29 +209,33 @@ fn a_daemon_killed_during_its_handoff_restarts_on_its_disk() {
 #[test]
 fn a_stop_drains_and_the_next_daemon_serves() {
     for seed in 1..=4 {
-        let h = across_a_restart("stop", seed, &[chaos(30_000, json!({"Stop": {"node": 0}}))]);
+        let h = across_a_restart("stop", seed, false, false, &[chaos(30_000, json!({"Stop": {"node": 0}}))]);
         assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "seed {seed}: {h:?}");
         serves_on("stop", &h);
     }
 }
 
 #[test]
-fn a_stop_that_cannot_drain_keeps_the_writes_on_disk() {
+fn a_stop_that_cannot_drain_keeps_the_durable_writes_on_disk() {
     for seed in 1..=4 {
         let cut = chaos(29_000, json!({"Link": {"node": 0, "what": "Down", "for_ms": 100_000}}));
         let stop = chaos(1000, json!({"Stop": {"node": 0}}));
-        let mut steps = vec![create(), write(10_000), read(200_000), write(10), flush(10), read(10)];
+        let mut first = write(10_000);
+        first[1]["Guest"][1]["Write"]["fua"] = json!(true);
+        let mut steps = vec![create(), first, read(200_000), write(10), flush(10), read(10)];
         steps.extend([cut, stop]);
         let h = history("stop-undrained", seed, &steps).0;
         assert_eq!(downs(&h), vec!["Whole"], "seed {seed}: {h:?}");
-        serves_on("stop-undrained", &h);
+        assert_eq!(answer(&h, 3).map(|a| a.0), Some(&written(2)), "seed {seed}: a durable write: {h:?}");
+        assert_eq!(answer(&h, 5).map(|a| a.0), Some(&json!("Ok")), "seed {seed}: the flush: {h:?}");
+        assert_eq!(answer(&h, 6).map(|a| a.0), Some(&written(4)), "seed {seed}: {h:?}");
     }
 }
 
 /// A crashed daemon is sent nothing: what it recovered from its disk has to take a write and flush it.
 #[test]
 fn a_restarted_daemon_flushes_without_being_told_anything() {
-    let h = across_a_restart("killed", 1, &[chaos(30_000, json!({"Kill": {"node": 0, "down_ms": 1000}}))]);
+    let h = across_a_restart("killed", 1, false, true, &[chaos(30_000, json!({"Kill": {"node": 0, "down_ms": 1000}}))]);
     assert_eq!(boots(&h), vec![1, 2]);
     serves_on("killed", &h);
 }
