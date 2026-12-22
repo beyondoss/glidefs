@@ -162,6 +162,7 @@ mut_delete_one_owner	-	kernels	-
 mut_delete_pending	y	kernels+models:a_spilled_commit_names_its_m_first_and_loses_no_pack	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
 mut_delete_without_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
+mut_detach_forgets_withheld	y	kernels	-
 mut_detach_forgives_failed_close	claimed	kernels	GATES-1
 mut_detach_forgives_held_cache	claimed	kernels	GATES-1
 mut_detach_ignores_the_final_sync	y	kernels	-
@@ -513,6 +514,7 @@ mut_s9_live_by_delta	claimed	glidefs:a_block_zeroed_twice_is_counted_once	GATES-
 mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-
 mut_scan_heads_last	y	kernels	-
 mut_scan_ignores_ownership	y	kernels	-
+mut_scan_reclaims_owed	y	kernels	-
 mut_scan_skips_dead	y	kernels	-
 mut_scan_unmarked_is_owned	y	kernels	-
 mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the_delete_of_a_pack_marked_dead_before_it+glidefs:a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead	-
@@ -625,6 +627,8 @@ mut_zc3_slot_wait_proceeds	y	kernels+glidefs:a_zc_write_waits_out_a_sibling_slot
 mut_zc4_slot_wait_ignores_deadline	y	kernels+glidefs:a_zc_write_held_past_the_slot_deadline_fails_eio	-
 mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
+mut_fill1_unfilled_lands	y	kernels+glidefs:a_zero_waits_for_a_siblings_unfilled_block	-
+mut_fill2_part_is_whole	y	kernels+glidefs:a_zero_beside_a_cold_write_keeps_the_rest_of_the_block	-
 mut_zc7_evict_refusal_spins	y	kernels+glidefs:an_evicted_zc_write_pauses_between_refusals	-
 mut_zc_partial_ignores_eviction	-	glidefs:zc_promote_rejects_subblock_write_to_evicted_block	-
 mut_zc_ring_failure_permanent	-	glidefs:a_worker_whose_ring_setup_failed_once_serves_the_next_add	-
@@ -633,3 +637,5 @@ mut_zero_held_conflict_halts	y	kernels	-
 mut_request_any_success_relaxes	y	kernels+glidefs:a_small_success_does_not_shorten_a_slow_upload	-
 mut_request_bound_never_grows	y	kernels+glidefs:an_upload_slower_than_its_bound_lands_on_a_later_try	-
 mut_request_unbounded	y	kernels+glidefs:an_attach_is_answered_while_a_pack_put_is_never_answered	-
+mut_stop_answers_all	y	kernels+glidefs:a_stopping_daemon_answers_retry_later_on_every_route+glidefs:a_request_running_when_the_stop_begins_is_never_answered_not_found	-
+mut_stop_passes_empty_success	y	kernels	-

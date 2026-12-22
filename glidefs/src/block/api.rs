@@ -711,15 +711,6 @@ async fn create_or_attach_volume(
         if req.size_gb > current_size_gb {
             return match router.resize_export(name, req.size_gb).await {
                 Ok(()) => {
-                    let transport = export.transport.as_str();
-                    #[cfg(target_os = "linux")]
-                    if let Err(e) = router.register_device(name, transport).await {
-                        warn!(export = %name, error = %e, "device re-registration after resize failed");
-                        if transport == "ublk" {
-                            return device_error_response(name, &e);
-                        }
-                    }
-                    let _ = transport;
                     match router.get_export_info(name).await {
                         Some(info) => {
                             json_response(StatusCode::OK, &ExportInfoResponse::from(info))
@@ -731,6 +722,8 @@ async fn create_or_attach_volume(
                     }
                 }
                 Err(e @ RouterError::Resizing(_)) => resize_retry_response(&e),
+                // The grow is recorded and the export is not served: said, and retried with no request.
+                Err(e @ RouterError::Withheld(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 // A newer holder owns the volume: refused before anything changed.
                 Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -912,6 +905,10 @@ async fn create_or_attach_volume(
                     unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
                     if matches!(e, RouterError::Cache(CacheError::HeadMoved)) {
                         return retry_later_response(&CacheError::HeadMoved.to_string());
+                    }
+                    // Another writer marked the head since this cache was opened: the same typed refusal the re-PUT gives.
+                    if matches!(e, RouterError::Cache(CacheError::CacheLost { .. })) {
+                        return record_error(name, e);
                     }
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1172,7 +1169,8 @@ impl Drop for AttachGuard {
     }
 }
 
-/// Handle API requests.
+/// Handle API requests: every request of the server passes here, whatever its route. A stopping daemon's answers are
+/// `stop_answer::answers`'s, asked before the route runs and again when it has answered.
 async fn handle_request<B>(
     router: Arc<ExportRouter>,
     req: Request<B>,
@@ -1182,7 +1180,53 @@ where
     B::Data: Send,
     B::Error: std::fmt::Display,
 {
+    use glidefs_kernels::stop_answer::{At, Route, answers};
     let start = std::time::Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let kind = match (&method, path.as_str()) {
+        (&Method::GET, "/health" | "/api/version" | "/metrics") => Route::Process,
+        (&Method::PUT | &Method::POST, _) => Route::Work,
+        _ => Route::Other,
+    };
+    let response = if answers(router.is_stopping(), kind, At::Arrival) {
+        let response = route(Arc::clone(&router), req).await?;
+        // Asked again: the stop may have begun, and emptied the map, while the route ran.
+        if answers(router.is_stopping(), kind, At::Answer { success: response.status().is_success() }) {
+            response
+        } else {
+            stopping_response()
+        }
+    } else {
+        stopping_response()
+    };
+
+    let status = response.status().as_u16();
+    let elapsed_us = start.elapsed().as_micros();
+    if status >= 500 {
+        warn!(method = %method, path = %path, status, elapsed_us, "API request");
+    } else {
+        info!(method = %method, path = %path, status, elapsed_us, "API request");
+    }
+
+    Ok(response)
+}
+
+/// 503 `retry_later`: the daemon is stopping and cannot say; its successor answers the request repeated.
+fn stopping_response() -> Response<BoxBody> {
+    retry_later_response("retry_later: the daemon is stopping; repeat the request")
+}
+
+/// The routes.
+async fn route<B>(
+    router: Arc<ExportRouter>,
+    req: Request<B>,
+) -> Result<Response<BoxBody>, Infallible>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: std::fmt::Display,
+{
     let method = req.method().clone();
     let uri = req.uri().clone();
     let path = uri.path().to_string();
@@ -1457,10 +1501,7 @@ where
                 ),
                 // Boot withheld it (`boot_fate`): a typed error, never a 404 that reads as "gone".
                 None => match router.withheld_answer(name) {
-                    Some((glidefs_kernels::export_lifecycle::Fate::Withhold410, msg)) => {
-                        error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
-                    }
-                    Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
+                    Some((fate, msg)) => withheld_response(fate, &msg),
                     None => match record.as_ref() {
                         // Not attached here: the head at the caller's pool answers (the gate admitted the record).
                         Some((pool, _)) => match router.stored_export_info(name, pool).await {
@@ -1847,6 +1888,7 @@ where
                 Err(e @ RouterError::ExpectMismatch(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+                Err(e @ RouterError::Withheld(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -2190,6 +2232,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_superseded_dropped_blocks_total Unpublished blocks dropped with exports another node's attach superseded: they could never be published");
                 let _ = writeln!(output, "# TYPE glidefs_superseded_dropped_blocks_total counter");
                 let _ = writeln!(output, "glidefs_superseded_dropped_blocks_total {}", router.superseded_dropped_blocks());
+                let _ = writeln!(output, "# HELP glidefs_exports_withheld Exports this node owes and does not serve (boot recovery or a grow's reopen failed): retried every 30 s (alert: > 0 for 5m)");
+                let _ = writeln!(output, "# TYPE glidefs_exports_withheld gauge");
+                let _ = writeln!(output, "glidefs_exports_withheld {}", router.withheld_count());
                 let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
                 let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
                 let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
@@ -2466,15 +2511,23 @@ where
         _ => error_response(StatusCode::NOT_FOUND, "Not found"),
     };
 
-    let status = response.status().as_u16();
-    let elapsed_us = start.elapsed().as_micros();
-    if status >= 500 {
-        warn!(method = %method, path = %path, status, elapsed_us, "API request");
-    } else {
-        info!(method = %method, path = %path, status, elapsed_us, "API request");
+    // A withheld export is not gone: a route that answered 404 because it is not open here says so, typed, instead.
+    if response.status() == StatusCode::NOT_FOUND
+        && let ["api", "exports", name, _, ..] = path_parts.as_slice()
+        && let Some((fate, message)) = router.withheld_answer(name)
+    {
+        return Ok(withheld_response(fate, &message));
     }
 
     Ok(response)
+}
+
+/// The typed answer for a withheld export: `410 lineage_lost:` or `503 recovery_failed:`.
+fn withheld_response(fate: glidefs_kernels::export_lifecycle::Fate, message: &str) -> Response<BoxBody> {
+    match fate {
+        glidefs_kernels::export_lifecycle::Fate::Withhold410 => error_response(StatusCode::GONE, &format!("lineage_lost: {message}")),
+        _ => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {message}")),
+    }
 }
 
 /// HTTP API server for export management.
@@ -2636,8 +2689,10 @@ mod tests {
     use tempfile::TempDir;
 
     async fn create_test_router(temp_dir: &TempDir) -> Arc<ExportRouter> {
-        let s3: Arc<dyn object_store::ObjectStore> =
-            Arc::new(object_store::memory::InMemory::new());
+        create_test_router_on(temp_dir, Arc::new(object_store::memory::InMemory::new())).await
+    }
+
+    async fn create_test_router_on(temp_dir: &TempDir, s3: Arc<dyn object_store::ObjectStore>) -> Arc<ExportRouter> {
         Arc::new(
             ExportRouter::new(RouterConfig {
                 object_store: s3,
@@ -2874,6 +2929,115 @@ mod tests {
 
         let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
+        assert_resized(&router).await;
+    }
+
+    const SMALL_BYTES: u64 = (0.01 * 1_073_741_824.0) as u64;
+
+    /// A grow that records the size and then cannot open the volume again (every read fails from the close on).
+    async fn failed_reopen(temp: &TempDir) -> (Arc<ExportRouter>, Arc<PutFailingStore>, String) {
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(temp, store.clone()).await;
+        router.drain_export("vol1").await.unwrap();
+        let uri = format!("/api/exports/vol1?{}", attach_q(&router, "vol1", "vol1").await);
+        let gate = router.hold_resize_at(3);
+        let (r, u) = (Arc::clone(&router), uri.clone());
+        let put = tokio::spawn(async move { request_raw(&r, Method::PUT, &u, Some(BIG)).await });
+        gate.reached.notified().await;
+        store.fail_gets.store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+        let resp = put.await.unwrap();
+        let status = resp.status();
+        let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert!(text.contains("recovery_failed:"), "{text}");
+        (router, store, uri)
+    }
+
+    fn heal(store: &PutFailingStore) {
+        store.fail_gets.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The query of a name route of `vol1` (its record).
+    fn record_of(attach_uri: &str) -> &str {
+        attach_uri.split_once('?').unwrap().1
+    }
+
+    /// Red on the base: the reopen's one failure left no export, nothing retried it, and every route answered 404.
+    #[tokio::test]
+    async fn a_grow_whose_reopen_fails_is_served_again_with_no_request() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        assert_eq!(router.withheld_count(), 1, "the node still owes the export");
+        heal(&store);
+        // What the daemon runs, started after the grow failed.
+        tokio::time::pause();
+        let supervisor = tokio::spawn(Arc::clone(&router).supervise_withheld());
+        tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+        tokio::time::resume();
+        for _ in 0..500 {
+            if router.withheld_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        supervisor.abort();
+        assert_eq!(router.withheld_count(), 0, "served again with no request: {uri}");
+        assert_resized(&router).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_grow_that_could_not_reopen_gets_a_typed_answer() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        // Still failing: the retry keeps it, at the size the head has.
+        router.retry_withheld().await;
+        assert_eq!(router.withheld_count(), 1);
+        heal(&store);
+        let q = record_of(&uri);
+        for (method, path) in [
+            (Method::GET, format!("/api/exports/vol1?{q}")),
+            (Method::GET, format!("/api/exports/vol1/metrics?{q}")),
+            (Method::POST, format!("/api/exports/vol1/snapshot?{q}")),
+            (Method::POST, format!("/api/exports/vol1/drain?{q}")),
+        ] {
+            let resp = request_raw(&router, method.clone(), &path, None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+        // A detach is not answered Ok: the retry would serve the volume again after it.
+        let resp = request_raw(&router, Method::DELETE, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        router.retry_withheld().await;
+        assert_resized(&router).await;
+        let resp = request_raw(&router, Method::DELETE, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "detached once it serves");
+        assert_eq!(router.withheld_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_purge_of_a_withheld_export_works() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        heal(&store);
+        let resp = request_raw(&router, Method::DELETE, &format!("{uri}&purge=true&generation=1&lease_revision=1"), None).await;
+        let status = resp.status();
+        let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(router.withheld_count(), 0, "nothing is retried");
+        router.retry_withheld().await;
+        assert!(router.get_export_info("vol1").await.is_none());
+    }
+
+    /// The caller's record still says the old size: the volume opens at the size the head has.
+    #[tokio::test]
+    async fn a_put_of_the_old_size_opens_a_withheld_export_at_the_heads_size() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        heal(&store);
+        let resp = request_raw(&router, Method::PUT, &uri, Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(router.withheld_count(), 0);
+        assert!(router.get_export_info("vol1").await.expect("attached").size > SMALL_BYTES);
         assert_resized(&router).await;
     }
 
@@ -3715,6 +3879,158 @@ mod tests {
         );
     }
 
+    // =========================================================================
+    // A stopping daemon (`stop_answer`)
+    // =========================================================================
+
+    async fn retry_later(resp: Response<BoxBody>, what: &str) {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        assert_eq!(resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()), Some("1"), "{what}");
+        assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("retry_later:"), "{what}");
+    }
+
+    /// Red under `mut_stop_answers_all`, and on a daemon that answers from the map its shutdown emptied (404, or `Ok` for a detach).
+    #[tokio::test]
+    async fn a_stopping_daemon_answers_retry_later_on_every_route() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let put = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let info = body_json(put).await;
+        let q = format!("pool={}&inc={}", info["pool"].as_str().unwrap(), info["inc"].as_str().unwrap());
+        router.shutdown().await.unwrap();
+
+        let mut routes: Vec<(Method, String, Option<&str>)> = name_routes().into_iter().map(|(m, u, b)| (m, format!("{u}?{q}"), b)).collect();
+        routes.extend([
+            (Method::PUT, "/api/exports/vol2?intent=create&holder=1:1&class=instance".to_string(), Some(r#"{"size_gb": 0.01}"#)),
+            (Method::POST, format!("/api/exports/vol1/rollback?{q}&mark=00000000000000000000000000000001&since=1"), None),
+            (Method::GET, "/api/exports".to_string(), None),
+            (Method::GET, "/api/heads?pool=vol1&node=1".to_string(), None),
+            (Method::GET, "/api/stats".to_string(), None),
+            (Method::HEAD, "/api/manifests/vol1/vol1".to_string(), None),
+            (Method::GET, "/api/bless/vol1/b1".to_string(), None),
+            (Method::GET, "/health/ready".to_string(), None),
+            (Method::GET, "/no/such/route".to_string(), None),
+        ]);
+        for (method, uri, body) in routes {
+            let what = format!("{method} {uri}");
+            retry_later(request_raw(&router, method, &uri, body).await, &what).await;
+        }
+        for uri in ["/health", "/api/version", "/metrics"] {
+            assert_eq!(request_raw(&router, Method::GET, uri, None).await.status(), StatusCode::OK, "{uri}: a fact about the process");
+        }
+    }
+
+    /// A request already running when the stop begins: the handler has passed the gate and waits for its body while the shutdown empties the
+    /// map. It ends as 503, never as 404 (a tag of a volume this node holds) or 409 `fork_source_not_held` (a fork of one).
+    #[tokio::test]
+    async fn a_request_running_when_the_stop_begins_is_never_answered_not_found() {
+        for (method, uri, json) in [
+            (Method::POST, "/api/exports/vol1/tag?{q}", r#"{"tag": "t1"}"#),
+            (Method::PUT, "/api/exports/child?intent=create&holder=1:1&class=instance&from_pool={pool}&from_inc={inc}", r#"{"size_gb": 0.01, "from": "volume:vol1"}"#),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let router = create_test_router(&temp).await;
+            let put = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+            let info = body_json(put).await;
+            let (pool, inc) = (info["pool"].as_str().unwrap(), info["inc"].as_str().unwrap());
+            let uri = uri.replace("{q}", &format!("pool={pool}&inc={inc}")).replace("{pool}", pool).replace("{inc}", inc);
+
+            let (running_tx, running_rx) = tokio::sync::oneshot::channel::<()>();
+            let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+            let body = http_body_util::StreamBody::new(futures::stream::once(Box::pin(async move {
+                running_tx.send(()).unwrap();
+                go_rx.await.unwrap();
+                Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from(json)))
+            })));
+            let req = Request::builder().method(method).uri(&uri).body(body).unwrap();
+            let running = tokio::spawn(handle_request(Arc::clone(&router), req));
+            running_rx.await.unwrap();
+            router.shutdown().await.unwrap();
+            go_tx.send(()).unwrap();
+            retry_later(running.await.unwrap().unwrap(), &uri).await;
+        }
+    }
+
+    /// A store that runs `on_head_put` once, before the first head PUT through it lands.
+    struct BeforeHeadPut {
+        inner: Arc<dyn object_store::ObjectStore>,
+        on_head_put: parking_lot::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    }
+
+    impl std::fmt::Debug for BeforeHeadPut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BeforeHeadPut")
+        }
+    }
+
+    impl std::fmt::Display for BeforeHeadPut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BeforeHeadPut")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for BeforeHeadPut {
+        async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            let hook = l.as_ref().contains("/h/").then(|| self.on_head_put.lock().take()).flatten();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// Another writer marks the head between a new attach's cache open and its fence: the refusal names the lost cache (409 `cache_lost`), as
+    /// the re-PUT's does, never a 500.
+    #[tokio::test]
+    async fn a_cache_lost_found_by_a_new_attachs_fence_is_409_cache_lost() {
+        let memory: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (a_dir, b_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&a_dir, Arc::clone(&memory)).await;
+        let hooked = Arc::new(BeforeHeadPut { inner: memory, on_head_put: parking_lot::Mutex::new(None) });
+        let b = create_test_router_on(&b_dir, Arc::clone(&hooked) as Arc<dyn object_store::ObjectStore>).await;
+        let body = |generation: u64| format!(r#"{{"size_gb": 0.01, "generation": {generation}, "lease_revision": 1}}"#);
+        let put = request(&a, Method::PUT, "/api/exports/vol1", Some(&body(1))).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let info = body_json(put).await;
+        let q = format!("intent=attach&pool={}&inc={}&class=instance", info["pool"].as_str().unwrap(), info["inc"].as_str().unwrap());
+        assert_eq!(request(&a, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+
+        let (late, late_q, late_body) = (Arc::clone(&a), q.clone(), body(4));
+        *hooked.on_head_put.lock() = Some(Box::pin(async move {
+            let resp = request_raw(&late, Method::PUT, &format!("/api/exports/vol1?{late_q}&holder=1:1"), Some(&late_body)).await;
+            assert!(resp.status().is_success(), "the late attach marks the head: {}", resp.status());
+        }));
+        let resp = request_raw(&b, Method::PUT, &format!("/api/exports/vol1?{q}&holder=2:1"), Some(&body(3))).await;
+        assert!(hooked.on_head_put.lock().is_none(), "the hook ran");
+        let status = resp.status();
+        let json = body_json(resp).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert!(json["error"].as_str().unwrap().starts_with("cache_lost"), "{json}");
+    }
+
     /// A blank volume (no `from`) gets its own pool (= its name).
     #[tokio::test]
     async fn test_create_blank_volume_owns_pool() {
@@ -4064,6 +4380,8 @@ mod tests {
     struct PutFailingStore {
         inner: object_store::memory::InMemory,
         fail_puts: std::sync::atomic::AtomicBool,
+        /// While set, every GET fails: a disk or store read error that passes.
+        fail_gets: std::sync::atomic::AtomicBool,
         /// The next this-many If-Match PUTs of the volume `vol1`'s head (`Creating -> Live`) fail without landing.
         fail_live_puts: std::sync::atomic::AtomicU32,
         /// While set, the `Creating -> Live` PUT of `vol1`'s head never answers (it signals `live_stalled` first): the create's join is cut off there.
@@ -4080,6 +4398,7 @@ mod tests {
             Self {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
+                fail_gets: std::sync::atomic::AtomicBool::new(false),
                 fail_live_puts: std::sync::atomic::AtomicU32::new(0),
                 stall_live: std::sync::atomic::AtomicBool::new(false),
                 live_stalled: tokio::sync::Notify::new(),
@@ -4158,6 +4477,9 @@ mod tests {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if self.fail_gets.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::from_raw_os_error(5)) });
+            }
             if !options.head && location.as_ref().contains("/h/") {
                 self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
