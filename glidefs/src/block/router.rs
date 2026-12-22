@@ -9293,7 +9293,7 @@ mod tests {
     #[tokio::test]
     async fn a_device_with_no_pool_record_recovers_nothing_and_never_guesses_the_pool() {
         let temp_dir = TempDir::new().unwrap();
-        let router = Arc::new(create_test_router(&temp_dir).await);
+        let router = create_test_router(&temp_dir).await;
         let mut custom = test_export_config("in-pool");
         custom.s3_prefix = Some("poolx".to_string());
         router.create_export(custom, false, None, None).await.unwrap();
@@ -9314,10 +9314,11 @@ mod tests {
         assert_eq!(local.load_failed[0].0, "by-name");
         assert!(local.load_failed[0].1.starts_with("pool_record_missing:"), "{}", local.load_failed[0].1);
         assert_eq!(router.pool_record_missing(), 1, "counted");
-        // The retry pass keeps it withheld instead of dropping it as a purged volume.
-        router.withhold_unreadable("by-name", local.load_failed[0].1.clone());
-        router.retry_withheld().await;
-        assert_eq!(router.withheld_count(), 1, "still withheld, never silently dropped");
+        // The retry pass of the next start, which serves nothing yet, keeps it withheld instead of dropping it as a purged volume.
+        let next = Arc::new(create_test_router(&temp_dir).await);
+        next.withhold_unreadable("by-name", local.load_failed[0].1.clone());
+        next.retry_withheld().await;
+        assert_eq!(next.withheld_count(), 1, "still withheld, never silently dropped");
     }
 
     /// A restart finds what the maps recorded: both device maps written by the atomic writer (`device_map::write_file`, the ublk and the
