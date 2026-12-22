@@ -66,8 +66,13 @@ pub enum Lane {
     Control(Vol),
     Stale(Vol),
     Gc,
+    /// The operator's blesses, at most [`BLESSES`] at once.
+    Bless,
     Chaos,
 }
+
+/// How many blesses the operator runs at once.
+pub const BLESSES: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
@@ -77,6 +82,11 @@ pub enum Act {
     Stale(Vol, Stale),
     /// One collector pass that spares what is younger than the grace.
     Gc { grace_ms: u32 },
+    /// `glidefs bless --image` of the raw image `image` ([`crate::history::image_pages`]) as `base-{base}`, on the operator's machine (the
+    /// collector's). `kill_ms`: the process is killed that long after it started, at whatever it was doing.
+    Bless { base: u8, image: u8, kill_ms: Option<u32> },
+    /// `glidefs gc --abandon-bless base-{base}`, skipped while a bless of that name or a collector runs: the operator asserts neither does.
+    AbandonBless { base: u8 },
     Chaos(Fault),
 }
 
@@ -87,6 +97,7 @@ impl Act {
             Act::Control(v, _) => Lane::Control(*v),
             Act::Stale(v, _) => Lane::Stale(*v),
             Act::Gc { .. } => Lane::Gc,
+            Act::Bless { .. } | Act::AbandonBless { .. } => Lane::Bless,
             Act::Chaos(_) => Lane::Chaos,
         }
     }

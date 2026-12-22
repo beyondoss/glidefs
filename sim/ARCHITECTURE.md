@@ -74,7 +74,14 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
   `dispatch` needs a queue only a ublk worker can make, so its arms are walked again in `guest.rs`, naming the line of each: a change to an arm is made in both.
 * **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
   orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug.
-* **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for chaos. Steps in a lane run in order; lanes race.
+* **Operator** (`world/bless.rs`): `glidefs bless --image` and `glidefs gc --abandon-bless`, run on the collector's machine and link, each in a `Proc` of
+  its own, so a kill, a stall or a link fault of that machine hits them. Two blesses may run at once, of one name too. An image is a few KiB of stamped
+  pages, some shared between images. An abandon keeps to what `gc --help` allows: it is skipped while a collector or a bless of the base runs, and neither
+  starts until it ends. Settle abandons what an unfinished bless left, once its lease has passed (`../ARCHITECTURE.md`, "Garbage Collection"). The two
+  entries are the CLI's own code on stores the caller built (`run_bless_for_test`, `abandon_bless_for_test`, feature `test-utils`).
+  Left out: `bless --oci`, `--layered` and `POST /api/bless`, which pull from a registry over TCP (they would need the pull step passed in by
+  production code); faults on the image file; base deletion, which GlideFS does not have ("Bases are never deleted, by design").
+* **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for the operator's blesses, one for chaos. Steps in a lane run in order; lanes race.
 * **Settle.** After the plan, every fault heals, dead nodes restart, writes stop, GC runs past its grace. Then promises about "eventually" are judged.
 
 ## Layer 4: the promises
@@ -85,6 +92,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 | Local rot | `check/data.rs` | GlideFS does not check the local copy of a data block when it reads it (the drive's error correction covers it, as for ext4). So a page may read as its value with flipped bits where a data file was hit (`Rotted`): on that disk, and once it may have uploaded it, wherever the volume and its copies are read. A flipped bit anywhere else is refused or has no effect |
 | Ownership | `check/ownership.rs` | Once a newer owner has attached, nothing an older owner does afterwards is ever read or published |
 | Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes. A retried fork may adopt the child its first attempt stored, so the window starts at the first send |
+| Published bases | `check/data.rs` | A bless or promote answered Ok fixes what the name holds: its forks read that content, and no later Ok of the name is for other content (`base_replaced`; `../ARCHITECTURE.md`, "A bless never replaces another writer's base"). A bless refused, killed or unanswered promises nothing. What it left in the store is the Storage rule's: gone once abandoned |
 | Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always (one documented leftover: the index entry of a snapshot whose delete was never answered Ok). Everything else is gone after settle, but a pack its volume's writer may still name (the slot rule, `../ARCHITECTURE.md`). Judged by `glidefs::fsck`, which shares no code with GC |
 | Progress | `check/progress.rs` | Every operation answers by its deadline; after settle every volume attaches, writes and reads. Every refusal is one the contract names |
 

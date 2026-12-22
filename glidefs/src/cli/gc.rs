@@ -973,6 +973,17 @@ pub async fn gc_one_shot_for_test(
     Ok(s.packs_deleted + s.pass_packs_deleted + s.pass_snapshots_removed + s.pass_tombs_removed + s.layers_deleted + s.index_orphans_deleted + s.creating_heads_reaped + s.base_claims_reaped)
 }
 
+/// `glidefs gc --abandon-bless` on stores the caller built, for a harness that has no config file.
+#[cfg(feature = "test-utils")]
+pub async fn abandon_bless_for_test(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    db_path: &str,
+    base: &str,
+    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
+) -> Result<(usize, usize)> {
+    abandon_bless_markers(object_store, db_path, base, cond_delete).await
+}
+
 /// Reconcile every export prefix under `db_path`, sharing a global delete
 /// budget across all of them.
 ///

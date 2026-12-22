@@ -108,6 +108,8 @@ pub struct Data {
     bases: BTreeMap<u8, Rc<Cut>>,
     /// What each promote not yet answered would make of its base. One never answered may have stored nothing, so it decides nothing.
     promoting: BTreeMap<(StepId, u32), (u8, Rc<Cut>)>,
+    /// The blesses not yet answered: the base each names and the image it was given.
+    blessing: BTreeMap<StepId, (u8, u8)>,
     /// The writes sent of each value (several, with [`crate::plan::Fill::Like`]): where and when.
     written: BTreeMap<Page, Vec<(Vol, Time)>>,
     /// The steps of a replaced holder: the caller never learns what they cut.
@@ -146,6 +148,7 @@ impl Rule for Data {
             What::Answer { step, call, answer } => match self.calls.remove(&(*step, *call)) {
                 // The machine that was asked is gone with its disk: its last words prove nothing of the one in its place, and the request stays one without an answer.
                 Some(Call::Io { on, disk, .. }) if disk != self.disk(on.node) => {}
+                None if self.blessing.contains_key(step) => self.blessed(*step, answer)?,
                 Some(Call::Io { vol, on, io, at, reign, .. }) => self.io_answered(*step, vol, on, io, at, reign, answer)?,
                 Some(Call::Control { vol, on, op, request, token, at, reign }) => {
                     self.control_answered((*step, *call), vol, on, op, request, token, at, reign, answer)?
@@ -155,6 +158,7 @@ impl Rule for Data {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
+            What::Bless { step, base, image } => drop(self.blessing.insert(*step, (*base, *image))),
             What::Down { boot, disk } => self.down(*boot, *disk),
             What::LostTail { node, vol } => self.lost_tail(*node, *vol),
             What::Up(boot) => {
@@ -405,7 +409,7 @@ impl Data {
         if let Some((base, copy)) = self.promoting.remove(&key)
             && matches!(answer, Answer::Ok)
         {
-            self.bases.entry(base).or_insert(copy);
+            self.published(step, base, copy)?;
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
@@ -504,6 +508,32 @@ impl Data {
             _ => {}
         }
         Ok(())
+    }
+
+    /// A bless that answered. One that was refused, or never answered, promises nothing of its name.
+    fn blessed(&mut self, step: StepId, answer: &Answer) -> Result<(), Violation> {
+        let Some((base, image)) = self.blessing.remove(&step) else { return Ok(()) };
+        if !matches!(answer, Answer::Ok) {
+            return Ok(());
+        }
+        let copy = Cut::image(crate::history::image_pages(image), self.now);
+        self.published(step, base, copy)
+    }
+
+    /// A bless or a promote of `base` answered Ok with `copy`. A base is never replaced (`ARCHITECTURE.md`, "A bless never replaces another
+    /// writer's base"): another Ok of the name is of the same content.
+    fn published(&mut self, step: StepId, base: u8, copy: Rc<Cut>) -> Result<(), Violation> {
+        match self.bases.get(&base) {
+            Some(held) if !held.same(&copy) => {
+                let text = format!("step {step}: base-{base} was answered published again, with other content than before");
+                Err(broken("copies", "base_replaced", text))
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.bases.insert(base, copy);
+                Ok(())
+            }
+        }
     }
 
     /// `vol` is served as `served` says.

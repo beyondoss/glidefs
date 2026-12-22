@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 52] = [
+const SITUATIONS: [(&str, &str); 56] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -46,6 +46,10 @@ const SITUATIONS: [(&str, &str); 52] = [
     // Blessed bases.
     ("base blessed", ""),
     ("base forked", ""),
+    ("image blessed", ""),
+    ("two blesses at once", ""),
+    ("bless killed or refused", ""),
+    ("bless abandoned", ""),
     // Damage.
     ("bits flipped on a disk", "flipped bits"),
     ("disk reads failed", "failed reads"),
@@ -147,6 +151,9 @@ struct Seen {
     gc: Option<(StepId, u32)>,
     failed_flush: BTreeSet<Vol>,
     settled: bool,
+    /// The blesses and abandons not yet answered.
+    blessing: BTreeSet<StepId>,
+    abandoning: BTreeSet<StepId>,
     /// The nodes whose disk was emptied, or which first came up, after settle; and the volumes forked since.
     empty: BTreeSet<NodeId>,
     forked_late: BTreeSet<Vol>,
@@ -206,6 +213,12 @@ impl Seen {
         }
         if *answer == Answer::TimedOut {
             self.hit("no answer in time");
+        }
+        if self.blessing.remove(&step) {
+            self.hit(if *answer == Answer::Ok { "image blessed" } else { "bless killed or refused" });
+        }
+        if self.abandoning.remove(&step) && *answer == Answer::Ok {
+            self.hit("bless abandoned");
         }
         let ok = matches!(answer, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_) | Answer::Dropped(_));
         if let Some((boot, vol, op, request, token)) = self.calls.remove(&(step, call)) {
@@ -441,7 +454,21 @@ impl Seen {
                 }
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
-            What::Settled => self.settled = true,
+            What::Bless { step, .. } => {
+                if !self.blessing.is_empty() {
+                    self.hit("two blesses at once");
+                }
+                self.blessing.insert(*step);
+            }
+            What::Abandon { step, .. } => drop(self.abandoning.insert(*step)),
+            What::Settled => {
+                self.settled = true;
+                // Those still unanswered were killed.
+                for _ in 0..self.blessing.len() {
+                    self.hit("bless killed or refused");
+                }
+                self.blessing.clear();
+            }
             What::NotSimulated { .. } | What::Said { .. } | What::Stale { .. } | What::Stored { .. } | What::LostTail { .. } => {}
         }
     }

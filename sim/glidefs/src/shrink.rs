@@ -174,7 +174,7 @@ impl<T: Fn(&Plan) -> Option<Violation> + Sync> Shrinker<'_, T> {
 fn volume(act: &Act) -> Option<u8> {
     match act {
         Act::Guest(v, _) | Act::Control(v, _) | Act::Stale(v, _) => Some(*v),
-        Act::Gc { .. } | Act::Chaos(_) => None,
+        Act::Gc { .. } | Act::Bless { .. } | Act::AbandonBless { .. } | Act::Chaos(_) => None,
     }
 }
 
@@ -243,6 +243,9 @@ fn smaller(act: &Act) -> Vec<Act> {
         Act::Control(v, Control::Resize { grow_pages }) => one(grow_pages).map(|grow_pages| Act::Control(v, Control::Resize { grow_pages })).into_iter().collect(),
         Act::Control(..) | Act::Stale(..) => Vec::new(),
         Act::Gc { grace_ms } => down(grace_ms).map(|grace_ms| Act::Gc { grace_ms }).collect(),
+        // A bless that runs to its end is the simpler one.
+        Act::Bless { base, image, kill_ms: Some(_) } => vec![Act::Bless { base, image, kill_ms: None }],
+        Act::Bless { .. } | Act::AbandonBless { .. } => Vec::new(),
         Act::Chaos(fault) => {
             let faults: Vec<Fault> = match fault {
                 Fault::Kill { node, down_ms } => down(down_ms).map(|down_ms| Fault::Kill { node, down_ms }).collect(),
