@@ -5,7 +5,7 @@ mod control;
 mod lanes;
 mod node;
 
-use crate::history::{Answer, History, PAGE, What};
+use crate::history::{Answer, History, What};
 use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
