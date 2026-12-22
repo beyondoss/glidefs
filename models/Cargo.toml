@@ -71,6 +71,7 @@ mut_f16_today = ["glidefs-kernels/mut_f16_today"]
 mut_f17_today = ["glidefs-kernels/mut_f17_today"]
 mut_f18_today = ["glidefs-kernels/mut_f18_today"]
 mut_f19_today = ["glidefs-kernels/mut_f19_today"]
+mut_handback_unlogged = ["glidefs-kernels/mut_handback_unlogged"]
 mut_f1_today = ["glidefs-kernels/mut_f1_today"]
 
 [lints]

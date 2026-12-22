@@ -545,15 +545,12 @@ impl WriteCache<Active> {
     /// directory id the head never held, which no verdict reads against a clear head (`mut_attach_dir_ahead_refused`) and a foreign mark refuses either way.
     /// An attach that re-reads after a lost CAS decides again (`HeadRegister::attach_marked`), so it persists again over the id the lost attempt left.
     fn persist_attach_id(&self, go: glidefs_kernels::cache_loss::AttachGo) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
-        use std::io::Write;
         let mark = go.mark();
         // `mut_attach_mark_not_persisted`: the seize sets the mark but the directory keeps the id it held, so a later attach finds a mark it does not own.
         if mark != 0 && !cfg!(feature = "mut_attach_mark_not_persisted") {
             let path = self.inner.config.attach_path();
             let tmp = path.with_extension("attach.tmp");
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&mark.to_le_bytes())?;
-            f.sync_all()?;
+            crate::block::local_record::write_tmp(&tmp, &mark.to_le_bytes())?;
             std::fs::rename(&tmp, &path)?;
             std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         }
@@ -735,15 +732,12 @@ impl WriteCache<Active> {
     /// the old one, the directory synced), then in memory. A grant is reported only after this returns, so a process that dies right after
     /// still recovers the token the store carries; a failure holds nothing and the attach fails visibly.
     pub fn install_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
-        use std::io::Write;
         let path = self.inner.config.token_path();
-        let tmp = path.with_extension("token.tmp");
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&generation.to_le_bytes());
         bytes[8..].copy_from_slice(&lease_revision.to_le_bytes());
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        let tmp = path.with_extension("token.tmp");
+        crate::block::local_record::write_tmp(&tmp, &bytes)?;
         std::fs::rename(&tmp, &path)?;
         std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         *self.inner.current_generation.lock() = generation;
@@ -995,7 +989,7 @@ impl WriteCache<Active> {
 
         let min_seq = self.inner.sequence.current();
         let wal_path = self.inner.config.wal_path();
-        let entries = Wal::replay(&wal_path, min_seq).map_err(|e| {
+        let entries = Wal::replay_settled(&wal_path, min_seq).map_err(|e| {
             super::CacheError::Io(std::io::Error::other(format!(
                 "WAL tail replay failed: {e}"
             )))
@@ -1103,7 +1097,7 @@ impl WriteCache<Active> {
                 if self.inner.evict_synced(&drained, *idx, matches!(verdict, Absent::ToNotPresent)) {
                     evicted += 1;
                 } else if matches!(verdict, Absent::ToDirty) {
-                    self.inner.requeue_syncing(*idx);
+                    self.inner.hand_back(&drained, [*idx]);
                 }
             }
             tracing::info!(
@@ -1120,7 +1114,7 @@ impl WriteCache<Active> {
         let meta_phases: std::collections::HashMap<usize, u8> = on_disk.iter_present().collect();
         let floor = glidefs_kernels::durability::replay_floor(meta_seq, rotation_seq);
         // Refuses a WAL with a corrupt record, as a cold open does.
-        let wal = crate::block::wal::Wal::replay(&self.inner.config.wal_path(), floor)?;
+        let wal = crate::block::wal::Wal::replay_settled(&self.inner.config.wal_path(), floor)?;
         if meta_seq > self.inner.sequence.current() {
             self.inner.sequence.advance_to(meta_seq);
         }
@@ -1635,7 +1629,7 @@ impl WriteCache<Active> {
             use std::os::unix::fs::FileExt;
             self.inner
                 .rotation_file
-                .write_all_at(&rotation_seq.to_le_bytes(), 0)
+                .write_all_at(&crate::block::local_record::seal(&rotation_seq.to_le_bytes()), 0)
                 .and_then(|()| self.inner.rotation_file.sync_data())?;
         }
         self.inner
@@ -1806,11 +1800,11 @@ impl WriteCache<Active> {
                         }
                     }
                     let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
-                    let (recovered, stranded) = self.requeue_claimed(&claimed);
+                    let stranded = self.requeue_claimed(&claimed);
                     if !stranded.is_empty() {
                         return Err(CacheError::FlushStranded { blocks: stranded.len() });
                     }
-                    if !matches!(self.release_flushing_file(&recovered).await, Ok(glidefs_kernels::flushing_file::Unlink::Unlink)) {
+                    if !matches!(self.retire_flushing_file().await, Ok(glidefs_kernels::flushing_file::Unlink::Unlink)) {
                         return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
                     }
                 }
@@ -1870,16 +1864,13 @@ impl WriteCache<Active> {
                 }
                 _ => snapshot.clone(),
             };
-            let (recovered, stranded) = self.requeue_claimed(&give_back);
+            let stranded = self.requeue_claimed(&give_back);
             if !stranded.is_empty() {
                 // Both the upload failed and the SSD copy of these blocks failed: their data exists only in the flushing file. They stay
                 // SYNCING and the flushing file stays, owned by the cache (`flush_kernel::Event::Stranded`: a stranded block never leaves
                 // SYNCING), and every later flush retries giving them back before it rotates. Dropping them would lose what the guest wrote.
                 for &idx in &stranded {
                     self.inner.state_map.strand_syncing(idx);
-                }
-                for &idx in &recovered {
-                    self.inner.requeue_syncing(idx);
                 }
                 tracing::error!(
                     stranded_blocks = stranded.len(),
@@ -1889,7 +1880,7 @@ impl WriteCache<Active> {
                 );
                 return Err(CacheError::FlushStranded { blocks: stranded.len() });
             }
-            if let Err(e) = self.release_flushing_file(&recovered).await {
+            if let Err(e) = self.retire_flushing_file().await {
                 warn!(error = %e, "failed to remove the flushing file after a failed flush; the next flush retries");
             }
         }
@@ -1898,15 +1889,16 @@ impl WriteCache<Active> {
     }
 
     /// Give back the blocks a flush claimed and could not store: copy each still-SYNCING block's data from the flushing file to the active
-    /// file (under the data-file write lock, so no write interleaves). Returns the blocks safe to re-dirty (copied, or already re-dirtied by a
-    /// write) and the blocks whose copy failed, whose data is only in the flushing file.
+    /// file and hand it back DIRTY and logged ([`CacheInner::hand_back`](super::inner::CacheInner::hand_back)), under the data-file write
+    /// lock, so no write interleaves. Returns the blocks whose copy failed: still SYNCING, their data only in the flushing file.
     ///
     /// Lock ordering: data_file.write() THEN flushing_file.lock() (as `sync_read_local_block`).
-    fn requeue_claimed(&self, snapshot: &[usize]) -> (std::collections::HashSet<usize>, Vec<usize>) {
+    fn requeue_claimed(&self, snapshot: &[usize]) -> Vec<usize> {
         use crate::block::block_map::SparseBlockState;
         use std::os::unix::fs::FileExt;
         let block_size = self.inner.config.block_size;
-        let df = self.inner.data_file.write();
+        let drained = self.inner.drain();
+        let df = drained.file();
         let mut recovered = std::collections::HashSet::with_capacity(snapshot.len());
         let mut stranded = Vec::new();
         let mut copied_now: Vec<usize> = Vec::new();
@@ -1969,7 +1961,8 @@ impl WriteCache<Active> {
                 }
             }
         }
-        (recovered, stranded)
+        self.inner.hand_back(&drained, recovered);
+        stranded
     }
 
     /// The verdict `flushing_file::unlink_verdict` over the live counters. The caller holds `flush_lock`: nothing claims or evicts while it
@@ -2031,18 +2024,6 @@ impl WriteCache<Active> {
             }
         }
         Ok(verdict)
-    }
-
-    /// A failed flush's blocks were copied back to the active file: re-dirty them, then retire the flushing file if the kernel allows.
-    async fn release_flushing_file(
-        &self,
-        recovered: &std::collections::HashSet<usize>,
-    ) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
-        for &idx in recovered {
-            // A block no longer SYNCING was re-dirtied by a write: nothing to give back.
-            self.inner.requeue_syncing(idx);
-        }
-        self.retire_flushing_file().await
     }
 
     /// Inner body of flush_dirty_inner, factored out for error recovery.
@@ -2166,7 +2147,8 @@ impl WriteCache<Active> {
             {
                 // Lock ordering: data_file.write() THEN flushing_file.lock()
                 // (same order as sync_read_local_block to avoid deadlock).
-                let df = self.inner.data_file.write();
+                let drained = self.inner.drain();
+                let df = drained.file();
                 let flushing_guard = self.inner.flushing_file.lock();
                 let block_size = self.inner.config.block_size;
                 for &idx in &batch.skipped {
@@ -2202,7 +2184,7 @@ impl WriteCache<Active> {
                                 }
                             }
                             Skip::MarkDirty => {
-                                self.inner.transition_to_dirty(idx);
+                                self.inner.hand_back(&drained, [idx]);
                                 break;
                             }
                             Skip::Hold => break,
@@ -2292,14 +2274,11 @@ impl WriteCache<Active> {
                                 // Invariant violation: every non-zero hash in
                                 // computed must have its first occurrence in
                                 // to_upload (and thus hash_to_compressed).
-                                // Treat as skipped to prevent silent data loss.
-                                warn!(
-                                    block_index,
-                                    "BUG: non-zero hash missing from hash_to_compressed, \
-                                     treating as skipped to prevent data loss"
-                                );
-                                self.inner.transition_to_dirty(block_index);
-                                continue;
+                                // The flush fails: its failure path copies every claimed block back from the rotated file and logs it
+                                // (`requeue_claimed`), so nothing is left DIRTY with its bytes only in that file.
+                                return Err(CacheError::Io(std::io::Error::other(format!(
+                                    "BUG: block {block_index} has a non-zero hash with no compressed bytes"
+                                ))));
                             }
                         }
                     };

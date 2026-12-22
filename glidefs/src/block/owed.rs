@@ -34,7 +34,8 @@ pub struct Cleanup {
     pub pool: String,
     pub generation: u64,
     pub lease_revision: u64,
-    /// The create attempt's writer nonce; `0` for a purge.
+    /// The writer nonce of the head this is to delete: the create attempt's, or the one the head carried when a purge of it failed (`0`: no head
+    /// was read). A replay deletes only a head still carrying it.
     /// Stored as `writer`. An entry that says `nonce` was booked by a daemon whose attaches did not take an owed head over, so the head may be
     /// someone else's with that nonce still on it: it does not parse (counted, left for an operator), never replayed.
     #[serde(rename = "writer", with = "dec")]
@@ -56,6 +57,13 @@ pub struct Journal {
     dir: PathBuf,
     /// One writer at a time: a `retire` and a `record` of one entry never interleave (a retired entry is not resurrected by a stale write).
     io: parking_lot::Mutex<()>,
+}
+
+/// One entry. It names what to purge or unwind, so one that does not check is not acted on.
+fn read_entry(path: &Path) -> Result<Cleanup, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let json = crate::block::local_record::unseal(&bytes, None).ok_or_else(|| "its checksum does not match".to_string())?;
+    serde_json::from_slice(json).map_err(|e| e.to_string())
 }
 
 impl Journal {
@@ -81,7 +89,7 @@ impl Journal {
                     if !file.ends_with(".json") {
                         continue;
                     }
-                    match std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Cleanup>(&b).map_err(|e| e.to_string())) {
+                    match read_entry(&entry.path()) {
                         Ok(c) => owed.push(c),
                         Err(why) => unreadable.push((file, why)),
                     }
@@ -108,7 +116,7 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        let json = serde_json::to_vec(c).map_err(std::io::Error::other)?;
+        let json = crate::block::local_record::seal(&serde_json::to_vec(c).map_err(std::io::Error::other)?);
         let path = self.dir.join(format!("{}.json", c.key()));
         let tmp = self.dir.join(format!("{}.json.tmp", c.key()));
         let put = || -> std::io::Result<()> {
@@ -186,7 +194,7 @@ mod tests {
     fn an_older_daemons_entry_is_reported_and_never_replayed() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("owed")).unwrap();
-        std::fs::write(dir.path().join("owed/a.json"), br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"nonce":"7"}"#).unwrap();
+        std::fs::write(dir.path().join("owed/a.json"), crate::block::local_record::seal(br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"nonce":"7"}"#)).unwrap();
         let (_j, owed, bad) = Journal::open(dir.path());
         assert!(owed.is_empty(), "{owed:?}");
         assert_eq!(bad.len(), 1);
@@ -208,14 +216,28 @@ mod tests {
     fn an_unparsable_entry_or_a_bad_nonce_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("owed")).unwrap();
-        std::fs::write(dir.path().join("owed/a.json"), b"{not json").unwrap();
+        std::fs::write(dir.path().join("owed/a.json"), crate::block::local_record::seal(b"{not json")).unwrap();
         std::fs::write(
             dir.path().join("owed/b.json"),
-            br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"writer":"not-a-number"}"#,
+            crate::block::local_record::seal(br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"writer":"not-a-number"}"#),
         )
         .unwrap();
         let (_j, owed, bad) = Journal::open(dir.path());
         assert!(owed.is_empty(), "{owed:?}");
         assert_eq!(bad.len(), 2);
+    }
+
+    /// A flipped bit that leaves the entry parsing (another export's name) is not acted on.
+    #[test]
+    fn a_flipped_entry_is_reported_not_acted_on() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("owed")).unwrap();
+        let mut entry = crate::block::local_record::seal(br#"{"name":"vm1","purge":true,"pool":"vm1","generation":1,"lease_revision":1,"writer":"1"}"#);
+        let at = entry.windows(3).position(|w| w == b"vm1").unwrap() + 2;
+        entry[at] ^= 1;
+        std::fs::write(dir.path().join("owed/a.json"), entry).unwrap();
+        let (_j, owed, bad) = Journal::open(dir.path());
+        assert!(owed.is_empty(), "{owed:?}");
+        assert_eq!(bad.len(), 1);
     }
 }

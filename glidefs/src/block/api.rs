@@ -938,11 +938,11 @@ async fn create_or_attach_volume(
             if let Err(e) = register_result {
                 warn!(export = %name, error = %e, "device registration failed");
             }
-            // A head a failed create still owes the delete of is taken over before it is anyone's (`attach_kernel::may_keep`).
+            // A head a failed create or purge still owes the delete of is taken over before it is anyone's (`attach_kernel::may_keep`).
             if !attach_kernel::may_keep(attach.owes, false) {
                 if let Err(e) = router.take_over_owed_head(name).await {
                     attach.unwind().await;
-                    error!(export = %name, error = %e, "the head of a failed create could not be taken over");
+                    error!(export = %name, error = %e, "a head still owed a delete could not be taken over");
                     return refusal(name, e);
                 }
                 attach.owes = false;
@@ -1030,8 +1030,8 @@ struct AttachGuard {
     pending: Option<PendingLive>,
     /// `register_device` is in flight (set before the join, cleared after it): true at a drop means the registration was cut off.
     registering: bool,
-    /// An earlier failed create of the name owes its unwind and this attach has not taken the head over (`attach_kernel::may_keep`). The hold
-    /// keeps the answer true for the life of the guard: no unwind of the name is booked or replayed meanwhile.
+    /// An earlier failed create or purge of the name still owes a delete and this attach has not taken the head over
+    /// (`attach_kernel::may_keep`). The hold keeps the answer true for the life of the guard: none is booked or replayed meanwhile.
     owes: bool,
     finished: bool,
 }
@@ -1040,7 +1040,7 @@ impl AttachGuard {
     fn new(router: &Arc<ExportRouter>, hold: AttachHold, transport: &str, needs_device: bool, attempt: Option<UnsavedAttempt>, pending: Option<PendingLive>) -> Self {
         Self {
             router: Arc::clone(router),
-            owes: router.owes_unwind(hold.name()),
+            owes: router.owes_delete(hold.name()),
             hold: Some(hold),
             transport: transport.to_string(),
             needs_device,
@@ -2103,6 +2103,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
                 let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
                 let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
+                let _ = writeln!(output, "# HELP glidefs_local_file_damaged_total Local files GlideFS wrote that do not check: never read as absent");
+                let _ = writeln!(output, "# TYPE glidefs_local_file_damaged_total counter");
+                let _ = writeln!(output, "glidefs_local_file_damaged_total {}", crate::block::local_record::DAMAGED.load(std::sync::atomic::Ordering::Relaxed));
                 let _ = writeln!(output, "# HELP glidefs_create_live_failures_total Creates unwound because the head's Creating -> Live PUT, run beside the attach's io, failed");
                 let _ = writeln!(output, "# TYPE glidefs_create_live_failures_total counter");
                 let _ = writeln!(output, "glidefs_create_live_failures_total {}", router.unlive_creates());
@@ -2311,7 +2314,7 @@ where
                     }
                 }
                 {
-                    use crate::block::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
+                    use crate::block::device_map::{GIVE_UPS, UNREGISTER_FAILURES, WRITE_FAILURES};
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_write_failures_total writes of ublk_devices.json that failed (each is retried with backoff; a create or delete waits on it). Rising means the cache dir is unwritable");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_write_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_write_failures_total {}", WRITE_FAILURES.load(Ordering::Relaxed));
@@ -2321,9 +2324,6 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_unregister_failures_total ublk devices that could not be taken down after their device-map write failed at registration (each is leaked)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_unregister_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_unregister_failures_total {}", UNREGISTER_FAILURES.load(Ordering::Relaxed));
-                    let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
-                    let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
-                    let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_stray_tmp_failures_total stray ublk_devices.json temporary files of a crashed run that could not be removed at startup (each stays on disk)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_stray_tmp_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_stray_tmp_failures_total {}", crate::block::device_map::STRAY_TMP_FAILURES.load(Ordering::Relaxed));
@@ -7335,6 +7335,51 @@ mod tests {
             restarted.settle_owed().await;
             assert!(head_exists(&store).await, "{intent:?}: the replay deleted the adopter's volume");
             assert_eq!(restarted.owed_cleanups(), 0, "{intent:?}: and the entry is over");
+        }
+    }
+
+    /// A purge the store would not finish is owed; after a restart a later attach at the same token adopts the head, serves it and detaches. The
+    /// replay leaves the volume, also when the entry's removal was lost (a disk error: the file is put back).
+    #[tokio::test]
+    async fn an_owed_purge_never_deletes_the_volume_a_later_request_attached() {
+        for lost_removal in [false, true] {
+            for intent in [Intent::Create, Intent::Attach] {
+                let temp = TempDir::new().unwrap();
+                let store = Arc::new(PutFailingStore::new());
+                let router = create_test_router_with_store(&temp, store.clone()).await;
+                assert_eq!(put_vol1(Arc::clone(&router), 1, 1).await.0, StatusCode::CREATED);
+                let inc = router.head_incarnation("vol1", "vol1").await.unwrap().expect("the head");
+                // Detached: its head holds no writer mark, so a later attach is granted.
+                assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+                store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
+                let purge = "/api/exports/vol1?purge=true&generation=1&lease_revision=1";
+                assert!(!request(&router, Method::DELETE, purge, None).await.status().is_success());
+                store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(router.owed_cleanups(), 1, "the purge is owed");
+                let owed = journal(&temp);
+                drop(router);
+                let mut router = create_test_router_with_store(&temp, store.clone()).await;
+                let put_req: CreateVolumeRequest = serde_json::from_str(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#).unwrap();
+                let record = (intent == Intent::Attach).then(|| "vol1".to_string());
+                let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+                let from = FromRef::parse(None).unwrap();
+                let resp = create_or_attach_volume(&router, "vol1", &put_req, &from, None, intent, record, (intent == Intent::Attach).then_some(inc), who).await;
+                let status = resp.status();
+                let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+                assert_eq!(status, StatusCode::CREATED, "{intent:?} lost_removal={lost_removal}: {body}");
+                assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+                if lost_removal {
+                    for (path, bytes) in &owed {
+                        std::fs::write(path, bytes).unwrap();
+                    }
+                    drop(router);
+                    router = create_test_router_with_store(&temp, store.clone()).await;
+                    assert_eq!(router.owed_cleanups(), 1, "the entry survived");
+                }
+                router.settle_owed().await;
+                assert!(head_exists(&store).await, "{intent:?} lost_removal={lost_removal}: the replay deleted the attached volume");
+                assert_eq!(router.owed_cleanups(), 0, "and the entry is over");
+            }
         }
     }
 

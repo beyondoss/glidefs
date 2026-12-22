@@ -71,6 +71,13 @@ fn a_failed_flush_cycle_loses_no_write() {
     holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).fails(1));
 }
 
+/// A flush loses a store reply and gives its blocks back, then a FUA write lands on one and a crash follows with the flushing file still there.
+/// Red under `mut_handback_unlogged`: the write finds the block DIRTY and logs nothing, and recovery recopies the older bytes over it.
+#[test]
+fn a_write_after_a_give_back_survives_a_crash() {
+    holds(Wp::new(vec![W0, FLUSH, F0], Transport::UserCopy).crashes(1).cycles(1).timeouts(1));
+}
+
 /// A store reply is lost (the PUT or the CAS may have landed) once, in a cycle, with a crash.
 #[test]
 fn a_lost_store_reply_loses_no_write() {

@@ -7,7 +7,7 @@
 //! [`WriteGate::cut`] on every handler, and sends `PREDS_DEAD` only when every cut answered.
 
 use glidefs_kernels::handoff_phase::{self as kernel, CommitGoAhead, Gate, Phase, WritesEnded};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 const PHASE_SHIFT: u32 = 62;
 const COUNT_MASK: u64 = (1 << PHASE_SHIFT) - 1;
@@ -130,12 +130,16 @@ impl WriteGate {
     /// Whether the gate admits a write now, without counting one: for the zero-copy entries, whose in-flight window the data file's rotation gate
     /// counts (the caller holds it when it asks).
     pub fn admits(&self) -> bool {
+        // Orders the caller's hold of the rotation gate before this load, as the fence in `freeze` and `close` orders their store before the
+        // closer reads that gate: one of the two sides sees the other (AcqRel alone allows neither to on aarch64).
+        fence(Ordering::SeqCst);
         (self.enter_rule)(decode(self.word.load(Ordering::Acquire))).is_some()
     }
 
     /// `freeze_all`: a serving gate becomes frozen (a frozen or cut one stays).
     pub fn freeze(&self) {
         self.apply(|g| Some(kernel::freeze(g)));
+        fence(Ordering::SeqCst); // see `admits`
     }
 
     /// `freeze_all`'s drain: `true` when the gate is cut (it was frozen with nothing in flight, or already cut). `zc_busy` is whether a
@@ -166,6 +170,7 @@ impl WriteGate {
     /// A teardown: no write is admitted from now on, whatever a handoff does later (`handoff_phase::close`).
     pub fn close(&self) {
         self.apply(|g| Some(kernel::close(g)));
+        fence(Ordering::SeqCst); // see `admits`
     }
 
     /// The proof that a closed gate has no write left running (`handoff_phase::writes_ended`), `zc_busy` as for [`Self::cut`].
