@@ -348,6 +348,9 @@ impl WriteCache<Initializing> {
             }
         }
 
+        // Every block's phase is settled: nothing is left in the slot of one that is not present (`cache_slot`), before anything is served.
+        super::inner::empty_absent_slots(&data_file, &state_map, config.block_size as u64, config.device_size, in_successor_passive_mode)?;
+
         // The counters are the blocks' final phases, counted once recovery has settled every block: never deltas carried through the steps
         // above (a demoted CLEAN block, a WAL entry over a SYNCING block), which left the dirty counter below the DIRTY blocks, at 0 over
         // some, so the scheduler skipped them and a detach reported drained.
@@ -390,6 +393,11 @@ impl WriteCache<Initializing> {
             syncing_block_count: AtomicU64::new(counts.syncing),
             #[cfg(test)]
             copy_fault: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            write_fault: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            punch_fault: AtomicBool::new(false),
+            slot_unemptied: AtomicBool::new(false),
             sequence,
             wal,
             export_name,
@@ -605,6 +613,8 @@ impl WriteCache<Initializing> {
             super::inner::SyncFile::open(&config.data_path(), true, config.device_size)?;
         let num_blocks = config.num_blocks();
         let state_map = SparseStateMap::new(num_blocks);
+        // A data file left by an earlier export of this name holds nothing for this one: every block is not present (`cache_slot`).
+        super::inner::empty_absent_slots(&data_file, &state_map, config.block_size as u64, config.device_size, super::inner::successor_passive())?;
         let block_size = config.block_size;
         let sequence = SequenceNumber::new(0);
         let wal = checked_wal(&wal_path, lease.open())?;
@@ -635,6 +645,11 @@ impl WriteCache<Initializing> {
             syncing_block_count: AtomicU64::new(0),
             #[cfg(test)]
             copy_fault: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            write_fault: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            punch_fault: AtomicBool::new(false),
+            slot_unemptied: AtomicBool::new(false),
             sequence,
             wal,
             export_name,
