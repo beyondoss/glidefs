@@ -304,14 +304,22 @@ where
     Ok((store, path))
 }
 
+/// Set by ECS in a task that has a role. `AmazonS3Builder::new` does not read it (only `from_env` does), and without it a Fargate task asks the
+/// instance metadata service, which it does not have.
+const CONTAINER_CREDENTIALS: &str = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+
 fn aws_builder<I, K, V>(url: &Url, options: I, client_options: ClientOptions, http: SharedHttp) -> object_store::aws::AmazonS3Builder
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: Into<String>,
 {
+    let mut builder = object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options).with_http_connector(http);
+    if let Ok(uri) = std::env::var(CONTAINER_CREDENTIALS) {
+        builder = builder.with_config(object_store::aws::AmazonS3ConfigKey::ContainerCredentialsRelativeUri, uri);
+    }
     options.into_iter().fold(
-        object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options).with_http_connector(http),
+        builder,
         |builder, (key, value)| match key.as_ref().parse() {
             Ok(k) => builder.with_config(k, value),
             Err(_) => builder,
