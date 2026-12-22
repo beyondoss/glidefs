@@ -586,10 +586,15 @@ pub struct HeadRegister {
 /// to write a create without asking again, so a create cannot skip the gate; it is not `Clone`, so one grant admits one create.
 pub struct Granted(());
 
+/// This call's own create-only head write landed (an ambiguous reply re-read as the head sent included). Only [`HeadRegister::create_granted`]
+/// makes one, so whatever asks for it (the unwind that deletes a failed create's head) cannot be had by a create that adopted a head.
+#[derive(Debug)]
+pub struct Wrote(());
+
 /// What [`HeadRegister::create`] answered.
 pub enum Created {
     /// The head was absent and now holds the create; the writer's handle.
-    Created(HeadHandle),
+    Created(HeadHandle, Wrote),
     /// A head is stored (a create-only refusal): nothing changed. The kernel's create step decides what that means (K4).
     Exists(Box<Read>),
     /// The create did not apply: the key was removed while it was in flight and is absent now (S3's create-only 409).
@@ -734,7 +739,7 @@ impl HeadRegister {
             Written::Landed(o) => {
                 let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied create left no etag" })?;
                 let v_a = adopt(&fresh_of(o.head())).await;
-                Ok(Created::Created(self.handle(key, o, v_a, etag, body)))
+                Ok(Created::Created(self.handle(key, o, v_a, etag, body), Wrote(())))
             }
             Written::Refused(Some(f)) => Ok(Created::Exists(Box::new(self.spills.resolve(&key, io.last_read(&f)?).await?))),
             Written::Refused(None) => Ok(Created::DeletedConcurrently),

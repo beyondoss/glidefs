@@ -174,7 +174,7 @@ async fn setup(op: Op, a: &ExportRouter) -> Fixture {
 }
 
 /// The operation, once, on the node that will be crashed. Returns what the first run answered.
-async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
+async fn drive(op: Op, a: &Arc<ExportRouter>, fx: &Fixture) -> Check {
     match op {
         Op::Promote => {
             let r = a.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("first promote: {e}"))?;
@@ -215,7 +215,7 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
 
 /// A purge's recovery has no volume to attach first: the head is `Live`, claimed or gone, and a redelivered purge (the same incarnation, the
 /// token the first run held) must end it. Whatever prefix the crash left, the head and the definition end absent and the name is creatable again.
-async fn recover_purge(b: &ExportRouter, store: &Arc<dyn ObjectStore>) -> Check {
+async fn recover_purge(b: &Arc<ExportRouter>, store: &Arc<dyn ObjectStore>) -> Check {
     let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
     let live = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_some();
     if live {
@@ -229,7 +229,7 @@ async fn recover_purge(b: &ExportRouter, store: &Arc<dyn ObjectStore>) -> Check 
 }
 
 /// What a node that finds the store at prefix k must see, and the retry. `k == n` is the finished operation.
-async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fixture, k: usize, n: usize) -> Check {
+async fn recover(op: Op, b: &Arc<ExportRouter>, store: &Arc<dyn ObjectStore>, fx: &Fixture, k: usize, n: usize) -> Check {
     if matches!(op, Op::Purge) {
         return recover_purge(b, store).await;
     }
@@ -390,7 +390,7 @@ async fn dir_and_head_agree(dir: &TempDir, state: &Arc<dyn ObjectStore>) -> Chec
 async fn replay(op: Op) -> usize {
     let store = JournalStore::new();
     let dir_a = TempDir::new().unwrap();
-    let a = node(&dir_a, store.clone()).await;
+    let a = Arc::new(node(&dir_a, store.clone()).await);
     let fx = setup(op, &a).await;
     store.begin().await;
     if let Err(e) = drive(op, &a, &fx).await {
@@ -436,7 +436,7 @@ async fn replay(op: Op) -> usize {
                 std::fs::write(dir_b.path().join(format!("{VOL}.attach")), glidefs::block::local_record::seal(&r.head().mark.to_le_bytes())).unwrap();
             }
             checked += 1;
-            let b = node(&dir_b, Arc::clone(&state)).await;
+            let b = Arc::new(node(&dir_b, Arc::clone(&state)).await);
             let result = match recover(op, &b, &state, &fx, k, n).await {
                 Ok(()) => dir_and_head_agree(&dir_b, &state).await,
                 e => e,

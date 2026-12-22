@@ -2,7 +2,13 @@
 //! router calls it. Each test states a theorem of the module; `mut_cache_loss_today` turns the first three red.
 
 use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark, may_make_head, map_still_current, superseded};
+use glidefs_kernels::handoff_phase::{Gate, Phase, WritesEnded, writes_ended};
 use glidefs_kernels::head_kernel::{Class, Head, Life, Manifest, create};
+
+/// The proof a clear takes: a closed gate with nothing in flight.
+fn ended() -> WritesEnded {
+    writes_ended(Gate { phase: Phase::Closed, inflight: 0 }).expect("a closed idle gate")
+}
 
 #[test]
 fn a_fresh_cache_over_an_undrained_head_is_refused_not_opened() {
@@ -83,7 +89,9 @@ fn a_failed_create_clears_only_when_quiesced_drained_unsuperseded_and_published(
                 for ahead in [false, true] {
                     let want = q && drained && !fenced && !ahead;
                     assert_eq!(may_clear_failed_create(q, drained, fenced, ahead), want, "{q} {drained} {fenced} {ahead}");
-                    assert_eq!(clear_go_failed_create(q, drained, fenced, ahead).is_some(), want);
+                    if q {
+                        assert_eq!(clear_go_failed_create(&ended(), drained, fenced, ahead).is_some(), want);
+                    }
                 }
             }
         }
@@ -92,9 +100,18 @@ fn a_failed_create_clears_only_when_quiesced_drained_unsuperseded_and_published(
 
 #[test]
 fn the_go_ahead_to_clear_follows_the_teardown_decision() {
-    assert!(clear_go(true, 0, false, false, true, false).is_some());
-    assert!(clear_go(false, 0, false, false, true, false).is_none(), "not quiesced");
-    assert!(clear_go(true, 0, false, false, true, true).is_none(), "manifest ahead");
+    assert!(clear_go(&ended(), 0, false, false, true, false).is_some());
+    assert!(clear_go(&ended(), 0, false, false, true, true).is_none(), "manifest ahead");
+}
+
+/// No proof, so no clear, from a gate that still admits or still runs a write. Red under `mut_writes_ended_ignores_inflight`.
+#[test]
+fn a_clear_needs_a_closed_gate_with_nothing_in_flight() {
+    for phase in [Phase::Serving, Phase::Frozen, Phase::Cut, Phase::Closed] {
+        for inflight in [0, 1] {
+            assert_eq!(writes_ended(Gate { phase, inflight }).is_some(), phase == Phase::Closed && inflight == 0, "{phase:?} {inflight}");
+        }
+    }
 }
 
 /// A head of incarnation `inc` last seized by `holder`, holding `mark`.

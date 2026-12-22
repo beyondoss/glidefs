@@ -16,12 +16,9 @@ Documentation=https://github.com/paraglidehq/glidefs
 After=network-online.target
 Wants=network-online.target
 
-# At-most-once-per-minute restart cap. Without it, a fast spin loop on
-# a startup bug can allocate thousands of orphan ublk kernel devices in
-# minutes (each restart attempt registers fresh /dev/ublkbN entries
-# that stay around in QUIESCED if the daemon never finishes startup).
-StartLimitIntervalSec=60
-StartLimitBurst=1
+# No start limit: a start that fails on an error that passes (a disk read) must be tried again, or one error leaves the node serving nothing
+# until somebody runs `systemctl reset-failed`. The restarts below back off to one a minute.
+StartLimitIntervalSec=0
 
 [Service]
 # Type=notify: the daemon signals readiness via sd_notify(READY=1)
@@ -42,11 +39,12 @@ NotifyAccess=main
 # canonical "rolling restart" entry point.
 ExecReload=/bin/kill -HUP $MAINPID
 
-# Cap auto-restart. Operators get a clear "service failed" with
-# `systemctl status` instead of silent kernel-state damage from a spin
-# loop.
+# Restart for as long as it fails, 10 s apart at first and 60 s at most. A failed start registers no device
+# (`Type=notify`: recovery runs before READY=1), so the loop leaves nothing behind.
 Restart=on-failure
 RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=60
 
 # Daemon recovery scales with QUIESCED device count + handler load.
 # 600s gives headroom for ~1000 exports.

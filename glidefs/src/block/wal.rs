@@ -708,8 +708,8 @@ impl Wal {
             let zero_records = corrupt_at.iter().filter(|(i, _, _)| bad_zero.get(i).is_some_and(|(_, zero)| *zero)).count();
             tracing::error!(
                 corrupt = tally.corrupt,
-                first_offset = first.and_then(|(i, _, _)| bad_zero.get(i)).map(|(at, _)| WAL_HEADER_BYTES + at),
-                last_offset = last.map(|(i, _, _)| *i).and_then(|i| bad_zero.get(&i)).map(|(at, _)| WAL_HEADER_BYTES + at),
+                first_offset = first.and_then(|(i, _, _)| bad_zero.get(&i)).map(|(at, _)| WAL_HEADER_BYTES + at),
+                last_offset = last.map(|(i, _, _)| i).and_then(|i| bad_zero.get(&i)).map(|(at, _)| WAL_HEADER_BYTES + at),
                 zero_records,
                 ref_started = ?first.and_then(|(_, s, _)| s),
                 witness_done = ?first.and_then(|(_, _, d)| d),

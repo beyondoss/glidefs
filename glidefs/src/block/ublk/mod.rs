@@ -131,6 +131,9 @@ pub struct UblkServer {
     device_map: Arc<device_map::DeviceMap>,
     /// The ids the previous run persisted, read once: a lookup per add used to read and parse the file under the mutex.
     startup_ids: Option<HashMap<String, i32>>,
+    /// Names the map keeps with no device of this process: the previous run's until each is published, and those [`Self::keep`] holds while
+    /// the node owes them. Only [`Self::forget`] drops one. `None` until the previous run's file was read.
+    kept: Option<HashMap<String, i32>>,
     /// Cached NUMA node of `cache_dir`'s backing block device, resolved
     /// once on first `add_device` / `recover`. `Some(None)` = resolved
     /// and the device reports `numa_node = -1` (single-node host,
@@ -270,6 +273,7 @@ impl UblkServer {
             cache_dir: None,
             device_map: device_map::DeviceMap::new(None),
             startup_ids: None,
+            kept: None,
             cache_dir_numa_node: std::sync::OnceLock::new(),
             pool: Arc::new(pool),
             pending: HashMap::new(),
@@ -448,9 +452,59 @@ impl UblkServer {
 
     /// Record the current device mapping for the writer (`device_map`); no I/O. Await [`Self::flush`] with the mutex dropped to know it
     /// is on disk.
-    fn persist_devices(&self) {
-        let ids = self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_id())).collect();
-        self.device_map.record(ids);
+    fn persist_devices(&mut self) {
+        let mut ids: HashMap<String, i32> = match self.kept() {
+            Ok(k) => k.clone(),
+            // The previous map cannot be read, so what it names is unknown: it is left as it is.
+            Err(e) => {
+                tracing::error!(error = %e, "the ublk device map cannot be read: not rewritten");
+                return;
+            }
+        };
+        ids.extend(self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_id())));
+        self.device_map.record(ids.into_iter().collect());
+    }
+
+    fn kept(&mut self) -> anyhow::Result<&mut HashMap<String, i32>> {
+        if self.kept.is_none() {
+            self.kept = Some(self.load_persisted_indices()?);
+        }
+        Ok(self.kept.get_or_insert_default())
+    }
+
+    /// `name` has a device of this process: the map names it for that device, not as a kept entry.
+    fn published(&mut self, name: &str) {
+        if let Ok(k) = self.kept() {
+            k.remove(name);
+        }
+    }
+
+    /// Whether this process has a device for `name`.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.devices.contains_key(name)
+    }
+
+    /// Keep `name` in the map while the node owes it, with or without a device. `false`: the map does not name it.
+    pub(crate) fn keep(&mut self, name: &str) -> anyhow::Result<bool> {
+        let id = self.devices.get(name).map(|d| d.dev_id());
+        let kept = self.kept()?;
+        if let Some(id) = id {
+            kept.insert(name.to_string(), id);
+        }
+        let named = kept.contains_key(name);
+        if named {
+            self.persist_devices();
+        }
+        Ok(named)
+    }
+
+    /// Drop `name` from the map. Whether it was kept with no device: one may still be parked for it.
+    pub(crate) fn forget(&mut self, name: &str) -> bool {
+        let was = self.kept().is_ok_and(|k| k.remove(name).is_some());
+        if was {
+            self.persist_devices();
+        }
+        was && !self.devices.contains_key(name)
     }
 
     /// What to await, after dropping the mutex, for every change so far to be in `ublk_devices.json`.
@@ -511,7 +565,7 @@ impl UblkServer {
             // One read of a small file, the first time only: not a kernel call.
             self.startup_ids = Some(self.load_persisted_indices()?);
         }
-        let preferred_id = self.startup_ids.as_ref().and_then(|m| m.get(export_name).copied());
+        let preferred_id = self.kept.as_ref().and_then(|m| m.get(export_name)).or_else(|| self.startup_ids.as_ref().and_then(|m| m.get(export_name))).copied();
         let preferred_node = self.preferred_node();
 
         // Slots, not devices: a device takes its queues, and a device taken for removal leaves the list at once but its queues hold their
@@ -566,6 +620,7 @@ impl UblkServer {
                 if let Some(m) = self.startup_ids.as_mut() {
                     m.remove(export_name);
                 }
+                self.published(export_name);
                 self.devices.insert(export_name.to_string(), device);
                 self.persist_devices();
                 self.log_headroom(export_name);
@@ -839,6 +894,21 @@ impl UblkServer {
     pub async fn recover_quiesced_devices(
         &mut self,
         get_handler: impl Fn(&str) -> Option<Arc<BlockHandler>>,
+        owed: impl Fn(&str) -> bool,
+    ) -> usize {
+        self.scan_devices(None, get_handler, owed).await
+    }
+
+    /// The scan for `name`'s device alone, while others are being added: recovers it onto `handler`, or reclaims it when there is none.
+    pub(crate) async fn recover_quiesced_devices_of(&mut self, name: &str, handler: Option<Arc<BlockHandler>>) -> usize {
+        self.scan_devices(Some(name), |_| handler.clone(), |_| false).await
+    }
+
+    async fn scan_devices(
+        &mut self,
+        only: Option<&str>,
+        get_handler: impl Fn(&str) -> Option<Arc<BlockHandler>>,
+        owed: impl Fn(&str) -> bool,
     ) -> usize {
         if !self.features.recovery {
             tracing::debug!("kernel does not support UBLK_F_USER_RECOVERY, skipping scan");
@@ -902,7 +972,7 @@ impl UblkServer {
         let mut to_recover: Vec<(i32, String, Arc<BlockHandler>, u16)> = Vec::new();
         // (dev id, whether this process's recovery of it failed)
         let mut orphans_to_kill: Vec<(i32, bool)> = Vec::new();
-        for p in probed {
+        for p in probed.into_iter().filter(|p| only.is_none_or(|n| p.export_name.as_deref() == Some(n))) {
             use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
             // A device is placed when its JSON records an export that has a handler.
             let placed = p
@@ -914,14 +984,15 @@ impl UblkServer {
                 .export_name
                 .as_deref()
                 .is_some_and(|e| !reserve_kernel::recover_may_insert(self.entry(e)));
-            match scan_verdict(p.mark, p.state, placed.is_some(), registered) {
+            let owed = p.export_name.as_deref().is_some_and(&owed);
+            match scan_verdict(p.mark, p.state, placed.is_some(), registered, owed) {
                 Scan::Foreign => {
                     // No glidefs mark: another consumer's device, or one whose owner cannot be proven. Never stopped or deleted.
                     SCAN_SKIPPED_UNOWNED.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(dev_id = p.dev_id, state = p.state, mark = p.mark, "ublk device does not carry glidefs's ownership mark; left alone");
                 }
                 Scan::Skip => {
-                    tracing::debug!(dev_id = p.dev_id, state = p.state, "skipping ublk device (LIVE, or its export already has a device)");
+                    tracing::debug!(dev_id = p.dev_id, state = p.state, "skipping ublk device (LIVE, its export has a device, or it is held for a withheld export)");
                 }
                 Scan::Kill => {
                     tracing::warn!(
@@ -993,6 +1064,7 @@ impl UblkServer {
         for outcome in recovered_devices {
             match outcome {
                 Ok((name, dev)) => {
+                    self.published(&name);
                     self.devices.insert(name, dev);
                     recovered += 1;
                 }

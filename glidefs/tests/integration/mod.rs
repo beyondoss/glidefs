@@ -109,7 +109,7 @@ pub async fn hold_head(
         .await
         .unwrap()
     {
-        glidefs::head::Created::Created(handle) => handle,
+        glidefs::head::Created::Created(handle, _) => handle,
         _ => heads.attach(name, 0).await.unwrap(),
     };
     cache.set_head(Arc::new(handle)).await;

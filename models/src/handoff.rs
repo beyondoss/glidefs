@@ -83,7 +83,9 @@ impl G {
         let phase = match self.0 {
             0 => Phase::Serving,
             1 => Phase::Frozen,
-            _ => Phase::Cut,
+            2 => Phase::Cut,
+            // Unreached: a teardown's close is not a transition of this model.
+            _ => Phase::Closed,
         };
         Gate { phase, inflight: u64::from(self.1) }
     }
@@ -92,6 +94,7 @@ impl G {
             Phase::Serving => 0,
             Phase::Frozen => 1,
             Phase::Cut => 2,
+            Phase::Closed => 3,
         };
         G(p, g.inflight as u8)
     }

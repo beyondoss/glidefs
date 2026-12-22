@@ -99,6 +99,9 @@ pub struct NbdDeviceManager {
     dead_conn_timeout: u32,
     /// Directory for persisting device index mapping (enables hot reload).
     cache_dir: Option<PathBuf>,
+    /// Names the map keeps with no device of this process (the previous run's, and those [`Self::keep`] holds); only [`Self::forget`] drops
+    /// one. `None` until the previous run's file was read.
+    kept: Option<HashMap<String, i32>>,
 }
 
 struct NbdDevice {
@@ -123,6 +126,7 @@ impl NbdDeviceManager {
             failures: &DISCONNECT_FAILURES,
             dead_conn_timeout: DEFAULT_DEAD_CONN_TIMEOUT,
             cache_dir: None,
+            kept: None,
         }
     }
 
@@ -171,17 +175,56 @@ impl NbdDeviceManager {
     /// Persist current device mapping to disk: the same atomic write as the ublk map (`device_map::write_file`: a temporary file, fsync,
     /// rename, directory fsync), so a restart reads the old file or the new one, never a torn one. A failed write is counted
     /// (`glidefs_ublk_device_map_write_failures_total` shares the counter) and returned: the caller owns the failure.
-    async fn persist_devices(&self) -> std::io::Result<()> {
+    async fn persist_devices(&mut self) -> std::io::Result<()> {
         use crate::block::device_map::{note_failure, write_file};
         let Some(ref cache_dir) = self.cache_dir else {
             return Ok(());
         };
-        let ids: Vec<(String, i32)> = self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_index)).collect();
+        let mut ids = self.kept()?.clone();
+        ids.extend(self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_index)));
+        let ids: Vec<(String, i32)> = ids.into_iter().collect();
+        let Some(ref cache_dir) = self.cache_dir else {
+            return Ok(());
+        };
         let path = cache_dir.join(DEVICE_MAP_FILE);
         // Off the async worker: a write and two fsyncs.
         let p = path.clone();
         let wrote = tokio::task::spawn_blocking(move || write_file(&p, &ids)).await.map_err(std::io::Error::other).and_then(|r| r);
         wrote.inspect_err(|e| note_failure(&path, e))
+    }
+
+    fn kept(&mut self) -> std::io::Result<&mut HashMap<String, i32>> {
+        if self.kept.is_none() {
+            self.kept = Some(self.load_persisted_indices()?);
+        }
+        Ok(self.kept.get_or_insert_default())
+    }
+
+    /// Whether this process has a device for `name`.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.devices.contains_key(name)
+    }
+
+    /// Keep `name` in the map while the node owes it, with or without a device. `false`: the map does not name it.
+    pub(crate) async fn keep(&mut self, name: &str) -> anyhow::Result<bool> {
+        let id = self.devices.get(name).map(|d| d.dev_index);
+        let kept = self.kept()?;
+        if let Some(id) = id {
+            kept.insert(name.to_string(), id);
+        }
+        let named = kept.contains_key(name);
+        if named {
+            self.persist_devices().await?;
+        }
+        Ok(named)
+    }
+
+    /// Drop `name` from the map.
+    pub(crate) async fn forget(&mut self, name: &str) -> std::io::Result<()> {
+        if self.kept()?.remove(name).is_some() {
+            self.persist_devices().await?;
+        }
+        Ok(())
     }
 
     /// Register an NBD kernel device for an export. Returns `/dev/nbdN`.
@@ -203,6 +246,9 @@ impl NbdDeviceManager {
                 export_name
             );
         }
+
+        // Read before this device is published, so a later removal of it drops its name.
+        self.kept()?;
 
         // Check for a persisted device index from a previous run.
         let persisted = self.load_persisted_indices()?;
@@ -398,6 +444,7 @@ impl NbdDeviceManager {
             "nbd kernel device registered"
         );
 
+        self.kept()?.remove(export_name);
         self.devices.insert(
             export_name.to_string(),
             NbdDevice {
@@ -853,6 +900,23 @@ mod tests {
         Ok(())
     }
 
+    /// A name the previous run's map held stays in every later write until it is detached or purged, device or none: a restart still finds an
+    /// export the node owes and could not open.
+    #[tokio::test]
+    async fn the_map_keeps_a_name_with_no_device_until_it_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DEVICE_MAP_FILE);
+        std::fs::write(&path, r#"{"owed":3}"#).unwrap();
+        let mut mgr = manager().with_cache_dir(dir.path().to_path_buf());
+        assert!(mgr.keep("owed").await.unwrap());
+        assert!(!mgr.keep("never-had-one").await.unwrap());
+        mgr.devices.insert("other".into(), fake(1));
+        mgr.persist_devices().await.unwrap();
+        assert_eq!(crate::block::device_map::load(&path).unwrap().get("owed"), Some(&3));
+        mgr.forget("owed").await.unwrap();
+        assert_eq!(crate::block::device_map::load(&path).unwrap().into_keys().collect::<Vec<_>>(), ["other"]);
+    }
+
     /// The nbd map is written by the atomic writer: the file holds every device, no temporary file is left, a stray one a crash left is swept
     /// at load, and a restart's loader reads the entries back.
     #[tokio::test]
@@ -874,7 +938,7 @@ mod tests {
     #[tokio::test]
     async fn an_nbd_map_that_cannot_be_written_is_an_error_and_counted() {
         let dir = tempfile::tempdir().unwrap();
-        let mgr = manager().with_cache_dir(dir.path().join("no-such-dir"));
+        let mut mgr = manager().with_cache_dir(dir.path().join("no-such-dir"));
         let before = WRITE_FAILURES.load(Ordering::Relaxed);
         assert!(mgr.persist_devices().await.is_err());
         assert!(WRITE_FAILURES.load(Ordering::Relaxed) > before);

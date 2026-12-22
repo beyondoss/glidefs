@@ -1,7 +1,8 @@
 //! `attach_kernel`: an attach keeps an export only when it saved, its head is `Live` and, if it needs a device, a device is registered; a dropped
 //! attach does not count a registration still running as one. Red under `mut_attach_keeps_deviceless`, `mut_attach_answers_before_live` and
 //! `mut_drop_counts_inflight_registration`. One attach of a name at a time; red under `mut_attach_no_hold`.
-use glidefs_kernels::attach_kernel::{attach_admit, attach_fate, drop_fate, Admit, Fate};
+//! A failed create deletes only the head it wrote; red under `mut_unwind_deletes_adopted`.
+use glidefs_kernels::attach_kernel::{attach_admit, attach_fate, drop_fate, unwind_purge, Admit, Fate, Know, Purge};
 
 const B: [bool; 2] = [false, true];
 
@@ -54,4 +55,14 @@ fn a_dropped_attach_does_not_count_a_registration_still_running() {
 fn a_held_name_admits_no_second_attach() {
     assert_eq!(attach_admit(true), Admit::Retry);
     assert_eq!(attach_admit(false), Admit::Admit, "a name no attach holds is admitted");
+}
+
+#[test]
+fn an_unwind_deletes_only_a_head_its_create_wrote() {
+    for admitted in [Know::Yes, Know::No, Know::Unknown] {
+        assert_eq!(unwind_purge(false, admitted), Purge::Keep, "an adopted head is never deleted: {admitted:?}");
+    }
+    assert_eq!(unwind_purge(true, Know::Yes), Purge::Delete, "the head its create wrote goes with the failed create");
+    assert_eq!(unwind_purge(true, Know::No), Purge::Keep);
+    assert_eq!(unwind_purge(true, Know::Unknown), Purge::Retry);
 }
