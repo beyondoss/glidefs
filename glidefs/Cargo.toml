@@ -431,6 +431,7 @@ mut_rotated_closed_while_kept = ["glidefs-kernels/mut_rotated_closed_while_kept"
 mut_f17_today = ["glidefs-kernels/mut_f17_today"]
 mut_f18_today = ["glidefs-kernels/mut_f18_today"]
 mut_f19_today = ["glidefs-kernels/mut_f19_today"]
+mut_handback_unlogged = ["glidefs-kernels/mut_handback_unlogged"]
 mut_copy_back_syncing_only = ["glidefs-kernels/mut_copy_back_syncing_only"]
 mut_f20_today = ["glidefs-kernels/mut_f20_today"]
 mut_f1_today = ["glidefs-kernels/mut_f1_today"]

@@ -10,6 +10,9 @@
 //!   unlink of the file, on every path, executes this verdict.
 //! * [`skipped_block`]: a block a flush skipped goes back to DIRTY only once its bytes are in the active file, never with the flushing file
 //!   absent.
+//! * [`handback_records`]: a block given back from the flushing file (SYNCING to DIRTY with no guest write: a failed flush, a skipped block)
+//!   is logged. Its bytes are now in the active file, later writes find it DIRTY and log nothing, and recovery reads a block with no record
+//!   newer than the rotation from the flushing file, over every one of those writes.
 //! * [`absent_flushing`]: what a missing flushing file means for a block the map says is SYNCING: evicted only if the `.meta` on disk shows the
 //!   eviction checkpointed; otherwise DIRTY. Absence alone never means "done".
 //! * [`wal_open_verdict`], [`replay_read_verdict`], [`fresh_open_verdict`]: recovery fails closed. A WAL that cannot be opened or read is a typed
@@ -19,12 +22,15 @@
 //! The model ([`Fl`], [`fstep`]) composes the flush's steps over every block (no bound): Write, Rotate, Sync, Evict, Requeue, Snapshot and Commit
 //! of a checkpoint, SyncData, Unlink, and the crash that loses memory (and any byte not synced, E-fsync) and may undo an unlink (E-dir-fsync) and
 //! the recovery that follows. [`inv_a1`], [`inv_a2`], [`inv_b`], [`inv_c`], [`inv_s`], [`inv_w`], [`inv_q`] are its inductive invariants (`inv`); [`thm_f_every_block_is_recoverable`] is the theorem, over every finite sequence of events with crashes and recoveries.
-//! Assumed, not proven here: every `Write` is covered (acknowledged and then FLUSHed or FUA, `durability`'s theorem); the rotated file's bytes are
-//! synced with the guest's FLUSH (`durability::flush_plan`); recovery's source for each block is the one `recopy_verdict` names, over the WAL's
-//! newest record for the block and the durable rotation marker (`.rotation`, written and synced before the rename: a crash between rotation and
-//! the next checkpoint no longer reads a pre-rotation write as a post-rotation one, harness finding H-1); the model idealises that source as the
-//! file holding the block's latest bytes (`ff`), and proves the decision itself separately ([`thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`]).
-//! Not modelled: CLEAN blocks (a claimed `NOT_PRESENT` block mid-materialization; the write buffer carries none across a rotation).
+//! The guest's write logs a record only when it finds its block not DIRTY (`write_order::append_needed_spec`), a give-back logs one when
+//! [`handback_records`] says so, and recovery takes each block from the file [`recopy_verdict`] names, over the block's newest believed record,
+//! the `.meta` and the rotation boundary. So the theorem proves the source recovery picks, not only that some file holds the bytes.
+//! Assumed, not proven here: every `Write` is covered (acknowledged and then FLUSHed or FUA, `durability`'s theorem: its bytes, its block's
+//! newest record and every earlier directory change are durable); the rotated file's bytes are synced with the guest's FLUSH
+//! (`durability::flush_plan`); a give-back's record is believed after a power loss only once a data sync covers its copy (`durability`'s
+//! marker); the rotation boundary (`.rotation`) is written and synced before the rename.
+//! Not modelled: CLEAN blocks (a claimed `NOT_PRESENT` block mid-materialization; the write buffer carries none across a rotation); an append
+//! that fails (`write_order`'s standing obligation).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): the behaviour of origin/main for each suspect.
 //! `mut_f2_today` (the file is unlinked with evictions not yet in the `.meta`), `mut_f3_today` (unlinked with blocks stranded SYNCING),
@@ -32,11 +38,13 @@
 //! block with no flushing file is re-dirtied), `mut_f12_today` (a fresh cache ignores an earlier export's unflushed state), `mut_f14_today`
 //! (an absent flushing file evicts every SYNCING block), `mut_f15_today` (clean-cache bytes are served without a hash check), `mut_f16_today`
 //! (the file is unlinked with a copy from it not yet synced), `mut_f17_today` (recovery ignores the WAL's marks), `mut_f18_today` (recovery
-//! copies over a write after the rotation), `mut_f19_today` (recovery treats every WAL-listed block as written after the rotation),
+//! copies over a write after the rotation), `mut_f19_today` (recovery treats every WAL-listed block as written after the rotation), `mut_handback_unlogged` (a block is given back with no record),
 //! `mut_copy_back_syncing_only` (the handoff successor's pick: only SYNCING blocks are copied back).
 
 #[cfg(verus_only)]
 use crate::flush_kernel::{step_spec, Event};
+#[cfg(verus_only)]
+use crate::write_order::append_needed_spec;
 use crate::flush_kernel::Phase;
 use vstd::prelude::*;
 
@@ -228,8 +236,16 @@ pub struct Fl {
     pub ff: spec_fn(int) -> bool,
     /// The manifest in the store names the block's latest content.
     pub store: spec_fn(int) -> bool,
-    /// The sequence of the WAL entry of the block's latest write (0: none).
+    /// The sequence of the block's newest WAL record that a power loss leaves believed (0: none).
     pub wseq: spec_fn(int) -> int,
+    /// The sequence of the newest record appended for the block (a give-back's is not believed until a sync covers it).
+    pub wrec: spec_fn(int) -> int,
+    /// The sequence of the newest write that was in the active file at the last rotation (the `.rotation` marker).
+    pub boundary: int,
+    /// Recovery copied from the flushing file and has not yet unlinked it: no write is served.
+    pub recovering: bool,
+    /// The flushing file's unlink is not yet covered by a directory fsync: a power loss may undo it.
+    pub unlinking: bool,
     /// The flushing file exists on disk.
     pub has_f: bool,
     /// The cache is running (not crashed).
@@ -260,7 +276,7 @@ pub enum FEvent {
     Evict { b: int, covered: bool },
     /// A failed flush copies the block's bytes from the flushing file to the active file and gives it back.
     Requeue { b: int },
-    /// A checkpoint takes its snapshot of the block states.
+    /// A checkpoint takes its snapshot of the block states and syncs the data file.
     Snapshot,
     /// The checkpoint's `.meta` is durable.
     Commit,
@@ -270,9 +286,9 @@ pub enum FEvent {
     Unlink { syncing: u64 },
     /// Power loss: memory is gone; an unlink not yet durable may be undone (`resurrect`: E-dir-fsync does not hold for it).
     Crash { resurrect: bool },
-    /// Recovery: the `.meta` and the WAL give each block its phase, and a block that needs flushing and whose bytes are only in the flushing file
-    /// is copied from it (the copy is not synced).
-    Recover,
+    /// Recovery: the `.meta` and the WAL give each block its phase, and a block `recopy_spec` sends to the flushing file is copied from it (the
+    /// copy is not synced). `kept`: the blocks whose records at or below the `.meta`'s sequence the WAL still holds (no checkpoint truncated it).
+    Recover { kept: spec_fn(int) -> bool },
 }
 
 pub open spec fn none_syncing(f: Fl) -> bool {
@@ -294,17 +310,60 @@ pub open spec fn needs(f: Fl, b: int) -> bool {
     recovered_spec((f.meta)(b), marked(f, b)) == Phase::Dirty
 }
 
+/// The record a give-back of block `b` in phase `p` leaves as its newest.
+pub open spec fn handback_record(f: Fl, b: int, p: Phase) -> int {
+    if handback_records_spec(p) { f.seq + 1 } else { (f.wrec)(b) }
+}
+
+/// The record a guest write leaves as its block's newest: a new one unless the block is already DIRTY (`write_order::append_needed_spec`, with
+/// no obligation standing).
+pub open spec fn write_record(f: Fl, b: int) -> int {
+    if append_needed_spec((f.phase)(b) != Phase::Dirty, 0) { f.seq + 1 } else { (f.wrec)(b) }
+}
+
+/// Recovery's choice for a block it flushes again, over the newest record `latest` it replayed for it.
+pub open spec fn source(f: Fl, b: int, latest: Option<u64>) -> Recopy {
+    recopy_spec(recovered_spec((f.meta)(b), marked(f, b)), latest, (f.meta)(b), f.meta_seq as u64, f.boundary as u64)
+}
+
+/// The newest record recovery sees: the WAL holds every record past the `.meta`, and an older one only if `kept`.
+pub open spec fn latest(f: Fl, b: int, kept: bool) -> Option<u64> {
+    if (f.wseq)(b) > 0 && (marked(f, b) || kept) { Some((f.wseq)(b) as u64) } else { None }
+}
+
+/// Recovery copies the block from the flushing file.
+pub open spec fn copies(f: Fl, b: int, kept: bool) -> bool {
+    needs(f, b) && f.has_f && source(f, b, latest(f, b, kept)) == Recopy::CopyFromFlushing
+}
+
+/// The file the choice `s` names has the block's latest bytes.
+pub open spec fn holds(f: Fl, b: int, s: Recopy) -> bool {
+    match s {
+        Recopy::CopyFromFlushing => (f.ff)(b),
+        Recopy::KeepActive => (f.ad)(b),
+        Recopy::Skip => false,
+    }
+}
+
+/// Whatever the WAL still holds, the file recovery takes the block from has its latest bytes.
+pub open spec fn right_source(f: Fl, b: int) -> bool {
+    holds(f, b, source(f, b, latest(f, b, true))) && holds(f, b, source(f, b, latest(f, b, false)))
+}
+
 pub open spec fn enabled(f: Fl, e: FEvent) -> bool {
     match e {
-        FEvent::Crash { resurrect } => resurrect ==> !f.has_f,
-        FEvent::Recover => !f.up,
+        FEvent::Crash { resurrect } => resurrect ==> !f.has_f && f.unlinking,
+        FEvent::Recover { kept } => !f.up,
         _ => f.up && match e {
+            // No write is served between recovery's copy-back and its unlink (`init`, `recover_pending_flush_file`). 2^64 records are
+            // unreachable.
+            FEvent::Write { b } => !f.recovering && f.seq < u64::MAX,
             FEvent::Rotate => !f.has_f && f.synced >= f.copied,
             FEvent::Sync { b } => (f.phase)(b) == Phase::Syncing,
             // An eviction names `covered` only when the store holds the claimed content. (2^64 evictions or copies are unreachable.)
             FEvent::Evict { b, covered } => (covered ==> (f.store)(b)) && f.evicted < u64::MAX,
             // The copy can only read what the flushing file holds.
-            FEvent::Requeue { b } => ((f.phase)(b) == Phase::Syncing ==> (f.has_f && (f.ff)(b))) && f.copied < u64::MAX,
+            FEvent::Requeue { b } => ((f.phase)(b) == Phase::Syncing ==> (f.has_f && (f.ff)(b))) && f.copied < u64::MAX && f.seq < u64::MAX,
             FEvent::Unlink { syncing } => f.has_f && counts_match(f, syncing)
                 && unlink_spec(syncing, f.evicted, f.ckpt, f.copied, f.synced) == Unlink::Unlink,
             _ => true,
@@ -320,8 +379,10 @@ pub open spec fn fstep(f: Fl, e: FEvent) -> Fl {
             ad: |i: int| if i == b { true } else { (f.ad)(i) },
             ff: |i: int| if i == b { false } else { (f.ff)(i) },
             store: |i: int| if i == b { false } else { (f.store)(i) },
-            wseq: |i: int| if i == b { f.seq + 1 } else { (f.wseq)(i) },
+            wrec: |i: int| if i == b { write_record(f, b) } else { (f.wrec)(i) },
+            wseq: |i: int| if i == b { write_record(f, b) } else { (f.wseq)(i) },
             seq: f.seq + 1,
+            unlinking: false,
             ..f
         },
         FEvent::Rotate => Fl {
@@ -330,6 +391,9 @@ pub open spec fn fstep(f: Fl, e: FEvent) -> Fl {
             av: |i: int| false,
             ad: |i: int| false,
             has_f: true,
+            boundary: f.seq,
+            recovering: false,
+            unlinking: false,
             ..f
         },
         FEvent::Sync { b } => Fl { store: |i: int| if i == b { true } else { (f.store)(i) }, ..f },
@@ -346,19 +410,29 @@ pub open spec fn fstep(f: Fl, e: FEvent) -> Fl {
             Fl {
                 phase: |i: int| if i == b { step_spec(p, Event::Requeue) } else { (f.phase)(i) },
                 av: |i: int| if i == b && p == Phase::Syncing { true } else { (f.av)(i) },
+                wrec: |i: int| if i == b { handback_record(f, b, p) } else { (f.wrec)(i) },
+                seq: f.seq + 1,
                 copied: if p == Phase::Syncing { (f.copied + 1) as u64 } else { f.copied },
                 ..f
             }
         },
-        FEvent::Snapshot => Fl { snap: f.phase, snap_epoch: f.evicted, snap_seq: f.seq, ..f },
+        FEvent::Snapshot => Fl { snap: f.phase, snap_epoch: f.evicted, snap_seq: f.seq, ad: f.av, synced: f.copied, ..f },
         FEvent::Commit => Fl { meta: f.snap, ckpt: f.snap_epoch, meta_seq: f.snap_seq, ..f },
-        FEvent::SyncData => Fl { ad: f.av, synced: f.copied, ..f },
-        FEvent::Unlink { syncing } => Fl { has_f: false, ..f },
-        FEvent::Crash { resurrect } => Fl { up: false, av: f.ad, has_f: f.has_f || resurrect, ..f },
-        FEvent::Recover => Fl {
+        FEvent::SyncData => Fl { ad: f.av, wseq: f.wrec, synced: f.copied, ..f },
+        FEvent::Unlink { syncing } => Fl { has_f: false, recovering: false, unlinking: true, ..f },
+        FEvent::Crash { resurrect } => Fl {
+            up: false,
+            av: f.ad,
+            wrec: f.wseq,
+            has_f: f.has_f || resurrect,
+            recovering: false,
+            unlinking: false,
+            ..f
+        },
+        FEvent::Recover { kept } => Fl {
             up: true,
             phase: |i: int| recovered_spec((f.meta)(i), marked(f, i)),
-            av: |i: int| (f.ad)(i) || (needs(f, i) && f.has_f && (f.ff)(i)),
+            av: |i: int| if copies(f, i, kept(i)) { (f.ff)(i) } else { (f.ad)(i) },
             snap: f.meta,
             snap_epoch: 0,
             snap_seq: f.meta_seq,
@@ -366,6 +440,7 @@ pub open spec fn fstep(f: Fl, e: FEvent) -> Fl {
             ckpt: 0,
             copied: if f.has_f { 1 } else { 0 },
             synced: 0,
+            recovering: f.has_f,
             ..f
         },
     }
@@ -393,8 +468,8 @@ pub open spec fn inv_a(f: Fl) -> bool {
 pub open spec fn inv_b(f: Fl) -> bool {
     &&& f.ckpt <= f.snap_epoch && f.snap_epoch <= f.evicted
     &&& 0 <= f.meta_seq && f.meta_seq <= f.snap_seq && f.snap_seq <= f.seq
-    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && (stale((f.snap)(b)) || (f.wseq)(b) > f.snap_seq) ==> f.evicted > f.snap_epoch
-    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && (stale((f.meta)(b)) || (f.wseq)(b) > f.meta_seq) ==> f.evicted > f.ckpt
+    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && (stale((f.snap)(b)) || (f.wrec)(b) > f.snap_seq) ==> f.evicted > f.snap_epoch
+    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && (stale((f.meta)(b)) || (f.wrec)(b) > f.meta_seq) ==> f.evicted > f.ckpt
     &&& !f.has_f ==> f.ckpt >= f.evicted
 }
 
@@ -402,8 +477,8 @@ pub open spec fn inv_b(f: Fl) -> bool {
 pub open spec fn inv_c(f: Fl) -> bool {
     forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent ==> {
         &&& (f.store)(b)
-        &&& ((stale((f.meta)(b)) || (f.wseq)(b) > f.meta_seq) ==> f.has_f && (f.ff)(b))
-        &&& ((stale((f.snap)(b)) || (f.wseq)(b) > f.snap_seq) ==> (f.ff)(b))
+        &&& ((stale((f.meta)(b)) || (f.wrec)(b) > f.meta_seq) ==> f.has_f && (f.ff)(b))
+        &&& ((stale((f.snap)(b)) || (f.wrec)(b) > f.snap_seq) ==> (f.ff)(b))
     }
 }
 
@@ -421,21 +496,67 @@ pub open spec fn inv_w(f: Fl) -> bool {
     }
 }
 
-/// No write has a sequence past the newest.
+/// No record has a sequence past the newest, a believed one was appended, and the rotation's boundary is a sequence that was handed out.
 pub open spec fn inv_q(f: Fl) -> bool {
-    forall|b: int| #[trigger] (f.wseq)(b) <= f.seq
+    &&& f.seq <= u64::MAX && 0 <= f.boundary && f.boundary <= f.seq
+    &&& forall|b: int| 0 <= #[trigger] (f.wseq)(b) && (f.wseq)(b) <= (f.wrec)(b) && (f.wrec)(b) <= f.seq
+}
+
+/// What holds of every block, on disk and in a running cache alike: what the `.meta` sends to a flush has a record; a record or a `.meta` from
+/// after the rotation that sends a block to the active file finds its bytes there, durably.
+pub open spec fn inv_r(f: Fl) -> bool {
+    forall|b: int| {
+        &&& (stale((#[trigger] (f.meta)(b))) ==> (f.wseq)(b) > 0)
+        &&& ((f.wseq)(b) > f.boundary ==> (f.ad)(b))
+        &&& ((f.meta)(b) == Phase::Dirty && f.meta_seq > f.boundary ==> (f.ad)(b))
+    }
+}
+
+/// What a running cache keeps besides: a DIRTY or SYNCING block has a record; the snapshot says of the active file only what is durably so; and
+/// while a flushing file exists (or may come back) a block whose latest bytes it does not hold has a record after the rotation that recovery
+/// will see.
+pub open spec fn inv_h(f: Fl) -> bool {
+    forall|b: int| {
+        &&& ((#[trigger] (f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) ==> (f.wseq)(b) > 0)
+        &&& (stale((f.snap)(b)) ==> (f.wseq)(b) > 0)
+        &&& ((f.wrec)(b) > f.boundary ==> (f.av)(b))
+        &&& ((f.ad)(b) ==> (f.av)(b))
+        &&& ((f.snap)(b) == Phase::Dirty && f.snap_seq > f.boundary ==> (f.ad)(b))
+        &&& ((f.has_f || f.unlinking) && ((f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) && !(f.ff)(b) ==> {
+            &&& (f.wseq)(b) > f.boundary
+            &&& ((f.meta)(b) == Phase::Syncing ==> (f.wseq)(b) > f.meta_seq)
+            &&& ((f.snap)(b) == Phase::Syncing ==> (f.wseq)(b) > f.snap_seq)
+        })
+    }
+}
+
+/// The record rule, while a flushing file exists and writes are served: a DIRTY block's record is after the rotation, so a write that finds it
+/// DIRTY and logs nothing is still seen as after it. A block the rotation claimed and nothing wrote has none.
+pub open spec fn inv_g(f: Fl) -> bool {
+    &&& f.recovering ==> f.has_f
+    &&& forall|b: int| {
+        &&& (f.has_f && !f.recovering && #[trigger] (f.phase)(b) == Phase::Dirty ==> {
+            &&& (f.wrec)(b) > f.boundary
+            &&& ((f.meta)(b) == Phase::Syncing ==> (f.wrec)(b) > f.meta_seq)
+            &&& ((f.snap)(b) == Phase::Syncing ==> (f.wrec)(b) > f.snap_seq)
+        })
+        &&& (f.has_f && ((f.phase)(b) == Phase::Syncing || ((f.phase)(b) == Phase::NotPresent && (stale((f.meta)(b)) || stale((f.snap)(b)))))
+            ==> (f.wrec)(b) <= f.boundary)
+    }
 }
 
 pub open spec fn inv_up(f: Fl) -> bool {
-    inv_a(f) && inv_b(f) && inv_c(f) && inv_s(f) && inv_w(f) && inv_q(f)
+    inv_a(f) && inv_b(f) && inv_c(f) && inv_s(f) && inv_w(f) && inv_q(f) && inv_r(f) && inv_h(f) && inv_g(f)
 }
 
-/// What a crash leaves, whatever the memory held: every block recovery flushes again has its bytes durably in the active file or in the flushing
-/// file (which exists); every other block is in the store.
+/// What a crash leaves, whatever the memory held: every block recovery flushes again is taken from a file that has its latest bytes durably (the
+/// active file when the flushing file is gone); every other block is in the store.
 pub open spec fn disk_ok(f: Fl) -> bool {
     &&& 0 <= f.meta_seq && f.meta_seq <= f.seq
-    &&& forall|b: int| #[trigger] (f.wseq)(b) <= f.seq
-    &&& forall|b: int| #[trigger] needs(f, b) ==> ((f.ad)(b) || (f.has_f && (f.ff)(b)))
+    &&& !f.unlinking && !f.recovering
+    &&& inv_q(f) && inv_r(f)
+    &&& forall|b: int| #[trigger] (f.wrec)(b) == (f.wseq)(b)
+    &&& forall|b: int| #[trigger] needs(f, b) ==> (if f.has_f { right_source(f, b) } else { (f.ad)(b) })
 }
 
 pub open spec fn disk_reads(f: Fl) -> bool {
@@ -448,11 +569,12 @@ pub open spec fn inv(f: Fl) -> bool {
 
 /// A volume nothing has been written to: every block NOT_PRESENT with the store's content, no flushing file, nothing evicted, copied or written.
 pub open spec fn fresh(f: Fl) -> bool {
-    &&& forall|b: int| #![trigger (f.phase)(b)] #![trigger (f.av)(b)] #![trigger (f.wseq)(b)] #![trigger (f.store)(b)]
-        (f.phase)(b) == Phase::NotPresent && !stale((f.meta)(b)) && !stale((f.snap)(b)) && (f.store)(b) && (f.wseq)(b) == 0
+    &&& forall|b: int| #![trigger (f.phase)(b)] #![trigger (f.av)(b)] #![trigger (f.wseq)(b)] #![trigger (f.wrec)(b)] #![trigger (f.store)(b)]
+        #![trigger (f.meta)(b)] #![trigger (f.snap)(b)] #![trigger (f.ad)(b)]
+        (f.phase)(b) == Phase::NotPresent && !stale((f.meta)(b)) && !stale((f.snap)(b)) && (f.store)(b) && (f.wseq)(b) == 0 && (f.wrec)(b) == 0
         && !(f.av)(b) && !(f.ad)(b) && !(f.ff)(b)
     &&& !f.has_f && f.up && f.evicted == 0 && f.snap_epoch == 0 && f.ckpt == 0 && f.copied == 0 && f.synced == 0
-    &&& f.seq == 0 && f.snap_seq == 0 && f.meta_seq == 0
+    &&& f.seq == 0 && f.snap_seq == 0 && f.meta_seq == 0 && f.boundary == 0 && !f.recovering && !f.unlinking
 }
 
 pub proof fn lemma_f_a_fresh_volume_is_in_the_invariants(f: Fl)
@@ -519,12 +641,12 @@ pub proof fn thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta(f
     let w = fstep(f, e);
     match e {
         FEvent::Evict { b, covered } => {
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && (stale((w.snap)(i)) || (w.wseq)(i) > w.snap_seq) implies w.evicted > w.snap_epoch by {
+            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && (stale((w.snap)(i)) || (w.wrec)(i) > w.snap_seq) implies w.evicted > w.snap_epoch by {
                 if i != b {
                     assert((f.phase)(i) == Phase::NotPresent);
                 }
             }
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && (stale((w.meta)(i)) || (w.wseq)(i) > w.meta_seq) implies w.evicted > w.ckpt by {
+            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && (stale((w.meta)(i)) || (w.wrec)(i) > w.meta_seq) implies w.evicted > w.ckpt by {
                 if i != b {
                     assert((f.phase)(i) == Phase::NotPresent);
                 }
@@ -549,8 +671,8 @@ pub proof fn lemma_f_every_step_keeps_inv_c(f: Fl, e: FEvent)
         FEvent::Evict { b, covered } => {
             assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent implies {
                 &&& (w.store)(i)
-                &&& ((stale((w.meta)(i)) || (w.wseq)(i) > w.meta_seq) ==> w.has_f && (w.ff)(i))
-                &&& ((stale((w.snap)(i)) || (w.wseq)(i) > w.snap_seq) ==> (w.ff)(i))
+                &&& ((stale((w.meta)(i)) || (w.wrec)(i) > w.meta_seq) ==> w.has_f && (w.ff)(i))
+                &&& ((stale((w.snap)(i)) || (w.wrec)(i) > w.snap_seq) ==> (w.ff)(i))
             } by {
                 if i != b {
                     assert((f.phase)(i) == Phase::NotPresent);
@@ -561,7 +683,7 @@ pub proof fn lemma_f_every_step_keeps_inv_c(f: Fl, e: FEvent)
     }
 }
 
-/// `inv_s` and `inv_w` hold after every step of a running cache.
+/// `inv_s`, `inv_w` and `inv_q` hold after every step of a running cache.
 pub proof fn lemma_f_every_step_keeps_inv_s_and_inv_w(f: Fl, e: FEvent)
     requires
         f.up,
@@ -573,35 +695,135 @@ pub proof fn lemma_f_every_step_keeps_inv_s_and_inv_w(f: Fl, e: FEvent)
         inv_w(fstep(f, e)),
         inv_q(fstep(f, e)),
 {
+    let w = fstep(f, e);
+    assert forall|b: int| 0 <= #[trigger] (w.wseq)(b) && (w.wseq)(b) <= (w.wrec)(b) && (w.wrec)(b) <= w.seq by {
+        lemma_f_facts(f, b);
+    }
+    assert forall|b: int| {
+        &&& ((#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) ==> stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq)
+        &&& ((w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) ==> stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq
+    } by {
+        lemma_f_facts(f, b);
+        assert(((f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) ==> stale((f.meta)(b)) || (f.wseq)(b) > f.meta_seq);
+        assert(((f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) ==> stale((f.snap)(b)) || (f.wseq)(b) > f.snap_seq);
+    }
 }
 
-/// A crash of a running cache leaves a disk recovery can use: nothing a block needs is only in memory.
+/// `inv_r`, `inv_h` and `inv_g`, the facts recovery's choice rests on, hold after every step of a running cache: a block given back is logged
+/// after the rotation, so no later write that logs nothing is read as one made before it.
+pub proof fn thm_f_a_block_given_back_is_logged_after_the_rotation(f: Fl, e: FEvent)
+    requires
+        f.up,
+        inv_up(f),
+        enabled(f, e),
+        !(e is Crash),
+    ensures
+        inv_r(fstep(f, e)),
+        inv_h(fstep(f, e)),
+        inv_g(fstep(f, e)),
+{
+    let w = fstep(f, e);
+    assert forall|b: int| {
+        &&& (stale((#[trigger] (w.meta)(b))) ==> (w.wseq)(b) > 0)
+        &&& ((w.wseq)(b) > w.boundary ==> (w.ad)(b))
+        &&& ((w.meta)(b) == Phase::Dirty && w.meta_seq > w.boundary ==> (w.ad)(b))
+    } by {
+        lemma_f_facts(f, b);
+    }
+    assert forall|b: int| {
+        &&& ((#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) ==> (w.wseq)(b) > 0)
+        &&& (stale((w.snap)(b)) ==> (w.wseq)(b) > 0)
+        &&& ((w.wrec)(b) > w.boundary ==> (w.av)(b))
+        &&& ((w.ad)(b) ==> (w.av)(b))
+        &&& ((w.snap)(b) == Phase::Dirty && w.snap_seq > w.boundary ==> (w.ad)(b))
+        &&& ((w.has_f || w.unlinking) && ((w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) && !(w.ff)(b) ==> {
+            &&& (w.wseq)(b) > w.boundary
+            &&& ((w.meta)(b) == Phase::Syncing ==> (w.wseq)(b) > w.meta_seq)
+            &&& ((w.snap)(b) == Phase::Syncing ==> (w.wseq)(b) > w.snap_seq)
+        })
+    } by {
+        lemma_f_facts(f, b);
+    }
+    assert(w.recovering ==> w.has_f);
+    assert forall|b: int| {
+        &&& (w.has_f && !w.recovering && #[trigger] (w.phase)(b) == Phase::Dirty ==> {
+            &&& (w.wrec)(b) > w.boundary
+            &&& ((w.meta)(b) == Phase::Syncing ==> (w.wrec)(b) > w.meta_seq)
+            &&& ((w.snap)(b) == Phase::Syncing ==> (w.wrec)(b) > w.snap_seq)
+        })
+        &&& (w.has_f && ((w.phase)(b) == Phase::Syncing || ((w.phase)(b) == Phase::NotPresent && (stale((w.meta)(b)) || stale((w.snap)(b)))))
+            ==> (w.wrec)(b) <= w.boundary)
+    } by {
+        lemma_f_facts(f, b);
+    }
+}
+
+/// The invariants of a running cache, at one block.
+pub proof fn lemma_f_facts(f: Fl, b: int)
+    requires
+        inv_up(f),
+    ensures
+        0 <= (f.wseq)(b) <= (f.wrec)(b) <= f.seq,
+        0 <= f.boundary <= f.seq <= u64::MAX,
+        0 <= f.meta_seq <= f.snap_seq <= f.seq,
+        (f.phase)(b) != Phase::Clean,
+        (f.phase)(b) == Phase::Syncing ==> f.has_f && (f.ff)(b),
+        (f.phase)(b) == Phase::Dirty ==> (f.av)(b) && ((f.ad)(b) || (f.has_f && (f.ff)(b))),
+        (f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing ==> (f.wseq)(b) > 0,
+        stale((f.meta)(b)) || stale((f.snap)(b)) ==> (f.wseq)(b) > 0,
+        (f.wseq)(b) > f.boundary ==> (f.ad)(b),
+        (f.wrec)(b) > f.boundary ==> (f.av)(b),
+        (f.ad)(b) ==> (f.av)(b),
+        (f.meta)(b) == Phase::Dirty && f.meta_seq > f.boundary ==> (f.ad)(b),
+        (f.snap)(b) == Phase::Dirty && f.snap_seq > f.boundary ==> (f.ad)(b),
+        (f.phase)(b) == Phase::NotPresent && (stale((f.meta)(b)) || (f.wrec)(b) > f.meta_seq) ==> f.has_f && (f.ff)(b),
+        (f.has_f || f.unlinking) && ((f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) && !(f.ff)(b) ==> {
+            &&& (f.wseq)(b) > f.boundary
+            &&& ((f.meta)(b) == Phase::Syncing ==> (f.wseq)(b) > f.meta_seq)
+            &&& ((f.snap)(b) == Phase::Syncing ==> (f.wseq)(b) > f.snap_seq)
+        },
+        f.has_f && !f.recovering && (f.phase)(b) == Phase::Dirty ==> {
+            &&& (f.wrec)(b) > f.boundary
+            &&& ((f.meta)(b) == Phase::Syncing ==> (f.wrec)(b) > f.meta_seq)
+            &&& ((f.snap)(b) == Phase::Syncing ==> (f.wrec)(b) > f.snap_seq)
+        },
+        f.has_f && ((f.phase)(b) == Phase::Syncing || ((f.phase)(b) == Phase::NotPresent && (stale((f.meta)(b)) || stale((f.snap)(b)))))
+            ==> (f.wrec)(b) <= f.boundary,
+        f.recovering ==> f.has_f,
+{
+    assert(0 <= (f.wseq)(b) && (f.wseq)(b) <= (f.wrec)(b) && (f.wrec)(b) <= f.seq);
+    let _ = (f.phase)(b);
+    let _ = (f.meta)(b);
+}
+
+/// A crash of a running cache leaves a disk recovery can use: every block it flushes again is taken from a file with the latest bytes.
 pub proof fn lemma_f_a_crash_leaves_a_recoverable_disk(f: Fl, resurrect: bool)
     requires
         f.up,
         inv_up(f),
-        resurrect ==> !f.has_f,
+        resurrect ==> !f.has_f && f.unlinking,
     ensures
         disk_ok(fstep(f, FEvent::Crash { resurrect })),
         disk_reads(fstep(f, FEvent::Crash { resurrect })),
 {
     let w = fstep(f, FEvent::Crash { resurrect });
-    assert forall|b: int| #[trigger] (w.wseq)(b) <= w.seq by {
-        assert((f.wseq)(b) <= f.seq);
+    assert forall|b: int| 0 <= #[trigger] (w.wseq)(b) && (w.wseq)(b) <= (w.wrec)(b) && (w.wrec)(b) <= w.seq by {
+        lemma_f_facts(f, b);
     }
-    assert forall|b: int| #[trigger] needs(w, b) implies ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
-        let p = (f.phase)(b);
+    assert forall|b: int| {
+        &&& (stale((#[trigger] (w.meta)(b))) ==> (w.wseq)(b) > 0)
+        &&& ((w.wseq)(b) > w.boundary ==> (w.ad)(b))
+        &&& ((w.meta)(b) == Phase::Dirty && w.meta_seq > w.boundary ==> (w.ad)(b))
+    } by {
+        lemma_f_facts(f, b);
+    }
+    assert forall|b: int| #[trigger] needs(w, b) implies (if w.has_f { right_source(w, b) } else { (w.ad)(b) }) by {
+        lemma_f_facts(f, b);
         assert(needs(f, b));
-        assert(p != Phase::Clean);
-        if p == Phase::NotPresent {
-            assert(stale((f.meta)(b)) || marked(f, b));
-        }
     }
     assert forall|b: int| !#[trigger] needs(w, b) implies (w.store)(b) by {
-        let p = (f.phase)(b);
+        lemma_f_facts(f, b);
         assert(!needs(f, b));
-        assert(p != Phase::Clean);
-        assert(p != Phase::Dirty && p != Phase::Syncing);
     }
 }
 
@@ -611,13 +833,25 @@ pub proof fn lemma_f_a_second_crash_keeps_the_disk_recoverable(f: Fl, resurrect:
         !f.up,
         disk_ok(f),
         disk_reads(f),
-        resurrect ==> !f.has_f,
+        resurrect ==> !f.has_f && f.unlinking,
     ensures
         disk_ok(fstep(f, FEvent::Crash { resurrect })),
         disk_reads(fstep(f, FEvent::Crash { resurrect })),
 {
     let w = fstep(f, FEvent::Crash { resurrect });
-    assert forall|b: int| #[trigger] needs(w, b) implies ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
+    assert forall|b: int| #[trigger] (w.wrec)(b) == (w.wseq)(b) by {}
+    assert forall|b: int| 0 <= #[trigger] (w.wseq)(b) && (w.wseq)(b) <= (w.wrec)(b) && (w.wrec)(b) <= w.seq by {
+        lemma_f_disk_block(f, b);
+    }
+    assert forall|b: int| {
+        &&& (stale((#[trigger] (w.meta)(b))) ==> (w.wseq)(b) > 0)
+        &&& ((w.wseq)(b) > w.boundary ==> (w.ad)(b))
+        &&& ((w.meta)(b) == Phase::Dirty && w.meta_seq > w.boundary ==> (w.ad)(b))
+    } by {
+        lemma_f_disk_block(f, b);
+    }
+    assert forall|b: int| #[trigger] needs(w, b) implies (if w.has_f { right_source(w, b) } else { (w.ad)(b) }) by {
+        lemma_f_disk_block(f, b);
         assert(needs(f, b));
     }
     assert forall|b: int| !#[trigger] needs(w, b) implies (w.store)(b) by {
@@ -625,46 +859,116 @@ pub proof fn lemma_f_a_second_crash_keeps_the_disk_recoverable(f: Fl, resurrect:
     }
 }
 
-/// Recovery re-establishes every invariant from a usable disk: a block the `.meta` or the WAL sends to the flush is DIRTY with its bytes in the
-/// active file (copied from the flushing file if need be, not yet synced, so the flushing file stays: `copied > synced`), every other block is
-/// NOT_PRESENT and in the store.
-pub proof fn lemma_f_recovery_re_establishes_the_invariants(f: Fl)
+/// Recovery re-establishes every invariant from a usable disk: a block the `.meta` or the WAL sends to the flush is DIRTY with its latest bytes
+/// in the active file (copied from the flushing file if `recopy_spec` says so, not yet synced, so the flushing file stays: `copied > synced`),
+/// every other block is NOT_PRESENT and in the store.
+pub proof fn lemma_f_recovery_re_establishes_the_invariants(f: Fl, kept: spec_fn(int) -> bool)
     requires
         !f.up,
         disk_ok(f),
         disk_reads(f),
     ensures
-        inv_up(fstep(f, FEvent::Recover)),
+        inv_up(fstep(f, FEvent::Recover { kept })),
 {
-    let w = fstep(f, FEvent::Recover);
+    let w = fstep(f, FEvent::Recover { kept });
+    // What recovery finds at one block: the source it takes has the bytes.
+    assert forall|b: int| #[trigger] needs(f, b) implies (w.av)(b) && ((w.ad)(b) || (w.has_f && (w.ff)(b))) && (f.wseq)(b) > 0
+        && (w.has_f && !(w.ff)(b) ==> (f.wseq)(b) > f.boundary && ((f.meta)(b) == Phase::Syncing ==> (f.wseq)(b) > f.meta_seq)) by {
+        lemma_f_disk_block(f, b);
+    }
+    assert forall|b: int| {
+        &&& ((#[trigger] (w.phase)(b) == Phase::Syncing) ==> w.has_f && (w.ff)(b))
+        &&& (w.phase)(b) != Phase::Clean
+    } by {}
     assert forall|b: int| #[trigger] (w.phase)(b) == Phase::Dirty implies (w.av)(b) && ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
         assert(needs(f, b));
     }
     assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent implies {
         &&& (w.store)(b)
-        &&& ((stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq) ==> w.has_f && (w.ff)(b))
-        &&& ((stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq) ==> (w.ff)(b))
+        &&& ((stale((w.meta)(b)) || (w.wrec)(b) > w.meta_seq) ==> w.has_f && (w.ff)(b))
+        &&& ((stale((w.snap)(b)) || (w.wrec)(b) > w.snap_seq) ==> (w.ff)(b))
     } by {
+        lemma_f_disk_block(f, b);
         assert(!needs(f, b));
     }
     assert forall|b: int| #[trigger] (w.av)(b) && !(w.ad)(b) implies w.copied > w.synced by {
-        assert(needs(f, b));
+        assert(copies(f, b, kept(b)));
     }
-    assert forall|b: int| (#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) implies stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq by {
-        assert(needs(f, b));
+    assert forall|b: int| {
+        &&& ((#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) ==> stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq)
+        &&& ((w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) ==> stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq
+    } by {
+        if (w.phase)(b) == Phase::Dirty {
+            assert(needs(f, b));
+        }
     }
-    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent && (stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq) implies w.evicted > w.snap_epoch by {
+    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent && (stale((w.snap)(b)) || (w.wrec)(b) > w.snap_seq) implies w.evicted > w.snap_epoch by {
+        lemma_f_disk_block(f, b);
         assert(!needs(f, b));
     }
-    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent && (stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq) implies w.evicted > w.ckpt by {
+    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent && (stale((w.meta)(b)) || (w.wrec)(b) > w.meta_seq) implies w.evicted > w.ckpt by {
+        lemma_f_disk_block(f, b);
         assert(!needs(f, b));
     }
-    assert forall|b: int| #[trigger] (w.phase)(b) != Phase::Clean && ((w.phase)(b) == Phase::Syncing ==> w.has_f && (w.ff)(b)) by {
-        assert((w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::NotPresent);
+    assert forall|b: int| 0 <= #[trigger] (w.wseq)(b) && (w.wseq)(b) <= (w.wrec)(b) && (w.wrec)(b) <= w.seq by {
+        lemma_f_disk_block(f, b);
     }
-    assert forall|b: int| (#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) implies stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq by {
-        assert(needs(f, b));
+    assert forall|b: int| {
+        &&& (stale((#[trigger] (w.meta)(b))) ==> (w.wseq)(b) > 0)
+        &&& ((w.wseq)(b) > w.boundary ==> (w.ad)(b))
+        &&& ((w.meta)(b) == Phase::Dirty && w.meta_seq > w.boundary ==> (w.ad)(b))
+    } by {
+        lemma_f_disk_block(f, b);
     }
+    assert forall|b: int| {
+        &&& ((#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) ==> (w.wseq)(b) > 0)
+        &&& (stale((w.snap)(b)) ==> (w.wseq)(b) > 0)
+        &&& ((w.wrec)(b) > w.boundary ==> (w.av)(b))
+        &&& ((w.ad)(b) ==> (w.av)(b))
+        &&& ((w.snap)(b) == Phase::Dirty && w.snap_seq > w.boundary ==> (w.ad)(b))
+        &&& ((w.has_f || w.unlinking) && ((w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) && !(w.ff)(b) ==> {
+            &&& (w.wseq)(b) > w.boundary
+            &&& ((w.meta)(b) == Phase::Syncing ==> (w.wseq)(b) > w.meta_seq)
+            &&& ((w.snap)(b) == Phase::Syncing ==> (w.wseq)(b) > w.snap_seq)
+        })
+    } by {
+        lemma_f_disk_block(f, b);
+        if (w.phase)(b) == Phase::Dirty {
+            assert(needs(f, b));
+        }
+    }
+    assert forall|b: int| {
+        &&& (w.has_f && !w.recovering && #[trigger] (w.phase)(b) == Phase::Dirty ==> {
+            &&& (w.wrec)(b) > w.boundary
+            &&& ((w.meta)(b) == Phase::Syncing ==> (w.wrec)(b) > w.meta_seq)
+            &&& ((w.snap)(b) == Phase::Syncing ==> (w.wrec)(b) > w.snap_seq)
+        })
+        &&& (w.has_f && ((w.phase)(b) == Phase::Syncing || ((w.phase)(b) == Phase::NotPresent && (stale((w.meta)(b)) || stale((w.snap)(b)))))
+            ==> (w.wrec)(b) <= w.boundary)
+    } by {
+        if (w.phase)(b) == Phase::NotPresent {
+            assert(!needs(f, b));
+        }
+    }
+}
+
+/// The disk's facts at one block.
+pub proof fn lemma_f_disk_block(f: Fl, b: int)
+    requires
+        disk_ok(f),
+    ensures
+        0 <= (f.wseq)(b) <= f.seq,
+        (f.wrec)(b) == (f.wseq)(b),
+        0 <= f.boundary <= f.seq <= u64::MAX,
+        stale((f.meta)(b)) ==> (f.wseq)(b) > 0,
+        (f.wseq)(b) > f.boundary ==> (f.ad)(b),
+        (f.meta)(b) == Phase::Dirty && f.meta_seq > f.boundary ==> (f.ad)(b),
+        needs(f, b) ==> (if f.has_f { right_source(f, b) } else { (f.ad)(b) }),
+        needs(f, b) ==> (f.wseq)(b) > 0,
+{
+    assert((f.wrec)(b) == (f.wseq)(b));
+    assert(0 <= (f.wseq)(b) && (f.wseq)(b) <= (f.wrec)(b) && (f.wrec)(b) <= f.seq);
+    let _ = (f.meta)(b);
 }
 
 /// Every event keeps the invariant `inv`: a running cache's steps keep `inv_up`; a crash leaves a usable disk; recovery gives `inv_up` back.
@@ -683,8 +987,8 @@ pub proof fn lemma_every_event_keeps_inv(f: Fl, e: FEvent)
                 lemma_f_a_second_crash_keeps_the_disk_recoverable(f, resurrect);
             }
         },
-        FEvent::Recover => {
-            lemma_f_recovery_re_establishes_the_invariants(f);
+        FEvent::Recover { kept } => {
+            lemma_f_recovery_re_establishes_the_invariants(f, kept);
         },
         _ => {
             thm_f_the_flushing_file_stays_while_a_block_is_stranded(f, e);
@@ -692,6 +996,7 @@ pub proof fn lemma_every_event_keeps_inv(f: Fl, e: FEvent)
             thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta(f, e);
             lemma_f_every_step_keeps_inv_c(f, e);
             lemma_f_every_step_keeps_inv_s_and_inv_w(f, e);
+            thm_f_a_block_given_back_is_logged_after_the_rotation(f, e);
         },
     }
 }
@@ -726,7 +1031,7 @@ pub proof fn lemma_every_trace_keeps_inv(f: Fl, t: Seq<FEvent>)
 pub open spec fn cycles(f: Fl, n: nat) -> Fl
     decreases n,
 {
-    if n == 0 { f } else { cycles(fstep(fstep(f, FEvent::Crash { resurrect: false }), FEvent::Recover), (n - 1) as nat) }
+    if n == 0 { f } else { cycles(fstep(fstep(f, FEvent::Crash { resurrect: false }), FEvent::Recover { kept: |b: int| false }), (n - 1) as nat) }
 }
 
 pub proof fn lemma_any_number_of_crashes_and_recoveries_keep_inv(f: Fl, n: nat)
@@ -739,15 +1044,15 @@ pub proof fn lemma_any_number_of_crashes_and_recoveries_keep_inv(f: Fl, n: nat)
     if n > 0 {
         let c = fstep(f, FEvent::Crash { resurrect: false });
         lemma_every_event_keeps_inv(f, FEvent::Crash { resurrect: false });
-        lemma_every_event_keeps_inv(c, FEvent::Recover);
-        lemma_any_number_of_crashes_and_recoveries_keep_inv(fstep(c, FEvent::Recover), (n - 1) as nat);
+        lemma_every_event_keeps_inv(c, FEvent::Recover { kept: |b: int| false });
+        lemma_any_number_of_crashes_and_recoveries_keep_inv(fstep(c, FEvent::Recover { kept: |b: int| false }), (n - 1) as nat);
     }
 }
 
-/// What recovery finds for block `b` in the state a crash leaves: if it sends the block to the flush, the bytes are durably in the active file or
-/// in the flushing file (which exists); otherwise the store holds them.
+/// What recovery finds for block `b` in the state a crash leaves: if it sends the block to the flush, the file it takes it from has the latest
+/// bytes durably; otherwise the store holds them.
 pub open spec fn recoverable(f: Fl, b: int) -> bool {
-    (needs(f, b) ==> ((f.ad)(b) || (f.has_f && (f.ff)(b)))) && (!needs(f, b) ==> (f.store)(b))
+    (needs(f, b) ==> (if f.has_f { right_source(f, b) } else { (f.ad)(b) })) && (!needs(f, b) ==> (f.store)(b))
 }
 
 /// The theorem (no bound on the blocks, the writes, flushes, checkpoints, crashes or recoveries): from a fresh volume, in the state after any
@@ -846,6 +1151,30 @@ pub fn skipped_block(p: Phase, ff: Presence, c: Copy) -> (r: Skip)
             Copy::Failed => Skip::Hold,
         },
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// A block given back
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[cfg(not(feature = "mut_handback_unlogged"))]
+pub open spec fn handback_records_spec(p: Phase) -> bool {
+    p == Phase::Syncing
+}
+
+/// Mutation (`mut_handback_unlogged`): the block turns DIRTY with no record, so a later write logs nothing and recovery recopies over it.
+#[cfg(feature = "mut_handback_unlogged")]
+pub open spec fn handback_records_spec(p: Phase) -> bool {
+    false
+}
+
+/// Whether giving back a block in phase `p` (its bytes copied from the flushing file to the active file) appends a WAL record for it. A block no
+/// longer SYNCING was written since the rotation, and that write logged it.
+pub fn handback_records(p: Phase) -> (r: bool)
+    ensures
+        r == handback_records_spec(p),
+{
+    matches!(p, Phase::Syncing) && !cfg!(feature = "mut_handback_unlogged")
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
