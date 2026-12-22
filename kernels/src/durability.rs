@@ -251,7 +251,8 @@ impl SyncLatch {
         self.failed
     }
 
-    /// Another process may have synced these files (a handoff), and this one's descriptors need not see its error. `marked`: the record says
+    /// Another process may have synced these files (a handoff), and a failed sync it was told of before this one opened them is told to no
+    /// descriptor of this one. `marked`: the record says
     /// a sync failed in this boot. `had_record` and `has_record`: the record said "opened in this boot" before, and says it now; a record that
     /// is gone was dropped by a sync that could not mark it ([`record_is_dropped`]).
     /// The row's text: a sync that failed in either process of a handoff latches the one that goes on.
