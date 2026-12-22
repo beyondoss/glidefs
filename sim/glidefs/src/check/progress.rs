@@ -18,7 +18,7 @@
 //! | 409 `fork_source_not_held` | the node is not certain to hold the source, or a resize of it ran there while the call did |
 //! | 409 `unnamed` | a fork of a volume's own snapshot (restore in place), or a promote to a base that may be taken |
 //! | 409 `owner_closed` | an owner's close may have happened |
-//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did (`block/router.rs`, `resize_export`, closes the export and opens it again) |
+//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist |
 //! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source |
@@ -352,6 +352,10 @@ impl Progress {
             self.taken.insert(base);
         }
         if !ok {
+            // A resize that failed may have left the export closed.
+            if matches!(c.op, Control::Resize { .. }) && v.holder == Some(c.on) {
+                v.holder = None;
+            }
             if claims(c.request) {
                 v.held.insert(c.on.node);
             }
@@ -930,6 +934,14 @@ mod tests {
             h.call(N0, 0, RESIZE.0, RESIZE.1, 1).ok().call(N0, vol, during.0, during.1, 1).refused(status, code);
             assert_eq!(h.judge().as_deref(), Some("wrong_refusal"), "{code}: the resize had ended");
         }
+        let mut h = made();
+        h.failed(RESIZE, 1, server_error("unnamed"));
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found"), None, "it may have failed with the export closed");
+        h.call(N0, 0, attach_on(0).0, Request::Attach, 1).ok();
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found").as_deref(), Some("wrong_refusal"), "attached again");
+        let mut h = made();
+        h.failed(DRAIN, 1, server_error("unnamed"));
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found").as_deref(), Some("wrong_refusal"), "a drain closes nothing");
     }
 
     #[test]
