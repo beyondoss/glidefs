@@ -32,7 +32,8 @@
 //! block with no flushing file is re-dirtied), `mut_f12_today` (a fresh cache ignores an earlier export's unflushed state), `mut_f14_today`
 //! (an absent flushing file evicts every SYNCING block), `mut_f15_today` (clean-cache bytes are served without a hash check), `mut_f16_today`
 //! (the file is unlinked with a copy from it not yet synced), `mut_f17_today` (recovery ignores the WAL's marks), `mut_f18_today` (recovery
-//! copies over a write after the rotation), `mut_f19_today` (recovery treats every WAL-listed block as written after the rotation).
+//! copies over a write after the rotation), `mut_f19_today` (recovery treats every WAL-listed block as written after the rotation),
+//! `mut_copy_back_syncing_only` (the handoff successor's pick: only SYNCING blocks are copied back).
 
 #[cfg(verus_only)]
 use crate::flush_kernel::{step_spec, Event};
@@ -990,9 +991,22 @@ pub open spec fn latest_before_rotation(wal_latest: Option<u64>, meta: Phase, me
     }
 }
 
-#[cfg(not(any(feature = "mut_f18_today", feature = "mut_f19_today")))]
+#[cfg(not(any(feature = "mut_f18_today", feature = "mut_f19_today", feature = "mut_copy_back_syncing_only")))]
 pub open spec fn recopy_spec(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> Recopy {
     if !(map == Phase::Dirty || map == Phase::Syncing) {
+        Recopy::Skip
+    } else if latest_before_rotation(wal_latest, meta, meta_seq, boundary) {
+        Recopy::CopyFromFlushing
+    } else {
+        Recopy::KeepActive
+    }
+}
+
+/// Mutation (`mut_copy_back_syncing_only`): the handoff successor's own pick, only the blocks SYNCING, so a block the `.meta` from before
+/// the rotation lists DIRTY stays in the flushing file, which is then unlinked.
+#[cfg(feature = "mut_copy_back_syncing_only")]
+pub open spec fn recopy_spec(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> Recopy {
+    if map != Phase::Syncing {
         Recopy::Skip
     } else if latest_before_rotation(wal_latest, meta, meta_seq, boundary) {
         Recopy::CopyFromFlushing
@@ -1028,6 +1042,9 @@ pub fn recopy_verdict(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq
         Phase::Dirty | Phase::Syncing => {},
         _ => return Recopy::Skip,
     }
+    if cfg!(feature = "mut_copy_back_syncing_only") && !matches!(map, Phase::Syncing) {
+        return Recopy::Skip;
+    }
     if cfg!(feature = "mut_f18_today") {
         return Recopy::CopyFromFlushing;
     }
@@ -1057,6 +1074,23 @@ pub proof fn thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotatio
         wal_latest is Some ==> (recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::KeepActive <==> wal_latest->Some_0 > boundary),
         wal_latest is None && meta_seq <= boundary ==> recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::CopyFromFlushing,
         wal_latest is None && meta == Phase::Syncing ==> recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::CopyFromFlushing,
+{
+}
+
+/// The unlink: the flushing file is unlinked only after the copy-back has judged every block the `.meta` or the WAL names, over its
+/// recovered phase (`init::copy_back_flushing`, the one copy-back of a cold open and of a takeover). A block whose bytes are only in the
+/// file (it needs a flush and its newest write is before the rotation) is copied, so none is left behind.
+pub proof fn thm_f_no_block_whose_bytes_are_only_in_the_flushing_file_is_left_behind(
+    meta: Phase,
+    wal_latest: Option<u64>,
+    meta_seq: u64,
+    boundary: u64,
+)
+    requires
+        recovered_spec(meta, wal_latest is Some) == Phase::Dirty,
+        latest_before_rotation(wal_latest, meta, meta_seq, boundary),
+    ensures
+        recopy_spec(recovered_spec(meta, wal_latest is Some), wal_latest, meta, meta_seq, boundary) == Recopy::CopyFromFlushing,
 {
 }
 

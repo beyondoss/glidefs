@@ -64,17 +64,29 @@ impl Journal {
         let dir = cache_dir.join("owed");
         let mut owed = Vec::new();
         let mut unreadable = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let file = entry.file_name().to_string_lossy().into_owned();
-                if !file.ends_with(".json") {
-                    continue;
-                }
-                match std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Cleanup>(&b).map_err(|e| e.to_string())) {
-                    Ok(c) => owed.push(c),
-                    Err(why) => unreadable.push((file, why)),
+        // A directory or entry that cannot be read is reported like an unreadable entry, never read as "nothing owed".
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => {
+                for entry in rd {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            unreadable.push((String::new(), e.to_string()));
+                            continue;
+                        }
+                    };
+                    let file = entry.file_name().to_string_lossy().into_owned();
+                    if !file.ends_with(".json") {
+                        continue;
+                    }
+                    match std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Cleanup>(&b).map_err(|e| e.to_string())) {
+                        Ok(c) => owed.push(c),
+                        Err(why) => unreadable.push((file, why)),
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unreadable.push((String::new(), e.to_string())),
         }
         (Journal { dir, io: parking_lot::Mutex::new(()) }, owed, unreadable)
     }
@@ -165,6 +177,16 @@ mod tests {
         j2.retire(&purge, OwedFate::Retire).unwrap();
         j2.retire(&unwind, OwedFate::Keep).unwrap();
         assert_eq!(Journal::open(dir.path()).1.len(), 2, "a Keep verdict removes nothing");
+    }
+
+    /// An `owed` directory that cannot be read is reported, never "nothing owed".
+    #[test]
+    fn an_unreadable_owed_directory_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("owed", dir.path().join("owed")).unwrap(); // ELOOP
+        let (_j, owed, bad) = Journal::open(dir.path());
+        assert!(owed.is_empty());
+        assert_eq!(bad.len(), 1, "{bad:?}");
     }
 
     /// A torn file and a nonce that is not a number are reported, never read as an entry (a nonce of 0 would run the unwind with the wrong identity).

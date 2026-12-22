@@ -45,10 +45,15 @@ impl CreateOnlyMultipart for S3Delete {
     }
 }
 
+fn bounded(reader: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    Arc::new(crate::block::bounded_store::BoundedStore::new(reader))
+}
+
 pub struct ObjectMetaStore {
     /// The head WRITES: one attempt, a 10 s request bound ([`HEAD_WRITE_TIMEOUT`](super::HEAD_WRITE_TIMEOUT)). A write that stalls past it is ambiguous, never retried here.
     store: Arc<dyn ObjectStore>,
-    /// The head READS (get, head, list): the default retry policy. A read repeats safely; only a write must not.
+    /// The head READS (get, head, list): the default retry policy, each waited for by the bytes it carries and sent again when it is not
+    /// answered (`bounded_store`). A read repeats safely; only a write must not.
     reader: Arc<dyn ObjectStore>,
     cd: Arc<dyn CondDelete>,
     base: Path,
@@ -56,12 +61,12 @@ pub struct ObjectMetaStore {
 
 impl ObjectMetaStore {
     pub fn new(store: Arc<dyn ObjectStore>, cd: Arc<dyn CondDelete>, base: Path) -> Self {
-        Self { reader: Arc::clone(&store), store, cd, base }
+        Self { reader: bounded(Arc::clone(&store)), store, cd, base }
     }
 
     /// [`Self::new`] with a reader of its own (the production S3 store: writes are bounded and unretried, reads keep their retries).
     pub fn with_reader(mut self, reader: Arc<dyn ObjectStore>) -> Self {
-        self.reader = reader;
+        self.reader = bounded(reader);
         self
     }
 

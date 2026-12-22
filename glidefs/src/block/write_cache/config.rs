@@ -53,6 +53,11 @@ impl WriteCacheConfig {
         self.cache_dir.join(format!("{}.rotation", self.device_name))
     }
 
+    /// Path to what the next open needs to know of this one: the boot it was opened in, and a failed sync (`LocalSync`).
+    pub fn boot_path(&self) -> PathBuf {
+        self.cache_dir.join(format!("{}.boot", self.device_name))
+    }
+
     /// Path to the held fencing token: 16 bytes, `generation` then `lease_revision`, little-endian. Written (atomically, durably) before an
     /// attach is granted, so a writer that restarts (a kill -9 included) recovers owning the token the store carries instead of `0/0`.
     pub fn token_path(&self) -> PathBuf {

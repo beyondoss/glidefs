@@ -596,8 +596,10 @@ impl Wal {
         // lifetime; fdatasync/fsync only operate on kernel state for that fd
         // and take no userspace buffer, so they are safe to call concurrently.
         door.sync(SyncOf::Wal, || {
+            // SAFETY: as above.
             #[cfg(target_os = "linux")]
             let ret = unsafe { libc::fdatasync(self.fd()) };
+            // SAFETY: as above.
             #[cfg(not(target_os = "linux"))]
             let ret = unsafe { libc::fsync(self.fd()) };
             if ret != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -622,6 +624,7 @@ impl Wal {
     pub fn len(&self) -> io::Result<u64> {
         // SAFETY: `self.fd` is a valid open descriptor owned by `Wal`; `st` is a zeroed out-parameter fstat fills.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         if unsafe { libc::fstat(self.fd(), &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1523,9 +1526,9 @@ mod tests {
             let wal = Wal::open(&wal_path).unwrap();
             append_test_entry(&wal, 1);
             append_test_entry(&wal, 2); // the record that goes bad
-            wal.sync(&LocalSync::new("test")).unwrap();
+            wal.sync(&LocalSync::new("test", dir.path().join("test.boot"))).unwrap();
             append_test_entry(&wal, 3); // the first intact record after it: 1 sync started, 1 completed
-            wal.sync(&LocalSync::new("test")).unwrap();
+            wal.sync(&LocalSync::new("test", dir.path().join("test.boot"))).unwrap();
             append_test_entry(&wal, 4); // 2 completed > 1 started: the sync that began after record 3 covers record 2
         }
         flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES) as u64);
@@ -1547,7 +1550,7 @@ mod tests {
             for i in 1..=3 {
                 append_test_entry(&wal, i);
             }
-            wal.sync(&LocalSync::new("test")).unwrap();
+            wal.sync(&LocalSync::new("test", dir.path().join("test.boot"))).unwrap();
             append_test_entry(&wal, 4); // 1 started, 1 completed
             append_test_entry(&wal, 5); // the same: never covered by a sync that began after record 4
         }
@@ -1635,7 +1638,7 @@ mod tests {
             for i in 4..=5 {
                 append_test_entry(&wal, i);
             }
-            wal.sync(&LocalSync::new("test")).unwrap();
+            wal.sync(&LocalSync::new("test", dir.path().join("test.boot"))).unwrap();
             // A second FLUSH with nothing new appends no marker.
             wal.append_marker(4).unwrap();
         }
