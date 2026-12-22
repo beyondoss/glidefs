@@ -1,0 +1,12 @@
+{
+  "seed": 12410346084534299984,
+  "nodes": 1,
+  "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":5},
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":3,"gap_ms":318,"act":{"Guest":[0,{"Write":{"page":37,"pages":1,"fua":false,"fill":"Own"}}]}},
+    {"id":73,"gap_ms":325,"act":{"Chaos":{"DiskFull":{"node":0,"for_ms":939}}}},
+    {"id":82,"gap_ms":0,"act":{"Chaos":{"Kill":{"node":0,"down_ms":0}}}},
+    {"id":86,"gap_ms":0,"act":{"Chaos":{"FailSyncs":{"node":0,"n":1}}}}
+  ]
+}
