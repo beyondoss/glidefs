@@ -18,7 +18,9 @@ pub struct Boot {
 pub enum Page {
     Zero,
     Written(StepId),
-    /// Neither zeros nor one whole page of one write at its own place.
+    /// A few bits from one whole page of that write at its own place, or (`None`) from zeros.
+    Flipped(Option<StepId>),
+    /// Anything else.
     Garbage,
 }
 
@@ -45,6 +47,9 @@ pub enum What {
     /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.
     NotSimulated { step: StepId },
     Fault { step: StepId, fault: Fault },
+    /// A flipped bit landed in `file`, a name in the node's cache directory. `vol`: whose file it is; `None` for one of the node's own. `page`: the
+    /// volume's page it hit, in a file that holds the volume's data.
+    Rotted { node: NodeId, file: String, vol: Option<Vol>, page: Option<u32> },
     Up(Boot),
     /// The process is gone. `disk` says what it left.
     Down { boot: Boot, disk: DiskLeft },
@@ -174,11 +179,24 @@ pub fn holds(step: StepId, fill: Fill) -> Page {
     }
 }
 
+/// The most bits a page can be off by and still be taken for a flipped one. Two writes' pages differ by hundreds, and so does a torn page.
+const FLIPPED: u32 = 32;
+
 /// What `bytes`, read at `page`, hold.
 pub fn read_stamp(bytes: &[u8], page: u32) -> Page {
     if bytes.iter().all(|b| *b == 0) {
         return Page::Zero;
     }
-    let step = StepId::from_le_bytes(bytes[4..8].try_into().expect("a page"));
-    if bytes == stamp(step, page) || bytes == noise(step, page) { Page::Written(step) } else { Page::Garbage }
+    let word = |at: usize| StepId::from_le_bytes(bytes[at..at + 4].try_into().expect("a page"));
+    let step = word(4);
+    if bytes == stamp(step, page) || bytes == noise(step, page) {
+        return Page::Written(step);
+    }
+    let near = |want: [u8; PAGE]| bytes.iter().zip(want).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>() <= FLIPPED;
+    if near([0; PAGE]) {
+        return Page::Flipped(None);
+    }
+    // The flip may be in the step itself: a stamp says it again, and a page of noise says it once, so every value one bit from that is tried.
+    let mut steps = [step, word(20)].into_iter().chain((0..StepId::BITS).map(|bit| step ^ 1 << bit));
+    steps.find(|&s| near(stamp(s, page)) || near(noise(s, page))).map_or(Page::Garbage, |s| Page::Flipped(Some(s)))
 }

@@ -23,18 +23,20 @@ pub struct Cut {
     /// The volume it was cut from.
     of: Vol,
     pages: BTreeMap<u32, Rc<RefCell<Cell>>>,
+    /// The pages of it whose flipped bits may have been uploaded before it was cut.
+    rot: BTreeSet<u32>,
     /// Where the pages the volume never touched come from.
     origin: Option<Rc<Cut>>,
 }
 
 impl Cut {
     /// Copy volume `of` with these `pages`, itself made from `origin`, for a request sent at `sent` and answered at `now`.
-    pub fn of(of: Vol, pages: &BTreeMap<u32, Content>, origin: Option<&Rc<Cut>>, sent: Time, now: Time) -> Rc<Cut> {
+    pub fn of(of: Vol, pages: &BTreeMap<u32, Content>, rot: BTreeSet<u32>, origin: Option<&Rc<Cut>>, sent: Time, now: Time) -> Rc<Cut> {
         let cell = |c: &Content| {
             let values = c.cut(sent);
             Rc::new(RefCell::new(Cell { cut: values.clone(), values }))
         };
-        Rc::new(Cut { answered: now, of, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), origin: origin.cloned() })
+        Rc::new(Cut { answered: now, of, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), rot, origin: origin.cloned() })
     }
 
     /// `self` also holds what the source held at each of `had`: moments of the same request, whose values something has since removed. A page
@@ -59,12 +61,18 @@ impl Cut {
             Rc::new(RefCell::new(Cell { values: &c.values | &zero, cut: &c.cut | &zero }))
         };
         let pages = self.pages.iter().map(|(p, c)| (*p, cell(c))).collect();
-        Rc::new(Cut { answered: self.answered, of: self.of, pages, origin: self.origin.as_ref().map(|o| o.or_blank()) })
+        let origin = self.origin.as_ref().map(|o| o.or_blank());
+        Rc::new(Cut { answered: self.answered, of: self.of, pages, rot: self.rot.clone(), origin })
     }
 
     /// Whether what `vol` holds is in this copy's ancestry.
     pub fn descends(&self, vol: Vol) -> bool {
         self.of == vol || self.origin.as_ref().is_some_and(|o| o.descends(vol))
+    }
+
+    /// Whether the page's bytes in this copy may carry a flipped bit, its own or an ancestor's.
+    pub fn rotten(&self, page: u32) -> bool {
+        self.rot.contains(&page) || self.origin.as_ref().is_some_and(|o| o.rotten(page))
     }
 
     /// The page's cell; `None` for a page nobody ever wrote.
