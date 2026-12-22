@@ -246,7 +246,12 @@ impl Devices {
     /// The map as the last process left it: a name stays in it until it has a device again or is detached or purged (`ARCHITECTURE.md`, "An export
     /// the node was serving is served again with no request"). An unreadable one names nothing.
     fn open(map: PathBuf) -> Devices {
-        let held = std::fs::read(&map).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // The map is sealed: its JSON, then a checksum (`block/local_record.rs`).
+        let unsealed = |b: Vec<u8>| {
+            let json = b.get(..b.len().checked_sub(4)?)?;
+            (glidefs::block::local_record::seal(json) == b).then(|| serde_json::from_slice(json).ok())?
+        };
+        let held = std::fs::read(&map).ok().and_then(unsealed).unwrap_or_default();
         Devices { map, held: tokio::sync::Mutex::new(held) }
     }
 

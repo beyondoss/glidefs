@@ -516,7 +516,7 @@ impl Control {
                 }
             }
             Reply::Answered(status, said) => {
-                if status >= 500 {
+                if status >= 400 {
                     run.world.history.push(What::Said { step, call, text: said.clone() });
                 }
                 let code = code(status, &said);
