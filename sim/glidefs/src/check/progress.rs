@@ -43,6 +43,8 @@
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | its node's `Down`; an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
+//! | the same, a volume held back: guest I/O finds no export | `Up` | `RECOVERY`; `Settled` |
+//! | a cache latched by a handoff's look at its `.boot` record (`ARCHITECTURE.md`, "A restart is not a power loss"): errors of syncs, as above | a handoff while a read may fail | as a latch |
 //! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
 //! | damage: the same, and `cache_lost`, for a volume with a file hit (all sent there, if the node's) and its forks | `Rotted` | the disk replaced |
 //! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
@@ -96,6 +98,8 @@ pub struct Progress {
     latched: BTreeSet<(NodeId, Vol)>,
     /// When a node's disk may fail a read.
     unreadable: Spans,
+    /// When a start of a node under failing syncs may still hold a volume back.
+    withheld: Spans,
     /// The volumes whose files on a node's disk may have a flipped bit, until that disk is replaced.
     damaged: BTreeSet<(NodeId, Vol)>,
     calls: BTreeMap<(StepId, u32), Call>,
@@ -260,7 +264,15 @@ impl Progress {
                 (node, lasts + extra)
             }
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
-            Fault::Handoff { node } | Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
+            Fault::Handoff { node } => {
+                // The other process's look at the `.boot` record may fail to read it, and a record it cannot read latches the cache.
+                if !clear(&self.unreadable, node, at, at) {
+                    let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| (node, vol));
+                    self.latched.extend(open.collect::<Vec<_>>());
+                }
+                (node, RECOVERY)
+            }
+            Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => {
                 let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| vol);
                 let opening = self.calls.values().filter(|c| c.on.node == node && attaches(c.request)).map(|c| c.vol);
@@ -303,6 +315,7 @@ impl Progress {
         let spans = self.failing.entry(boot.node).or_default();
         if spans.iter().any(|&(_, to)| to == Duration::MAX) {
             spans.push((at, at + RECOVERY));
+            self.withheld.entry(boot.node).or_default().push((at, at + RECOVERY));
         }
     }
 
@@ -640,7 +653,8 @@ impl Progress {
         };
         let synced = matches!(g.io, Io::Flush | Io::Write { fua: true, .. });
         let latched = synced && self.latched.contains(&(node, g.vol));
-        if superseded || moved || past_end || latched || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
+        let withheld = e.starts_with("no export serves") && !clear(&self.withheld, node, g.at, at);
+        if superseded || moved || past_end || latched || withheld || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
             return Ok(());
         }
         broken("unexplained_error", format!("{what}: {e} on a healthy node"))
@@ -691,6 +705,7 @@ impl Rule for Progress {
                 self.settled = true;
                 self.sick.clear();
                 self.failing.clear();
+                self.withheld.clear();
                 self.unreadable.clear();
                 self.vols.values_mut().for_each(|v| v.resizing.clear());
             }
@@ -1306,6 +1321,37 @@ mod tests {
         let mut h = latched();
         h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).ok().io_of(1, N0, Io::Flush, Answer::Ok).io_of(1, N0, Io::Flush, eio());
         assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "another volume, which has flushed since");
+    }
+
+    #[test]
+    fn a_start_under_failing_syncs_may_hold_a_volume_back_for_a_while() {
+        let after = |fault: bool, secs| {
+            let mut h = made();
+            if fault {
+                h.fault(Fault::FailSyncs { node: 0, n: 1 });
+            }
+            let next = Boot { node: 0, boot: 2 };
+            h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(next));
+            h.wait(secs).io(next, W, Answer::IoError("no export serves the device".into()));
+            h.judge()
+        };
+        assert_eq!(after(true, 1), None);
+        assert_eq!(after(true, 3600).as_deref(), Some("unexplained_error"), "it is tried again");
+        assert_eq!(after(false, 1).as_deref(), Some("unexplained_error"), "nothing failed");
+    }
+
+    #[test]
+    fn a_handoff_that_cannot_read_its_record_latches() {
+        let flush = |unreadable: bool| {
+            let mut h = made();
+            if unreadable {
+                h.fault(Fault::FailReads { node: 0, n: 3 });
+            }
+            h.fault(Fault::Handoff { node: 0 }).wait(3600).push(What::Settled).io(N0, Io::Flush, Answer::IoError("IoError".into()));
+            h.judge()
+        };
+        assert_eq!(flush(true), None);
+        assert_eq!(flush(false).as_deref(), Some("unexplained_error"), "a handoff alone latches nothing");
     }
 
     #[test]
