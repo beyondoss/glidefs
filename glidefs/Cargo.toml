@@ -737,6 +737,9 @@ mut_rollback_no_fence = ["glidefs-kernels/mut_rollback_no_fence"]
 mut_rollback_ignores_name = ["glidefs-kernels/mut_rollback_ignores_name"]
 # `mut_seize_keeps_mark_since`: a later attach of the same cache keeps the earlier attach's name.
 mut_seize_keeps_mark_since = ["glidefs-kernels/mut_seize_keeps_mark_since"]
+# A writer that re-opens the same cache: see the kernels' features of the same names.
+mut_restamp_keeps_name = ["glidefs-kernels/mut_restamp_keeps_name"]
+mut_reopen_owes_nothing = ["glidefs-kernels/mut_reopen_owes_nothing"]
 mut_slot_lost_abandons = ["glidefs-kernels/mut_slot_lost_abandons"]
 mut_slot_lost_ignores_v_own = ["glidefs-kernels/mut_slot_lost_ignores_v_own"]
 mut_step_changes_inc = ["glidefs-kernels/mut_step_changes_inc"]

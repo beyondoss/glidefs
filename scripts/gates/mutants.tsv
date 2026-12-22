@@ -625,3 +625,5 @@ mut_zero_held_conflict_halts	y	kernels	-
 mut_request_any_success_relaxes	y	kernels+glidefs:a_small_success_does_not_shorten_a_slow_upload	-
 mut_request_bound_never_grows	y	kernels+glidefs:an_upload_slower_than_its_bound_lands_on_a_later_try	-
 mut_request_unbounded	y	kernels+glidefs:an_attach_is_answered_while_a_pack_put_is_never_answered	-
+mut_restamp_keeps_name	y	kernels+glidefs:a_rollback_named_before_the_writer_came_back_is_refused	-
+mut_reopen_owes_nothing	y	kernels+glidefs:a_rollback_named_before_the_writer_came_back_is_refused	-
