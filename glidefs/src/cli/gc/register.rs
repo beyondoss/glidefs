@@ -14,11 +14,15 @@
 //! claims hold under a lease, so it does not wait for a slow pool without bound. A pool asks at most once in the `chunks/` pass and once per
 //! `p/` pass, so a run that no listing times out in lists at most `1 + 1 + PASSES_PER_RUN` times, however many pools there are.
 //!
-//! Every pool is in flight at once (its pack listing and pass state are held while it waits); `CONCURRENT_POOLS` of them work at a time.
+//! A pool keeps what it listed while it waits, so the run has a budget of listed keys, `HELD_KEYS_BUDGET`: pools start only under it
+//! (`gc_scan::admits`) and a started one charges it as it lists, stopping at it (`gc_scan::may_hold`). One pool at a time may pass it, so a pool
+//! larger than the budget is still collected; a paused pool is not waited for by a listing. So a run holds at most the budget and one pool.
+//! `CONCURRENT_POOLS` of the started ones work at a time. A listing waits for the pools the run still has room to start. Past the budget a run
+//! makes its listings once per batch that fits, so their number grows with keys / budget, never with the number of pools alone.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,7 +37,19 @@ use tracing::error;
 use crate::metastore::{Cas, Created, Failure, MetaStore, Result, Versioned};
 
 /// Pools that work at once.
-const CONCURRENT_POOLS: usize = 16;
+pub(super) const CONCURRENT_POOLS: usize = 16;
+
+/// Listed keys the pools of a run may hold (`gc_scan::admits` starts a pool, `gc_scan::may_hold` lets a started one list on). A `p/` key costs a
+/// candidate, its listing entry and its name in the pass's sets, about 500 bytes (estimated, not measured), so this is about 250 MB. One pool at a
+/// time may pass it: the one too large for it.
+const HELD_KEYS_BUDGET: usize = 500_000;
+
+/// Keys a pool lists between two charges.
+pub(super) const HOLD_EVERY: usize = 1000;
+
+/// What a started pool is charged on top of what it lists. It covers its pass state, and it caps a batch at 1000 pools: a pool answered by a
+/// listing waits for a turn to read its roots, and holds claims under a lease (`LEASE_TTL_MS`) meanwhile.
+pub(super) const POOL_KEYS: usize = 500;
 
 /// The head keys of one listing, by pool: `exports/{pool}/h/{4 hex}/{vol}`.
 pub(super) type HeadKeys = HashMap<String, Vec<String>>;
@@ -51,8 +67,16 @@ pub(super) async fn list_heads(store: &dyn MetaStore) -> Result<HeadKeys> {
 
 #[derive(Default)]
 struct Round {
-    /// Pools that have not finished.
+    /// Pools that have started and not finished, those not started yet, and the keys the started ones hold.
     live: usize,
+    pending: usize,
+    held: usize,
+    /// Started pools that stopped listing for want of room: no listing waits for them.
+    paused: usize,
+    /// The one pool let past the budget.
+    over: Option<String>,
+    #[cfg(test)]
+    peak: usize,
     /// Pools asking that no listing begun yet will answer, and since when the first of them has.
     waiting: usize,
     since: Option<Instant>,
@@ -67,19 +91,47 @@ pub(super) struct Register {
     store: Arc<dyn MetaStore>,
     round: Mutex<Round>,
     changed: Notify,
+    /// Pools start one at a time, in turn: the one at the door waits for room.
+    door: tokio::sync::Mutex<()>,
+    room: Notify,
+    budget: usize,
     turns: Arc<Semaphore>,
     failed: AtomicUsize,
 }
 
 impl Register {
     pub(super) fn new(store: Arc<dyn MetaStore>) -> Arc<Self> {
-        Arc::new(Self { store, round: Mutex::default(), changed: Notify::new(), turns: Arc::new(Semaphore::new(CONCURRENT_POOLS)), failed: AtomicUsize::new(0) })
+        #[cfg(test)]
+        let budget = tests::BUDGET.get();
+        #[cfg(not(test))]
+        let budget = HELD_KEYS_BUDGET;
+        Self::with_budget(store, budget)
     }
 
-    /// The store as `pool`'s content store sees it. Every pool of a run joins before any of them works, and leaves when this is dropped.
+    fn with_budget(store: Arc<dyn MetaStore>, budget: usize) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            round: Mutex::default(),
+            changed: Notify::new(),
+            door: tokio::sync::Mutex::new(()),
+            room: Notify::new(),
+            budget,
+            turns: Arc::new(Semaphore::new(CONCURRENT_POOLS)),
+            failed: AtomicUsize::new(0),
+        })
+    }
+
+    /// The store as `pool`'s content store sees it. Every pool of a run joins before any of them works, starts at its first
+    /// `take_turn`, and leaves when this is dropped.
     pub(super) fn join(self: &Arc<Self>, pool: &str) -> Arc<PoolRegister> {
-        self.round.lock().live += 1;
-        Arc::new(PoolRegister { register: Arc::clone(self), pool: pool.to_string(), turn: Mutex::new(None) })
+        self.round.lock().pending += 1;
+        Arc::new(PoolRegister {
+            register: Arc::clone(self),
+            pool: pool.to_string(),
+            turn: Mutex::new(None),
+            started: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+        })
     }
 
     /// Listings of this run that failed: each pool that waited on one kept everything.
@@ -108,7 +160,8 @@ impl Register {
                     return answer.clone().map_err(Failure::Ambiguous);
                 }
                 let waited = r.since.map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
-                if !r.running && gc_scan::listing_due(r.live, r.waiting, waited) {
+                let admitting = r.pending > 0 && gc_scan::admits(r.held, self.budget);
+                if !r.running && gc_scan::listing_due(r.live - r.paused, r.waiting, waited, admitting) {
                     r.running = true;
                     r.begun += 1;
                     r.waiting = 0;
@@ -152,19 +205,108 @@ pub(super) struct PoolRegister {
     pool: String,
     /// The pool's turn to work, given up while it waits for a listing.
     turn: Mutex<Option<OwnedSemaphorePermit>>,
+    started: AtomicBool,
+    /// The keys this pool is charged.
+    held: AtomicUsize,
 }
 
 impl PoolRegister {
+    /// Wait for a turn to work. The first one starts the pool, once the run has room for what it will list.
     pub(super) async fn take_turn(&self) -> Result<()> {
-        let permit = Arc::clone(&self.register.turns).acquire_owned().await.map_err(|e| Failure::Refused(format!("the run takes no more turns: {e}")))?;
+        let permit = if self.started.load(Ordering::Acquire) { self.permit().await? } else { self.start().await? };
         *self.turn.lock() = Some(permit);
+        Ok(())
+    }
+
+    async fn permit(&self) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(&self.register.turns).acquire_owned().await.map_err(|e| Failure::Refused(format!("the run takes no more turns: {e}")))
+    }
+
+    async fn start(&self) -> Result<OwnedSemaphorePermit> {
+        let register = &*self.register;
+        let _door = register.door.lock().await;
+        loop {
+            let room = register.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            if !gc_scan::admits(register.round.lock().held, register.budget) {
+                room.await;
+                continue;
+            }
+            // Asked for only with room, so a pool that waits for room holds no turn a started one needs.
+            let permit = self.permit().await?;
+            let mut r = register.round.lock();
+            if gc_scan::admits(r.held, register.budget) {
+                r.pending -= 1;
+                r.live += 1;
+                r.held += POOL_KEYS;
+                self.held.store(POOL_KEYS, Ordering::Relaxed);
+                self.started.store(true, Ordering::Release);
+                drop(r);
+                register.changed.notify_waiters();
+                return Ok(permit);
+            }
+        }
+    }
+
+    /// The pool holds `keys` listed keys (the most it has held counts). Past the budget it waits here, its turn given up, until there is room
+    /// or it is the pool let past.
+    pub(super) async fn hold(&self, keys: usize) -> Result<()> {
+        let register = &*self.register;
+        let charge = keys.saturating_add(POOL_KEYS);
+        let mut paused = false;
+        loop {
+            let room = register.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            {
+                let mut r = register.round.lock();
+                let more = charge.saturating_sub(self.held.load(Ordering::Relaxed));
+                let is_over = r.over.as_deref() == Some(self.pool.as_str());
+                if more == 0 || gc_scan::may_hold(r.held, register.budget, is_over, r.over.is_none()) {
+                    if more > 0 {
+                        if !gc_scan::admits(r.held + more, register.budget) && r.over.is_none() {
+                            r.over = Some(self.pool.clone());
+                        }
+                        r.held += more;
+                        self.held.store(charge, Ordering::Relaxed);
+                        #[cfg(test)]
+                        {
+                            r.peak = r.peak.max(r.held);
+                        }
+                    }
+                    r.paused -= usize::from(paused);
+                    break;
+                }
+                if !paused {
+                    paused = true;
+                    r.paused += 1;
+                }
+            }
+            drop(self.turn.lock().take());
+            register.changed.notify_waiters();
+            room.await;
+        }
+        register.changed.notify_waiters();
+        if paused {
+            self.take_turn().await?;
+        }
         Ok(())
     }
 }
 
 impl Drop for PoolRegister {
     fn drop(&mut self) {
-        self.register.round.lock().live -= 1;
+        let mut r = self.register.round.lock();
+        if *self.started.get_mut() {
+            r.live -= 1;
+            r.held -= *self.held.get_mut();
+            r.over.take_if(|over| *over == self.pool);
+        } else {
+            r.pending -= 1;
+        }
+        drop(r);
+        self.register.room.notify_waiters();
         self.register.changed.notify_waiters();
     }
 }
@@ -207,11 +349,37 @@ impl MetaStore for PoolRegister {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::metastore::test_utils::MemMetaStore;
 
+    thread_local! {
+        /// The budget of the registers a test's run makes (a tokio test runs on its own thread).
+        pub(in crate::cli::gc) static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(super::HELD_KEYS_BUDGET) };
+    }
+
     const HEADS: &str = "exports/p/h";
+
+    /// One pool alone lists past the budget; the others stop, are not waited for, and go on when it ends. Red under
+    /// `mut_gc_listing_grows_without_bound`.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_holds_no_more_keys_than_its_budget_and_one_pool() {
+        let register = Register::with_budget(Arc::new(MemMetaStore::default()), 1_000);
+        let (large, other) = (register.join("p"), register.join("q"));
+        large.take_turn().await.unwrap();
+        other.take_turn().await.unwrap();
+        large.hold(5_000).await.unwrap();
+        {
+            let mut more = std::pin::pin!(other.hold(500));
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut more).await.is_err(), "no room");
+            let began = Instant::now();
+            large.list(HEADS).await.unwrap();
+            assert_eq!(began.elapsed(), Duration::ZERO, "a paused pool is not waited for");
+            drop(large);
+            more.await.unwrap();
+        }
+        assert_eq!(register.round.lock().peak, 5_000 + 2 * POOL_KEYS);
+    }
 
     /// A pool's second listing sees a head created after its first: an older listing never answers. Red under `mut_gc_listing_reused`.
     #[tokio::test]
@@ -234,5 +402,21 @@ mod tests {
         let began = Instant::now();
         tokio::time::timeout(Duration::from_secs(3600), pool.list(HEADS)).await.expect("listed").unwrap();
         assert_eq!(began.elapsed(), Duration::from_millis(gc_scan::LISTING_WAIT_MS));
+    }
+
+    /// A pool that would take the run past its budget of keys does not start until one ends, and the listing does not wait for it. Red under
+    /// `mut_gc_pools_admitted_without_bound`.
+    #[tokio::test(start_paused = true)]
+    async fn no_pool_starts_while_the_run_holds_its_budget_of_keys() {
+        let register = Register::with_budget(Arc::new(MemMetaStore::default()), 1_000);
+        let (first, second) = (register.join("p"), register.join("q"));
+        first.take_turn().await.unwrap();
+        first.hold(1_000).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), second.take_turn()).await.is_err(), "no room");
+        let began = Instant::now();
+        first.list(HEADS).await.unwrap();
+        assert_eq!(began.elapsed(), Duration::ZERO, "the pool that cannot start is not waited for");
+        drop(first);
+        second.take_turn().await.unwrap();
     }
 }

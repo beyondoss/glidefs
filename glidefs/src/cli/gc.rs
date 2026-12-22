@@ -288,6 +288,8 @@ struct GcStats {
     total_wipe_refused: usize,
     /// Head listings the run's pools waited on that failed (`register`): those pools kept everything.
     head_listings_failed: usize,
+    /// Root scans whose head listing held no head.
+    empty_head_listings: usize,
     // The v5.1 `p/` pass (`gc_pass::Gc`, `gc/pass.rs`): passes that ended with a verdict, passes that did not (nothing deleted by them), and what the
     // last pass of each pool found and removed.
     passes_done: usize,
@@ -320,6 +322,7 @@ impl GcStats {
         self.claims_failed += other.claims_failed;
         self.total_wipe_refused += other.total_wipe_refused;
         self.head_listings_failed += other.head_listings_failed;
+        self.empty_head_listings += other.empty_head_listings;
         self.manifest_errors += other.manifest_errors;
         self.markers_held_unpublished += other.markers_held_unpublished;
         self.markers_unknown_holder += other.markers_unknown_holder;
@@ -547,6 +550,16 @@ fn exit_verdict(stats: &GcStats) -> Result<()> {
     if stats.total_wipe_refused > 0 {
         anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
     }
+    let unjudged = stats.claims_expired + stats.manifest_errors + stats.chunks_record_not_begun + stats.chunks_record_lost;
+    if unjudged > 0 {
+        anyhow::bail!(
+            "not every pack was judged: {} step(s) past a lease, {} unreadable root(s), {} pass record(s) not begun, {} lost; what they cover is left for the next run",
+            stats.claims_expired,
+            stats.manifest_errors,
+            stats.chunks_record_not_begun,
+            stats.chunks_record_lost
+        );
+    }
     if stats.pass_no_verdict > 0 {
         anyhow::bail!("{} p/ pass(es) had no verdict (a read or listing failed, the own record was lost, or the pool holds old-layout snapshots): nothing was deleted by them", stats.pass_no_verdict);
     }
@@ -690,7 +703,8 @@ async fn gc_orchestrate(
             (prefix, pool, meta, known)
         })
         .collect();
-    let in_flight = pools.len().max(1);
+    // With a register, its budget and turns bound the run; a test stand-in without one is bounded here.
+    let in_flight = if register.is_some() { pools.len().max(1) } else { register::CONCURRENT_POOLS };
 
     let results: Vec<(&String, Result<(GcStateDelta, GcStats)>)> = futures::stream::iter(pools)
         .map(|(prefix, pool, meta, known)| {
@@ -704,9 +718,9 @@ async fn gc_orchestrate(
                     if let Some(meta) = &meta {
                         meta.take_turn().await?;
                     }
-                    let meta = meta.map(|m| m as Arc<dyn crate::metastore::MetaStore>);
-                    let content_store = ContentStore::new(store, prefix, cond_delete).with_metastore(meta);
-                    reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained, collector, known.as_deref()).await
+                    let store_meta = meta.clone().map(|m| m as Arc<dyn crate::metastore::MetaStore>);
+                    let content_store = ContentStore::new(store, prefix, cond_delete).with_metastore(store_meta);
+                    Box::pin(reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained, collector, known.as_deref(), meta.as_deref())).await
                 };
                 (prefix, run.await)
             }
@@ -950,7 +964,7 @@ fn lease_window_open(expires_ms: u64, stats: &mut GcStats, kind: &str, what: &st
         return true;
     }
     stats.claims_expired += 1;
-    warn!(kind, what, "claim or delete skipped: the collector lease would expire first");
+    error!(kind, what, "claim or delete skipped: the collector lease would expire first");
     false
 }
 
@@ -1583,6 +1597,7 @@ async fn reconcile_prefix(
     pool_drained: bool,
     collector: &pass::Collector,
     known: Option<&[String]>,
+    meter: Option<&register::PoolRegister>,
 ) -> Result<(GcStateDelta, GcStats)> {
     // The guard runs before every phase of the pool (the `p/` pass, the Creating reaper, the `chunks/` packs, the oci blobs): a refusal stops them all.
     if let Some(stats) = total_wipe_refusal(content_store, pool_drained, known).await {
@@ -1591,8 +1606,8 @@ async fn reconcile_prefix(
     // `chunks/` (base and layer packs, s9.5) is collected by the claim collector; `p/` and `m/` (a volume's packs and DynamoDB spills) by the
     // `gc_pass` state machine (s9.2). The two share no key and no state; the claim collector goes first because its tests schedule writes
     // between its own reads (`scan_tests`).
-    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run, collector, known).await?;
-    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut stats).await;
+    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run, collector, known, pool_drained, meter).await?;
+    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut stats, meter).await;
     let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run).await?;
     delta.merge(blob_delta);
     stats.merge(blob_stats);
@@ -1727,6 +1742,8 @@ async fn reconcile_chunk_packs(
     dry_run: bool,
     collector: &pass::Collector,
     known: Option<&[String]>,
+    pool_drained: bool,
+    meter: Option<&register::PoolRegister>,
 ) -> Result<(GcStateDelta, GcStats)> {
     let mut stats = GcStats::default();
     let mut delta = GcStateDelta::default();
@@ -1745,6 +1762,12 @@ async fn reconcile_chunk_packs(
     let chunks_prefix = ObjectPath::from(chunks_prefix_str.clone());
     let mut stream = content_store.object_store().list(Some(&chunks_prefix));
     while let Some(result) = stream.next().await {
+        // Charged as it lists: past the run's budget the pool waits here.
+        if let Some(meter) = meter
+            && packs.len() % register::HOLD_EVERY == register::HOLD_EVERY - 1
+        {
+            meter.hold(packs.len()).await?;
+        }
         let meta = result?;
         let path_str = meta.location.to_string();
         let Some(rel) = path_str.strip_prefix(&chunks_prefix_str) else {
@@ -1762,6 +1785,10 @@ async fn reconcile_chunk_packs(
             Some(ChunkKey::Claim(key, token)) => earlier_claims.push((key.0, key.1, token)),
             None => {}
         }
+    }
+
+    if let Some(meter) = meter {
+        meter.hold(packs.len()).await?;
     }
 
     // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
@@ -1782,7 +1809,7 @@ async fn reconcile_chunk_packs(
     // the scans and the pass is incomplete.
     let complete = scan_roots(content_store, &mut packs, &mut stats, known).await;
     if !complete {
-        warn!("a manifest or snapshot could not be read — keeping every pack in the prefix");
+        error!("a manifest or snapshot could not be read — keeping every pack in the prefix");
     }
 
     let db = base.rsplit_once("/exports/").map(|(db, _)| db.to_string()).unwrap_or_default();
@@ -1869,7 +1896,7 @@ async fn reconcile_chunk_packs(
             // A step starts only if it ends before the lease expires (`gc_liveness::may_act`): the rest is left to the next pass.
             if !gc_liveness::may_act(now_ms(), expires_ms) {
                 stats.claims_expired += 1;
-                warn!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
+                error!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
                 return (None, stats);
             }
             // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
@@ -1928,16 +1955,26 @@ async fn reconcile_chunk_packs(
         match PassRecord::begin(content_store, collector, token, &db).await {
             Err(why) => {
                 stats.chunks_record_not_begun += 1;
-                warn!(%why, "every pack kept: the chunks pass record did not begin the pass");
+                error!(%why, "every pack kept: the chunks pass record did not begin the pass");
                 false
             }
             Ok(r) => {
-                let scanned = scan_roots(content_store, &mut second, &mut GcStats::default(), None).await;
+                let mut rescan = GcStats::default();
+                let mut scanned = scan_roots(content_store, &mut second, &mut rescan, None).await;
+                // The total-wipe guard again, over the listing the delete rests on: the pool's last head may have gone during the run.
+                if !cfg!(feature = "mut_gc_round_listing_unguarded")
+                    && rescan.empty_head_listings > 0
+                    && glidefs_kernels::gc_pass::total_wipe(0, second.len(), 0, pool_drained)
+                {
+                    stats.total_wipe_refused += 1;
+                    scanned = false;
+                    error!(prefix = %base, "REFUSED: the head register lists no head any more, yet this pool holds packs: every pack kept (`--pool-drained` releases a drained pool)");
+                }
                 // F5: a delete follows a read of the own record that found it.
                 let stands = r.stands(content_store).await;
                 if !stands {
                     stats.chunks_record_lost += 1;
-                    warn!("every pack kept: the chunks pass record is gone or unreadable");
+                    error!("every pack kept: the chunks pass record is gone or unreadable");
                 }
                 record = Some(r);
                 scanned && stands
@@ -1960,7 +1997,7 @@ async fn reconcile_chunk_packs(
             if !window_open && d.is_delete() {
                 stats.claims_expired += 1;
                 let (chunk_idx, pack_id) = d.key();
-                warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
+                error!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
             }
             d.within_lease(window_open);
         }
@@ -2575,6 +2612,9 @@ async fn scan_heads(
             return false;
         }
     };
+    if names.is_empty() {
+        stats.empty_head_listings += 1;
+    }
     for name in names.iter() {
         let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
             let Some(read) = heads.read(&name).await.map_err(|e| anyhow::anyhow!("failed to read head {name}: {e}"))? else { return Ok(None) };
@@ -2747,6 +2787,7 @@ pub async fn reconcile_prefix_bare_for_test(
         dry_run,
         pool_drained,
         &collector,
+        None,
         None,
     ).await?;
     state.apply_delta(delta);
@@ -4412,6 +4453,11 @@ mod tests {
         fail_lists: std::sync::atomic::AtomicBool,
         /// Listings from this one on fail (0: none).
         fail_from: std::sync::atomic::AtomicUsize,
+        /// Listings from this one on hold nothing (0: none).
+        empty_from: std::sync::atomic::AtomicUsize,
+        /// The store whose pass records are counted at each listing, and the most seen: each is a pool holding its pack listing.
+        watch: std::sync::OnceLock<Arc<dyn object_store::ObjectStore>>,
+        most_pools_held: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -4433,6 +4479,14 @@ mod tests {
             let from = self.fail_from.load(std::sync::atomic::Ordering::SeqCst);
             if self.fail_lists.load(std::sync::atomic::Ordering::SeqCst) || (from > 0 && n >= from) {
                 return Err(crate::metastore::Failure::Ambiguous("list: injected".into()));
+            }
+            if let Some(s3) = self.watch.get() {
+                let records = s3.list(None).filter_map(|m| async { m.ok().filter(|m| m.location.as_ref().contains("/gc.pass/")) }).count().await;
+                self.most_pools_held.fetch_max(records, std::sync::atomic::Ordering::SeqCst);
+            }
+            let empty = self.empty_from.load(std::sync::atomic::Ordering::SeqCst);
+            if empty > 0 && n >= empty {
+                return Ok(Vec::new());
             }
             self.inner.list(prefix).await
         }
@@ -4526,7 +4580,7 @@ mod tests {
 
     /// `pools` pools, each with a live volume; every even one also holds a pack nothing names, which this run claims and deletes. One run over
     /// them: its stats and how many times it listed the heads.
-    async fn run_over_pools(pools: usize, fail_from: usize) -> (GcStats, usize, usize) {
+    async fn run_over_pools(pools: usize, fail_from: usize, empty_from: usize) -> (GcStats, usize, usize) {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let meta = Arc::new(CountedMeta::default());
         let dyn_meta = meta.clone() as Arc<dyn crate::metastore::MetaStore>;
@@ -4541,6 +4595,7 @@ mod tests {
             }
         }
         meta.fail_from.store(fail_from, std::sync::atomic::Ordering::SeqCst);
+        meta.empty_from.store(empty_from, std::sync::atomic::Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
         let stats = gc_one_shot(&dir.path().join("gc-state.json"), &s3, "test", Duration::ZERO, 10_000, false, None, Some(&dyn_meta), &[], &cd, &test_collector()).await.unwrap();
         let packs = s3.list(None).filter_map(|m| async move { m.ok().filter(|m| m.location.as_ref().ends_with(".pack")) }).count().await;
@@ -4550,8 +4605,8 @@ mod tests {
     /// The register is listed a number of times that does not depend on the number of pools.
     #[tokio::test]
     async fn a_run_lists_the_heads_as_often_for_fifty_pools_as_for_one() {
-        let (one, lists_one, left_one) = run_over_pools(1, 0).await;
-        let (fifty, lists_fifty, left_fifty) = run_over_pools(50, 0).await;
+        let (one, lists_one, left_one) = run_over_pools(1, 0, 0).await;
+        let (fifty, lists_fifty, left_fifty) = run_over_pools(50, 0, 0).await;
         assert_eq!((one.packs_deleted, left_one), (1, 0));
         assert_eq!((fifty.prefixes_scanned, fifty.packs_deleted, left_fifty), (50, 25, 0), "every pool was collected");
         assert_eq!((fifty.passes_done, fifty.pass_no_verdict), (100, 0));
@@ -4562,10 +4617,97 @@ mod tests {
     /// A listing that fails after discovery keeps every pack that waited on it and fails the run.
     #[tokio::test]
     async fn a_failed_round_listing_keeps_the_packs_and_fails_the_run() {
-        let (stats, _, left) = run_over_pools(3, 2).await;
+        let (stats, _, left) = run_over_pools(3, 2, 0).await;
         assert_eq!((stats.packs_deleted, left), (0, 2), "nothing is deleted on a listing that did not answer");
         assert!(stats.head_listings_failed > 0);
         assert!(exit_verdict(&stats).is_err());
+    }
+
+    /// A pool whose last head goes after discovery holds packs no listing has a head for: the guard refuses it on the listing the delete rests
+    /// on, as it would have on its own. Red under `mut_gc_round_listing_unguarded`.
+    #[tokio::test]
+    async fn a_pool_whose_last_head_went_during_the_run_keeps_its_packs() {
+        let (stats, _, left) = run_over_pools(1, 0, 2).await;
+        assert_eq!((stats.packs_deleted, left), (0, 1));
+        assert!(stats.total_wipe_refused > 0);
+        assert!(exit_verdict(&stats).is_err());
+    }
+
+    /// Pools keep their pack listing while they wait, so only as many start as the run's budget holds: the number holding one at any listing
+    /// stays under it, however many pools there are, and every pool is still collected. Red under `mut_gc_pools_admitted_without_bound`.
+    #[tokio::test]
+    async fn many_pools_are_collected_within_the_budget_of_keys() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(CountedMeta::default());
+        let _ = meta.watch.set(Arc::clone(&s3));
+        let dyn_meta = meta.clone() as Arc<dyn crate::metastore::MetaStore>;
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        for i in 0..100 {
+            let cs = ContentStore::new(Arc::clone(&s3), &format!("test/exports/pool-{i:03}"), Arc::clone(&cd)).with_metastore(Some(Arc::clone(&dyn_meta)));
+            cs.heads().unwrap().create_unheld("vol", tok, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+            for pack in 0..36 {
+                cs.put_chunk_pack(0, 0x1000 + pack, vec![0u8; 100]).await.unwrap();
+            }
+        }
+        // A pool is charged its 36 packs and `POOL_KEYS`: ten fit.
+        register::tests::BUDGET.set(10 * (register::POOL_KEYS + 36));
+        let dir = tempfile::tempdir().unwrap();
+        let stats = gc_one_shot(&dir.path().join("gc-state.json"), &s3, "test", Duration::ZERO, 10_000, false, None, Some(&dyn_meta), &[], &cd, &test_collector()).await.unwrap();
+        assert_eq!((stats.prefixes_scanned, stats.packs_deleted), (100, 3_600));
+        let held = meta.most_pools_held.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(held <= 10, "{held} pools held their listing at once");
+        let lists = meta.lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(lists <= 1 + 3 * 10, "{lists} listings for ten batches");
+    }
+
+    /// A step skipped for a lease, a root that could not be read, a pass record not begun or lost: each leaves packs unjudged and fails the run.
+    #[test]
+    fn a_run_that_left_packs_unjudged_fails() {
+        for stats in [
+            GcStats { claims_expired: 1, ..Default::default() },
+            GcStats { manifest_errors: 1, ..Default::default() },
+            GcStats { chunks_record_not_begun: 1, ..Default::default() },
+            GcStats { chunks_record_lost: 1, ..Default::default() },
+        ] {
+            assert!(exit_verdict(&stats).is_err());
+        }
+        assert!(exit_verdict(&GcStats::default()).is_ok());
+    }
+
+    /// Thirty pools of orphans, one far past the budget, collected with room for everything and with room for none: the same objects are left.
+    #[tokio::test]
+    async fn a_run_under_a_tiny_budget_deletes_what_an_unbounded_one_does() {
+        async fn left_under(budget: usize) -> (Vec<String>, usize, usize) {
+            let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let meta = Arc::new(CountedMeta::default());
+            let dyn_meta = meta.clone() as Arc<dyn crate::metastore::MetaStore>;
+            let cd = crate::block::content_store::test_cond_delete(&s3);
+            let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+            let tok = crate::block::fence::compose_token(1, 0);
+            for i in 0..30u64 {
+                let base = format!("test/exports/pool-{i:03}");
+                let cs = ContentStore::new(Arc::clone(&s3), &base, Arc::clone(&cd)).with_metastore(Some(Arc::clone(&dyn_meta)));
+                cs.heads().unwrap().create_unheld("vol", tok, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+                for pack in 0..if i == 7 { 2_500 } else { i % 4 } {
+                    cs.put_chunk_pack(0, 0x1000 + pack, vec![0u8; 8]).await.unwrap();
+                    let key = crate::block::pack_ref::PackRef::vol("gone", 7, 1, pack, 0xc1d).key(&base, 0);
+                    s3.put(&ObjectPath::from(key), vec![0u8; 8].into()).await.unwrap();
+                }
+            }
+            register::tests::BUDGET.set(budget);
+            let dir = tempfile::tempdir().unwrap();
+            let stats = gc_one_shot(&dir.path().join("gc-state.json"), &s3, "test", Duration::ZERO, 100_000, false, None, Some(&dyn_meta), &[], &cd, &test_collector()).await.unwrap();
+            exit_verdict(&stats).unwrap();
+            let mut left: Vec<String> = s3.list(None).filter_map(|m| async { m.ok().map(|m| m.location.to_string()).filter(|k| k.ends_with(".pack") || k.contains("/p/")) }).collect().await;
+            left.sort();
+            (left, stats.prefixes_scanned, stats.packs_deleted + stats.pass_packs_deleted)
+        }
+        let unbounded = left_under(usize::MAX).await;
+        let tiny = left_under(1).await;
+        assert_eq!(tiny, unbounded);
+        assert_eq!((unbounded.0.len(), unbounded.1), (0, 30), "every orphan of every pool went");
     }
 
     /// A head written since it was recorded (another version) or created anew is another head: its age starts again, and a head that went `Live` drops its record.
