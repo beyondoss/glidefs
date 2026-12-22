@@ -253,6 +253,11 @@ impl PackIndexCache {
     }
 
     /// Insert pack index entries into the cache (fire-and-forget).
+    /// Drop `pack`'s index from both tiers: a block it named failed its hash, so the next read asks the store again.
+    pub fn remove(&self, pack: PackRef) {
+        self.inner.remove(&pack.cache_key());
+    }
+
     pub fn insert_entries(&self, pack: PackRef, entries: &[PackIndexEntry]) {
         self.inner
             .insert(pack.cache_key(), CachedPackIndex(Arc::from(entries)));

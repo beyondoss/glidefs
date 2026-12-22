@@ -392,7 +392,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        router.create_export(cfg, false, None, None).await.unwrap();
+        router.create_attached_for_test(cfg).await;
         let coord = Arc::new(HandoffCoordinator::new(Arc::clone(&router)));
         let _held = coord.hold_gates();
         let h = router.get_handler("v").await.unwrap();

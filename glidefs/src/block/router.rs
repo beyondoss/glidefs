@@ -4532,6 +4532,8 @@ impl ExportRouter {
                 let state = entry.value();
                 let block_size = state.cache.block_size() as u64;
                 let manifest = state.volume_manifest.read();
+                // The token this writer holds: the head carries it, never the manifest.
+                let (generation, lease_revision) = state.cache.held_token();
                 let info = ExportInfo {
                     name: entry.key().clone(),
                     size: state.handler.device_size(),
@@ -4544,8 +4546,8 @@ impl ExportRouter {
                     dirty_bytes: state.cache.dirty_block_count() * block_size,
                     stored_bytes: manifest.stored_bytes(),
                     fs_used_bytes: None,
-                    generation: manifest.generation,
-                    lease_revision: manifest.lease_revision,
+                    generation,
+                    lease_revision,
                 };
                 (info, (Arc::clone(&state.handler), StoredSource::of(state)))
             })
@@ -6805,9 +6807,13 @@ impl ExportRouter {
     /// [`Self::new_for_test`] over a given store: a second node of the same bucket.
     #[cfg(test)]
     pub(crate) async fn new_for_test_with_store(s3: Arc<dyn ObjectStore>) -> Self {
-        use crate::block::cache::SimpleBlockCache;
         let temp_dir = tempfile::tempdir().expect("Failed to create test cache dir");
-        let cache_dir = temp_dir.path().to_path_buf();
+        Self::new_for_test_in(s3, temp_dir.path().to_path_buf(), Some(temp_dir)).await
+    }
+
+    #[cfg(test)]
+    async fn new_for_test_in(s3: Arc<dyn ObjectStore>, cache_dir: std::path::PathBuf, temp_dir: Option<tempfile::TempDir>) -> Self {
+        use crate::block::cache::SimpleBlockCache;
 
         let mut router = Self::new(RouterConfig {
             object_store: s3,
@@ -6829,8 +6835,22 @@ impl ExportRouter {
         .await
         .expect("failed to create test router");
 
-        router._test_temp_dir = Some(temp_dir);
+        router._test_temp_dir = temp_dir;
         router
+    }
+
+    /// A second router over `store` and `of`'s cache directory: a handoff successor, which finds the token file its predecessor wrote.
+    #[cfg(test)]
+    pub(crate) async fn new_for_test_beside(s3: Arc<dyn ObjectStore>, of: &Self) -> Self {
+        Self::new_for_test_in(s3, of.cache_dir.clone(), None).await
+    }
+
+    /// Create and attach at token (1, 1), as instd's `PUT` does: every handoff test hands off volumes attached with a token.
+    #[cfg(test)]
+    pub(crate) async fn create_attached_for_test(&self, config: crate::config::ExportConfig) {
+        let name = config.name.clone();
+        self.create_export(config, false, None, None).await.unwrap();
+        assert_eq!(self.enforce_attach_fence(&name, 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
     }
 }
 

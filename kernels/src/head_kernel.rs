@@ -392,14 +392,14 @@ pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, 
 }
 
 /// T7.2: must a commit be WRITTEN? False iff it is not a cut, the manifest it would write is the one `pred` (this writer's own version) already stores, and
-/// the sync would stamp the token `pred` already holds (`fence_kernel::sync_spec(pred.tok, held) == Some(pred.tok)`: `held == pred.tok`; a lower held token
+/// the writer's token is the one `pred` already holds (`held == pred.tok`; a lower held token
 /// is a refusal the writer must hear, a higher one moves the token). Then the write would change nothing but `ver` and `published`
 /// ([`thm_an_elided_commit_changes_nothing_but_counters`]); a cut always commits (CE-11, `mut_cut_commit_elided`), and so does any head that is not `Live` (a `Creating` or `Purging` `V_own` is refused or
 /// moved by the commit's life check, never elided: `mut_commit_elided_when_not_live`).
 pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, held: u128) -> bool {
     (cut && !cfg!(feature = "mut_cut_commit_elided"))
         || (pred.manifest != Manifest::Inline(manifest_cid) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
-        || fence_kernel::sync_spec(pred.tok as int, held as int) != Some(pred.tok as int)
+        || held != pred.tok
         || (pred.life != Life::Live && !cfg!(feature = "mut_commit_elided_when_not_live"))
 }
 

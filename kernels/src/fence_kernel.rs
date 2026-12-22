@@ -253,65 +253,6 @@ pub proof fn thm_of_two_racing_attaches_only_the_higher_is_the_holder(stored: in
 {
 }
 
-/// What a manifest sync does about the token the manifest carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncStamp {
-    /// The writer's held token is at least the stored one: the sync stamps it (a no-op when equal) and goes on.
-    Stamp { generation: u64, lease_revision: u64 },
-    /// The stored token is higher than the writer's: a newer holder owns the volume; the sync is refused and the writer latches fenced.
-    Fenced,
-}
-
-/// The sync's decision in spec: the token the manifest carries after, or `None` for a refusal.
-#[cfg(not(any(feature = "mut_w3_sync_stamps_held_always", feature = "mut_w3_sync_fences_its_own_token")))]
-pub open spec fn sync_spec(stored: int, held: int) -> Option<int> {
-    if held >= stored { Some(held) } else { None }
-}
-
-/// Mutation: every sync stamps the writer's token, a lower one included (today's `vm.generation = held`).
-#[cfg(feature = "mut_w3_sync_stamps_held_always")]
-pub open spec fn sync_spec(stored: int, held: int) -> Option<int> {
-    Some(held)
-}
-
-/// Mutation: a writer whose token equals the stored one is refused (liveness).
-#[cfg(feature = "mut_w3_sync_fences_its_own_token")]
-pub open spec fn sync_spec(stored: int, held: int) -> Option<int> {
-    if held > stored { Some(held) } else { None }
-}
-
-/// `flush_dirty_inner`'s whole token decision before a manifest PUT: stamp the writer's token only when it is at least the stored one, else
-/// refuse. Called verbatim by `WriteCache` (glidefs `block::write_cache::flush`) with the in-memory manifest's token and the writer's held one.
-pub fn sync_stamp(stored_generation: u64, stored_lease_revision: u64, held_generation: u64, held_lease_revision: u64) -> (r: SyncStamp)
-    ensures
-        match r {
-            SyncStamp::Stamp { generation, lease_revision } => sync_spec(
-                compose_spec(stored_generation, stored_lease_revision),
-                compose_spec(held_generation, held_lease_revision),
-            ) == Some(compose_spec(generation, lease_revision)),
-            SyncStamp::Fenced => sync_spec(
-                compose_spec(stored_generation, stored_lease_revision),
-                compose_spec(held_generation, held_lease_revision),
-            ) is None,
-        },
-{
-    let stored = compose_token(stored_generation, stored_lease_revision);
-    let held = compose_token(held_generation, held_lease_revision);
-    proof {
-        lemma_token_injective(stored_generation, stored_lease_revision, held_generation, held_lease_revision);
-    }
-    if cfg!(feature = "mut_w3_sync_stamps_held_always") {
-        return SyncStamp::Stamp { generation: held_generation, lease_revision: held_lease_revision };
-    }
-    if cfg!(feature = "mut_w3_sync_fences_its_own_token") && held == stored {
-        return SyncStamp::Fenced;
-    }
-    match attach_fence(stored, held) {
-        Fence::Grant => SyncStamp::Stamp { generation: held_generation, lease_revision: held_lease_revision },
-        Fence::Reject => SyncStamp::Fenced,
-    }
-}
-
 /// Whether a writer whose manifest PUT lost the `If-Match` race latches fenced, given the token it holds and the one the store's manifest now
 /// carries: the store's is strictly higher. A held token of `0/0` is no exception (an unattached writer against a fenced volume latches).
 #[cfg(not(any(feature = "mut_w3_zero_held_never_latches", feature = "mut_w3_latches_an_equal_token")))]
@@ -372,31 +313,45 @@ pub fn attach_install(fence: Fence, seize: bool, put_won: bool) -> (r: bool)
     matches!(fence, Fence::Grant) && (!seize || put_won)
 }
 
-/// Whether a handoff successor adopts the token the predecessor held: only the token the store carries (the predecessor is the holder). A lower
-/// one (the predecessor was fenced) and a higher one (a token the store never saw) are refused, so the successor never holds a token below the
-/// store's, and never one the store did not stamp.
+/// What a handoff successor does with the token its predecessor held for a volume, against the head's (which the successor reads from the store:
+/// the head is the one place that holds a volume's token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seed {
+    /// The head carries exactly the predecessor's token: the successor is the same writer and holds it.
+    Adopt,
+    /// The head's token is higher: a newer holder took the volume, and tokens never fall ([`thm_the_stored_token_never_falls`]), so no process of
+    /// this node writes it again. The successor serves it fenced and the handoff goes on.
+    Fenced,
+    /// The head's token is lower than the predecessor's: a token the head never held ([`thm_an_installed_token_was_stamped`]), so the store is not
+    /// the one the predecessor wrote. The handoff aborts and the predecessor keeps serving.
+    Refuse,
+}
+
 #[cfg(not(feature = "mut_w3_adopts_any_token"))]
-pub open spec fn adopt_spec(stored: int, snap: int) -> bool {
-    snap == stored
+pub open spec fn adopt_spec(head: int, snap: int) -> Seed {
+    if snap == head { Seed::Adopt } else if snap < head { Seed::Fenced } else { Seed::Refuse }
 }
 
 /// Mutation: the successor adopts whatever token the snapshot carries.
 #[cfg(feature = "mut_w3_adopts_any_token")]
-pub open spec fn adopt_spec(stored: int, snap: int) -> bool {
-    true
+pub open spec fn adopt_spec(head: int, snap: int) -> Seed {
+    Seed::Adopt
 }
 
-pub fn adopt_seed(stored_generation: u64, stored_lease_revision: u64, snap_generation: u64, snap_lease_revision: u64) -> (r: bool)
+/// Called by `HandoffCoordinator::adopt_snapshot` and `takeover_exports` with the head's token and the snapshot's.
+pub fn adopt_seed(head_token: u128, snap_generation: u64, snap_lease_revision: u64) -> (r: Seed)
     ensures
-        r == adopt_spec(compose_spec(stored_generation, stored_lease_revision), compose_spec(snap_generation, snap_lease_revision)),
+        r == adopt_spec(head_token as int, compose_spec(snap_generation, snap_lease_revision)),
 {
     if cfg!(feature = "mut_w3_adopts_any_token") {
-        return true;
+        return Seed::Adopt;
     }
-    proof {
-        lemma_token_injective(stored_generation, stored_lease_revision, snap_generation, snap_lease_revision);
+    let snap = compose_token(snap_generation, snap_lease_revision);
+    match attach_fence(head_token, snap) {
+        // `mut_handoff_fenced_is_refused`: one superseded volume aborts the node's every handoff.
+        Fence::Reject => if cfg!(feature = "mut_handoff_fenced_is_refused") { Seed::Refuse } else { Seed::Fenced },
+        Fence::Grant => if snap == head_token { Seed::Adopt } else { Seed::Refuse },
     }
-    stored_generation == snap_generation && stored_lease_revision == snap_lease_revision
 }
 
 /// One writer against the store's token. `held` is the token its cache holds; `latched` is its `fenced` flag (every write refused while set).
@@ -411,12 +366,10 @@ pub enum TEvent {
     OtherAttach(int),
     /// This writer's own attach with token `t` (`attach_seize`); `won`: its stamp's `If-Match` PUT won (`attach_install` decides the install).
     SelfAttach(int, bool),
-    /// This writer's manifest sync (`sync_stamp`).
-    Sync,
     /// The writer's process restarted (kill -9 included): its cache recovers the token it installed, which was durable before the grant
     /// (`WriteCache::install_held_token`, `<name>.token`), so `held` survives; the latch is process state and clears.
     Restart,
-    /// A handoff successor seeded its cache from the predecessor's `ExportSnapshot` token `t` (only when `adopt_spec` holds).
+    /// A handoff successor seeded its cache from the predecessor's `ExportSnapshot` token `t` (only when `adopt_spec` says `Adopt`).
     Seed(int),
     /// A manifest PUT lost the `If-Match` race and the writer read the store's token (`fence_latch`).
     Observe,
@@ -434,7 +387,7 @@ pub proof fn lemma_the_tstart_is_in_the_invariant()
 }
 
 /// P.volume.glidefs-an-installed-token-was-stamped: from the start, through every event (anyone's attach, this writer's attach whether or not
-/// its stamp won, a sync, a restart, a handoff seed), the token the cache holds is never above the one the store carries: an attach whose
+/// its stamp won, a restart, a handoff seed), the token the cache holds is never above the one the store carries: an attach whose
 /// stamp lost installs nothing, and a successor seeds only the store's own token.
 pub proof fn thm_an_installed_token_was_stamped(w: Tok, e: TEvent)
     requires
@@ -453,7 +406,6 @@ pub proof fn thm_an_installed_token_was_stamped(w: Tok, e: TEvent)
                 if t != w.stored { assert(won); assert(tstep(w, e).stored == t); } else { assert(tstep(w, e).stored == w.stored); }
             }
         },
-        TEvent::Sync => {},
         TEvent::Restart => {},
         TEvent::Seed(t) => {},
         TEvent::Observe => {},
@@ -473,18 +425,14 @@ pub open spec fn tstep(w: Tok, e: TEvent) -> Tok {
             let stored = if a.0 is Grant && seize && won { t } else { w.stored };
             if install_spec(a.0, seize, won) { Tok { stored, held: t, latched: false } } else { Tok { stored, ..w } }
         },
-        TEvent::Sync => match sync_spec(w.stored, w.held) {
-            Some(s) => Tok { stored: s, ..w },
-            None => Tok { latched: true, ..w },
-        },
         TEvent::Restart => Tok { latched: false, ..w },
-        TEvent::Seed(t) => if adopt_spec(w.stored, t) { Tok { held: t, ..w } } else { w },
+        TEvent::Seed(t) => if adopt_spec(w.stored, t) == Seed::Adopt { Tok { held: t, ..w } } else { w },
         TEvent::Observe => Tok { latched: w.latched || latch_spec(w.held, w.stored), ..w },
     }
 }
 
-/// P.volume.glidefs-the-stored-token-never-falls: whichever event runs (an attach by anyone, a sync, a restart that recovers its token, a handoff
-/// seed, a lost-race observation), the token the store carries after is at least the one before: a restarted or stale writer's sync cannot lower it.
+/// P.volume.glidefs-the-stored-token-never-falls: whichever event runs (an attach by anyone, a restart that recovers its token, a handoff
+/// seed, a lost-race observation), the token the store carries after is at least the one before: a restarted or stale writer cannot lower it.
 pub proof fn thm_the_stored_token_never_falls(w: Tok, e: TEvent)
     ensures
         tstep(w, e).stored >= w.stored,
@@ -493,23 +441,22 @@ pub proof fn thm_the_stored_token_never_falls(w: Tok, e: TEvent)
 
 /// P.volume.glidefs-a-lost-race-writer-below-the-store-is-fenced: after a writer observes the store's token above the one it holds, it is
 /// latched fenced and admits no write, whatever its held token is (`0/0` included); a writer at or above the store's token is not latched
-/// by the observation (liveness partner: it keeps writing, and its sync is stamped).
+/// by the observation (liveness partner: it keeps writing).
 pub proof fn thm_a_writer_below_the_store_latches_when_it_observes(w: Tok)
     ensures
         w.stored > w.held ==> tstep(w, TEvent::Observe).latched,
         (w.stored <= w.held && !w.latched) ==> !tstep(w, TEvent::Observe).latched,
-        w.held >= w.stored ==> sync_spec(w.stored, w.held) == Some(w.held),
-        w.held < w.stored ==> sync_spec(w.stored, w.held) is None,
 {
 }
 
-/// Liveness partner of the sync's refusal: a writer seeded with the token it held (a handoff successor) or granted by an attach (a restart) and
-/// not below the store's is stamped, so a refused writer is un-refused by an attach at or above the store's token.
-pub proof fn lemma_a_seeded_writer_at_the_store_token_syncs(w: Tok)
+/// P.handoff.glidefs-a-successor-holds-the-heads-token-or-is-fenced: the successor holds the predecessor's token exactly when the head carries it;
+/// a head that moved on fences that volume and nothing else (liveness partner: it does not refuse the handoff, so one superseded volume cannot
+/// keep a node from upgrading); a token above the head's is refused.
+pub proof fn thm_a_handoff_seed_follows_the_head(head: int, snap: int)
     ensures
-        tstep(tstep(w, TEvent::Seed(w.stored)), TEvent::Sync).stored == w.stored,
-        adopt_spec(w.stored, w.stored),
-        !tstep(tstep(w, TEvent::Seed(w.stored)), TEvent::Sync).latched == !w.latched,
+        adopt_spec(head, snap) == Seed::Adopt <==> snap == head,
+        adopt_spec(head, snap) == Seed::Fenced <==> snap < head,
+        adopt_spec(head, snap) == Seed::Refuse <==> snap > head,
 {
 }
 
@@ -571,29 +518,6 @@ mod w_tests {
 
     const POINTS: [u64; 6] = [0, 1, 2, 7, u64::MAX - 1, u64::MAX];
 
-    /// `thm_the_stored_token_never_falls`: a sync stamps the writer's token only when it is at least the stored one.
-    #[test]
-    fn a_sync_never_lowers_the_stored_token() {
-        for sg in POINTS {
-            for sr in POINTS {
-                for g in POINTS {
-                    for r in POINTS {
-                        let up = g > sg || (g == sg && r >= sr);
-                        match sync_stamp(sg, sr, g, r) {
-                            SyncStamp::Stamp { generation, lease_revision } => {
-                                assert!(up, "stamped a lower token: stored ({sg},{sr}) held ({g},{r})");
-                                assert_eq!((generation, lease_revision), (g, r));
-                            }
-                            SyncStamp::Fenced => assert!(!up, "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"),
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(sync_stamp(5, 3, 0, 0), SyncStamp::Fenced);
-        assert_eq!(sync_stamp(0, 0, 0, 0), SyncStamp::Stamp { generation: 0, lease_revision: 0 });
-    }
-
     /// `thm_a_writer_below_the_store_latches_when_it_observes`: the store's token strictly above the held one latches, a `0/0` holder included.
     #[test]
     fn a_writer_below_the_store_latches_even_holding_zero() {
@@ -611,17 +535,6 @@ mod w_tests {
         assert!(!fence_latch(0, 0, 0, 0));
     }
 
-    /// `lemma_a_seeded_writer_at_the_store_token_syncs`: a writer holding exactly the stored token is stamped, and does not latch.
-    #[test]
-    fn a_seeded_writer_at_the_store_token_syncs() {
-        for g in POINTS {
-            for r in POINTS {
-                assert_eq!(sync_stamp(g, r, g, r), SyncStamp::Stamp { generation: g, lease_revision: r });
-                assert!(!fence_latch(g, r, g, r));
-            }
-        }
-    }
-
     /// `thm_an_installed_token_was_stamped`: a seizing attach installs its token only when its stamp won; an equal-token grant installs without one;
     /// a refusal never installs.
     #[test]
@@ -633,16 +546,22 @@ mod w_tests {
         assert!(!attach_install(Fence::Reject, false, false));
     }
 
-    /// `thm_an_installed_token_was_stamped` (Seed): a successor adopts only the token the store carries.
+    /// `thm_a_handoff_seed_follows_the_head`: red under `mut_w3_adopts_any_token` and `mut_handoff_fenced_is_refused`.
     #[test]
-    fn a_successor_adopts_only_the_stored_token() {
+    fn a_successor_adopts_only_the_heads_token() {
         for g in POINTS {
             for r in POINTS {
-                assert!(adopt_seed(g, r, g, r));
-                assert!(!adopt_seed(g, r, g, r.wrapping_add(1)), "a token the store never saw");
-                assert!(!adopt_seed(g, r, g.wrapping_add(1), r));
+                for hg in POINTS {
+                    for hr in POINTS {
+                        let want = match (g, r).cmp(&(hg, hr)) {
+                            std::cmp::Ordering::Equal => Seed::Adopt,
+                            std::cmp::Ordering::Less => Seed::Fenced,
+                            std::cmp::Ordering::Greater => Seed::Refuse,
+                        };
+                        assert_eq!(adopt_seed(compose_token(hg, hr), g, r), want, "head ({hg},{hr}) snapshot ({g},{r})");
+                    }
+                }
             }
         }
-        assert!(!adopt_seed(5, 3, 0, 0), "a fenced predecessor's lower token");
     }
 }
