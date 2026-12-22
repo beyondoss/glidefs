@@ -125,9 +125,8 @@ impl Runner {
     }
 
     fn child(&self, plan: &Plan, dir: &Path) -> Option<Outcome> {
-        let me = std::env::current_exe().expect("this program");
-        let mut command = Command::new(me);
-        command.arg("one").env("TMPDIR", dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut command = one_story(dir);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own group, so that Ctrl-C reaches this process only and a story is never mistaken for a crash.
         command.process_group(0);
         // SAFETY: prctl is async-signal-safe. A child must not outlive a runner that was killed.
@@ -214,6 +213,19 @@ impl Runner {
         }
         Some(first)
     }
+}
+
+/// What a story may read from its caller's environment: the self-test's switch, and how much a panic says.
+const INHERITED: [&str; 2] = ["GLIDEFS_SIM_SELFTEST", "RUST_BACKTRACE"];
+
+/// The command for one story whose files are in `dir`. It is told nothing that differs between two plays: it works in `dir` and calls it `.`, or its
+/// paths (which are hashed, printed and measured) would hold this runner's number and the slot; and its environment is its own, or whatever the
+/// caller happens to export would move every address on its stacks.
+fn one_story(dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("this program"));
+    command.arg("one").current_dir(dir).env_clear().env("TMPDIR", ".");
+    command.envs(INHERITED.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+    command
 }
 
 fn run_violation(kind: &str, text: String) -> Violation {
@@ -408,6 +420,17 @@ pub fn run(runner: &Runner, run: &Run) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_story_is_told_nothing_that_differs_between_two_plays() {
+        let (a, b) = (one_story(Path::new("/x/0001")), one_story(Path::new("/y/0002")));
+        let said = |c: &Command| c.get_envs().map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned))).collect::<Vec<_>>();
+        assert_eq!(said(&a), said(&b));
+        assert_eq!(a.get_current_dir(), Some(Path::new("/x/0001")));
+        assert!(said(&a).contains(&("TMPDIR".into(), Some(".".into()))));
+        // Cleared: nothing else of the caller's reaches the child.
+        assert!(format!("{a:?}").contains("env -i"), "{a:?}");
+    }
 
     #[test]
     fn every_way_a_process_ends_is_named() {

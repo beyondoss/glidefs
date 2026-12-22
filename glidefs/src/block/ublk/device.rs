@@ -1860,9 +1860,14 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
             ZcAck::Done(-libc::EIO)
         };
         if let Some(hold) = hold {
-            hold.claims().settle(match ack {
+            let result = match ack {
                 ZcAck::Done(r) | ZcAck::SyncThen(r) => r,
-            });
+            };
+            // Before the claims drop: what a failed write landed must not stay in a block that is given back.
+            if result < 0 {
+                self.handler.discard_failed_write(hold.gate(), offset, u64::from(length));
+            }
+            hold.claims().settle(result);
         }
         ack
     }

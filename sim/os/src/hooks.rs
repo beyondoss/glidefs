@@ -265,6 +265,36 @@ unsafe extern "C" fn sched_getaffinity(pid: libc::pid_t, size: size_t, set: *mut
     if r < 0 { -1 } else { 0 }
 }
 
+// --- facts of the machine ---
+//
+// What a run may learn from the machine is simulated, constant or refused. These two are libc's answers that differ between two plays of a seed, or
+// between machines.
+
+/// A simulated process's number, the same in every run. The kernel's differs, and so does its length in digits, which a lockfile that holds it shows.
+pub const PID_BASE: libc::pid_t = 100_000;
+
+#[unsafe(no_mangle)]
+extern "C" fn getpid() -> libc::pid_t {
+    // SAFETY: no arguments.
+    enter(|c| PID_BASE + c.proc().0 as libc::pid_t).unwrap_or_else(|| unsafe { raw::syscall(libc::SYS_getpid, [0; 6]) } as libc::pid_t)
+}
+
+/// The machine `sched_getaffinity` describes, with 16 GiB of memory, all of it free.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sysconf(name: c_int) -> c_long {
+    if simulated() {
+        match name {
+            libc::_SC_NPROCESSORS_CONF | libc::_SC_NPROCESSORS_ONLN => return 4,
+            libc::_SC_PHYS_PAGES | libc::_SC_AVPHYS_PAGES => return 1 << 22,
+            _ => {}
+        }
+    }
+    static REAL: OnceLock<usize> = OnceLock::new();
+    let real = *REAL.get_or_init(|| next(c"sysconf") as usize);
+    // SAFETY: libc's function of this name, with the caller's argument.
+    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(c_int) -> c_long>(real)(name) }
+}
+
 // --- sleeping and waking ---
 
 /// `syscall(2)` is variadic; every argument here is an integer register, so a fixed list reads the same call (an argument not passed is never used).
@@ -279,7 +309,7 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     if n == libc::SYS_io_uring_setup && simulated() {
         return errno_result(-i64::from(libc::ENOSYS));
     }
-    // The file calls std and rustix make this way: `statx` only reads attributes, the rest are [`hooks_fs::by_number`]'s.
+    // The file calls std and rustix make this way, all [`hooks_fs::by_number`]'s.
     let files = [libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
     if simulated() && ![libc::SYS_futex, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
         unsimulated(format_args!("syscall number {n}"));
@@ -450,7 +480,7 @@ fn unsimulated(what: std::fmt::Arguments) -> ! {
 }
 
 pub fn assert_linked() {
-    let ours: [(usize, usize, &str); 15] = [
+    let ours: [(usize, usize, &str); 17] = [
         (clock_gettime as *const () as usize, libc::clock_gettime as *const () as usize, "clock_gettime"),
         (clock_nanosleep as *const () as usize, libc::clock_nanosleep as *const () as usize, "clock_nanosleep"),
         (getrandom as *const () as usize, libc::getrandom as *const () as usize, "getrandom"),
@@ -466,6 +496,8 @@ pub fn assert_linked() {
         (time as *const () as usize, libc::time as *const () as usize, "time"),
         (gettimeofday as *const () as usize, libc::gettimeofday as *const () as usize, "gettimeofday"),
         (getentropy as *const () as usize, libc::getentropy as *const () as usize, "getentropy"),
+        (getpid as *const () as usize, libc::getpid as *const () as usize, "getpid"),
+        (sysconf as *const () as usize, libc::sysconf as *const () as usize, "sysconf"),
     ];
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the simulation would not be one");

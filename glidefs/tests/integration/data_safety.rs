@@ -411,6 +411,8 @@ async fn test_multi_crash_wal_recovery() {
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
         cache.write(BLOCK_SIZE as u64, &data_b).unwrap();
+        // The guest's FLUSH: only a write one covers is owed after a crash.
+        cache.flush().unwrap();
         // crash — no save_metadata()
     }
 
@@ -441,6 +443,7 @@ async fn test_multi_crash_wal_recovery() {
         cache
             .write(3 * BLOCK_SIZE as u64, &data_d)
             .unwrap();
+        cache.flush().unwrap();
         // crash
     }
 

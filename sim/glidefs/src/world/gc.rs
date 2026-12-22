@@ -81,11 +81,11 @@ pub fn pass(world: &World, step: StepId) -> Answer {
 
 /// Settle: run the collector, its grace apart, until two runs in a row remove nothing; then what is stored is what stays. The operator says that
 /// every pool with no volume left is drained (the collector believes it only while the pool has no head).
-pub fn until_quiet(world: &World) {
+pub fn until_quiet(world: &World, round: u32) {
     let (mut quiet, mut gc_error) = (0, None);
     for n in 0..MAX_RUNS {
         std::thread::sleep(GRACE + Duration::from_secs(60));
-        match run(world, SETTLE_PROC + n, pools(&world.cloud)) {
+        match run(world, SETTLE_PROC + round * MAX_RUNS + n, pools(&world.cloud)) {
             Ok(0) => quiet += 1,
             Ok(_) => quiet = 0,
             Err(a) => {
