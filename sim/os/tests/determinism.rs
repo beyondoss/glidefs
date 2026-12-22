@@ -41,6 +41,8 @@ const VERDICTS: &[(&str, fn() -> String, Ending, &[&str])] = &[
     ("refused_poll", refused_poll, Ending::Abort, &["made poll,"]),
     ("refused_exit", refused_exit, Ending::Abort, &["made exit,"]),
     ("unknown_syscall", unknown_syscall, Ending::Abort, &["syscall number 39"]),
+    ("refused_realpath", refused_realpath, Ending::Abort, &["made realpath,"]),
+    ("refused_readlink", refused_readlink, Ending::Abort, &["made readlink,"]),
 ];
 
 #[derive(Clone, Copy)]
@@ -79,6 +81,7 @@ fn main() {
         report(name, verdict(name, *ending, says));
     }
     report("a_run_fixes_its_own_layout", fixes_its_layout());
+    report("the_machines_numbers_stay_out_of_the_heap", machine_numbers());
     for depth in [2, 3] {
         report(&format!("order_bug_of_depth_{depth}"), order_bug(depth));
     }
@@ -97,7 +100,7 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
         .iter()
         .map(|s| (s.name, s.run))
         .chain(VERDICTS.iter().map(|v| (v.0, v.1)))
-        .chain([("leak", leak as fn() -> String), ("depth_2", depth_2), ("depth_3", depth_3), ("switches", switches), ("calls", calls), ("switches_among_dead", switches_among_dead), ("idle", idle), ("dead", dead), ("addresses", addresses)])
+        .chain([("leak", leak as fn() -> String), ("depth_2", depth_2), ("depth_3", depth_3), ("switches", switches), ("calls", calls), ("switches_among_dead", switches_among_dead), ("idle", idle), ("dead", dead), ("addresses", addresses), ("numbered", numbered), ("moved", moved)])
         .find(|(n, _)| *n == name)
         .expect("a scenario")
         .1;
@@ -234,6 +237,63 @@ fn fixes_its_layout() -> Result<String, String> {
     };
     let (a, b) = (go()?, go()?);
     if a == b { Ok(a.split(" Report").next().expect("split").to_string()) } else { Err(format!("addresses moved:\n{a}{b}")) }
+}
+
+fn refused_realpath() -> String {
+    format!("{:?}", std::fs::canonicalize("."))
+}
+
+fn refused_readlink() -> String {
+    format!("{:?}", std::fs::read_link("."))
+}
+
+/// How many files [`machine_numbers`] makes: enough that a tree of their inode numbers has many nodes.
+const FILES: usize = 600;
+
+/// `stat` every file, by name, then say where the next thing on the heap goes.
+fn numbered() -> String {
+    let dir = std::env::temp_dir();
+    let numbers: u64 = (0..FILES).map(|i| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(dir.join(format!("f{i:04}"))).unwrap())).sum();
+    let probe: Vec<Box<[u8; 280]>> = (0..4).map(|_| Box::new([0; 280])).collect();
+    std::thread::spawn(|| {}).join().unwrap();
+    format!("{numbers} {:?}", probe.iter().map(|b| std::ptr::from_ref(&**b)).collect::<Vec<_>>())
+}
+
+/// A thread is created after `EXTRA` more bytes are on the heap.
+fn moved() -> String {
+    let extra = std::env::var("EXTRA").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let held = vec![1u8; extra];
+    std::thread::spawn(|| {}).join().unwrap();
+    std::hint::black_box(&held);
+    String::new()
+}
+
+/// The machine's inode numbers lie in the order the files were made. Two plays see the same names and the same numbers of the simulation's, with
+/// the machine's in two orders: the heap must not tell them apart. And two plays whose heaps do differ must not have one fingerprint.
+fn machine_numbers() -> Result<String, String> {
+    let dir = format!("{}/numbered", env!("CARGO_TARGET_TMPDIR"));
+    let play = |name: &str, step: usize, extra: &str| {
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        for i in 0..FILES {
+            std::fs::write(format!("{dir}/f{:04}", i * step % FILES), b"").expect("a file");
+        }
+        let me = std::env::current_exe().expect("this program");
+        let mut command = Command::new(me);
+        let o = command.args(["--child", name, "1", "random:2", "-"]).env("TMPDIR", &dir).env("EXTRA", extra).output().expect("spawn");
+        std::fs::remove_dir_all(&dir).expect("the directory goes");
+        if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(describe(&o)) }
+    };
+    // 1 and 367 are both coprime to `FILES`: each makes every file once.
+    let (a, b) = (play("numbered", 1, "0000")?, play("numbered", 367, "0000")?);
+    if a != b {
+        return Err(format!("the machine's inode numbers moved the heap:\n{a}{b}"));
+    }
+    let (a, b) = (play("moved", 1, "0000")?, play("moved", 1, "4000")?);
+    if a == b {
+        return Err(format!("two heaps, one fingerprint:\n{a}"));
+    }
+    Ok("the heap follows from the seed, and the fingerprint follows the heap".into())
 }
 
 /// Where the heap, a stack and the program are.
@@ -688,10 +748,13 @@ fn machine_facts() -> String {
     // SAFETY: no pointers.
     let (pid, cpus, free_pages) = unsafe { (libc::getpid(), libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_AVPHYS_PAGES)) };
     assert_eq!((std::process::id(), pid, cpus, free_pages), (100_000, 100_000, 4, 1 << 22));
-    for path in ["/proc/meminfo", "/proc/locks", "/proc/self/status", "/sys/fs/cgroup/cpu.max"] {
-        let error = std::fs::read(path).expect_err(path);
+    for path in ["/proc/meminfo", "/sys/fs/cgroup/cpu.max", "/dev/urandom", "/dev/shm"] {
+        // Opened and not read: a device can be read without end.
+        let error = std::fs::File::open(path).expect_err(path);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path}");
+        assert_eq!(std::fs::metadata(path).expect_err(path).kind(), std::io::ErrorKind::NotFound, "{path}");
     }
+    assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new("."), "where the run is");
     assert!(std::fs::read_dir("/proc/self/task").is_err(), "a listing of the machine's");
     let dir = std::env::temp_dir();
     let (a, b) = (dir.join("facts-a"), dir.join("facts-b"));
@@ -720,6 +783,21 @@ fn machine_facts() -> String {
     assert_eq!(space, (1 << 25, 1 << 25, 1 << 25, 0), "no disk was mounted here, and the machine's space is still not told");
     std::fs::remove_file(&a).unwrap();
     std::fs::remove_file(&b).unwrap();
+    // The two files of `/proc` a simulated machine has say what the simulation knows. Read last: a file read is a file numbered.
+    assert_eq!(std::fs::read_to_string("/proc/self/status").unwrap(), "Pid:\t0\nPPid:\t1\n");
+    assert_eq!(std::fs::read_to_string("/proc/locks").unwrap(), "", "nothing is locked");
+    assert!(std::fs::read("/dev/null").expect("the same everywhere").is_empty());
+    // A file made after one was deleted is another file, though the filesystem may give it the same number.
+    let gone = dir.join("facts-gone");
+    let numbers: Vec<u64> = (0..8)
+        .map(|_| {
+            std::fs::write(&gone, b"").unwrap();
+            let n = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&gone).unwrap());
+            std::fs::remove_file(&gone).unwrap();
+            n
+        })
+        .collect();
+    assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
     "constant".into()
 }
 

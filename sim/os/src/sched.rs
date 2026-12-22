@@ -164,8 +164,38 @@ impl Pct {
 
 struct Trace {
     file: std::fs::File,
-    /// Never grows: a traced run must allocate what an untraced one does.
-    line: String,
+}
+
+/// Whether this run writes a trace: what a door costs to describe is paid only then.
+static TRACING: AtomicBool = AtomicBool::new(false);
+
+/// A trace line, on the stack: a traced run must allocate what an untraced one does. A longer line is cut.
+struct Line {
+    at: [u8; 512],
+    len: usize,
+}
+
+impl std::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let n = s.len().min(self.at.len() - 1 - self.len);
+        self.at[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Write what a door was asked and answered to the trace, if there is one. It is no scheduling point and changes nothing about the run.
+pub fn door(what: impl FnOnce(&mut dyn FnMut(std::fmt::Arguments))) {
+    if TRACING.load(Ordering::Relaxed) {
+        enter(|c| what(&mut |a| sim().trace(c.me, a)));
+    }
+}
+
+/// [`door`] for a caller already inside a hook.
+pub fn door_of(c: &Ctx, what: std::fmt::Arguments) {
+    if TRACING.load(Ordering::Relaxed) {
+        sim().trace(c.me, what);
+    }
 }
 
 struct Sim {
@@ -248,10 +278,11 @@ impl Sim {
     }
 
     fn trace(&mut self, t: usize, what: std::fmt::Arguments) {
-        if let Some(trace) = &mut self.trace {
-            trace.line.clear();
-            let _ = writeln!(trace.line, "{} t{t} {} {what}", self.now, self.threads[t].name());
-            raw::write(trace.file.as_raw_fd(), trace.line.as_bytes());
+        if let Some(trace) = &self.trace {
+            let mut line = Line { at: [0; 512], len: 0 };
+            let _ = write!(line, "{} t{t} {} {what}", self.now, self.threads[t].name());
+            line.at[line.len] = b'\n';
+            raw::write(trace.file.as_raw_fd(), &line.at[..=line.len]);
         }
     }
 
@@ -449,6 +480,13 @@ impl Ctx {
         s.threads.len() - 1
     }
 
+    /// Take a heap or stack address into the fingerprint. The run's addresses follow from its seed alone, so anything from outside that reaches the
+    /// allocator (a number that sizes or orders an allocation) shows as two plays that differ, the first time and not only when a lock's wait table
+    /// is shared by chance.
+    pub fn saw(&mut self, address: u64) {
+        sim().note(7, address);
+    }
+
     pub fn born(&mut self, t: usize, pthread: libc::pthread_t) {
         let s = sim();
         (s.threads[t].wait, s.threads[t].pthread) = (Wait::Ready, pthread);
@@ -575,7 +613,8 @@ pub fn start(config: Config) {
     assert!(slot.is_none(), "one simulation per OS process");
     let trace = config.trace.map(|path| {
         let file = std::fs::File::create(&path).unwrap_or_else(|e| panic!("trace file {}: {e}", path.display()));
-        Trace { file, line: String::with_capacity(256) }
+        TRACING.store(true, Ordering::Relaxed);
+        Trace { file }
     });
     let mut rng = Rng::new(mix(config.seed));
     let policy = match config.schedule {

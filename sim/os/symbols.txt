@@ -220,13 +220,13 @@ read : hooked
 # files that only read: they change nothing a disk must record, and name nothing of the machine's
 dirfd : harmless a file operation
 fdopendir : harmless a file operation
-getcwd : harmless the same in every run of one command
+getcwd : hooked
 lseek64 : harmless a file operation
 lseek : harmless a file operation; SEEK_DATA and SEEK_HOLE follow what the program itself wrote and punched
 pread64 : hooked
 readv : hooked
-readlink : harmless a file operation
-realpath : harmless a file operation
+readlink : refused
+realpath : refused
 
 # memory and strings, and the checked forms of them
 __memcpy_chk : harmless reads or writes the caller's memory

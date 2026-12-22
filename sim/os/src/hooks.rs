@@ -5,7 +5,7 @@
 #![allow(clippy::missing_safety_doc)]
 use crate::hooks_fs;
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{self, Event, Wait, Woke, enter, simulated};
+use crate::sched::{self, Event, Wait, Woke, door, door_of, enter, simulated};
 use libc::{c_char, c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
 use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
@@ -27,6 +27,7 @@ unsafe extern "C" fn clock_gettime(clock: clockid_t, out: *mut timespec) -> c_in
         libc::CLOCK_REALTIME | libc::CLOCK_REALTIME_COARSE => c.wall(),
         _ => c.monotonic() as i64,
     });
+    door(|say| say(format_args!("clock_gettime {clock} = {t:?}")));
     match t {
         // SAFETY: the caller's pointer, as libc's contract.
         Some(t) => unsafe { *out = timespec_of(t) },
@@ -73,6 +74,7 @@ unsafe extern "C" fn time(out: *mut libc::time_t) -> libc::time_t {
         // SAFETY: no pointers.
         None => unsafe { raw::syscall(libc::SYS_time, [0; 6]) },
     };
+    door(|say| say(format_args!("time = {t}")));
     if !out.is_null() {
         // SAFETY: the caller's pointer, as libc's contract.
         unsafe { *out = t };
@@ -100,6 +102,8 @@ unsafe extern "C" fn gettimeofday(out: *mut libc::timeval, zone: *mut c_void) ->
 unsafe extern "C" fn getrandom(buf: *mut c_void, len: size_t, flags: libc::c_uint) -> ssize_t {
     // SAFETY: the caller's buffer, as libc's contract.
     let filled = enter(|c| c.fill(unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len) }));
+    // SAFETY: just filled.
+    door(|say| say(format_args!("getrandom {len} = {:x}", digest(unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }))));
     match filled {
         Some(()) => len as ssize_t,
         // SAFETY: the caller's arguments, unchanged.
@@ -190,6 +194,12 @@ unsafe extern "C" fn pthread_create(out: *mut pthread_t, attr: *const pthread_at
         }
         // SAFETY: written by a successful create.
         c.born(me, unsafe { *out });
+        // Where the closure lies on the heap, and the new stack.
+        c.saw(arg as u64);
+        // SAFETY: written by a successful create.
+        c.saw(unsafe { *out });
+        // Where the closure to run lies on the heap: two runs whose allocations differ part here.
+        door_of(c, format_args!("pthread_create {me} arg {arg:p}"));
         c.preempt(Event::Spawn, me as u64);
         0
     })
@@ -359,6 +369,7 @@ unsafe fn futex(ctx: &mut sched::Ctx, addr: c_long, op: c_int, val: u32, timeout
         }
         libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET => {
             let woken = ctx.wake(key, val as usize);
+            door_of(ctx, format_args!("futex wake {addr:#x} {val}"));
             ctx.preempt(Event::FutexWake, woken as u64);
             woken as i64
         }
@@ -379,12 +390,22 @@ unsafe extern "C" fn epoll_wait(ep: c_int, events: *mut epoll_event, max: c_int,
             }
         }
     });
+    door(|say| say(format_args!("epoll_wait {ep} {timeout_ms} = {r:?}")));
     errno_result(r.unwrap_or_else(|| poll(timeout_ms))) as c_int
 }
 
 /// Any write may be what a poller waits for (tokio wakes its driver through an eventfd), so every poller looks again.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t {
+    door(|say| {
+        // SAFETY: the caller's buffer, as libc's contract.
+        let b = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) } };
+        match std::str::from_utf8(&b[..b.len().min(400)]) {
+            // What the code prints holds values: the text itself says where two runs part.
+            Ok(text) if fd <= 2 => say(format_args!("write {fd} {}", text.trim_end())),
+            _ => say(format_args!("write {fd} {len} {:x}", digest(b))),
+        }
+    });
     // SAFETY: the caller's arguments, unchanged.
     if let Some(r) = unsafe { hooks_fs::write(fd, buf, len) } {
         return errno_result(r) as ssize_t;
@@ -471,6 +492,11 @@ unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     errno_result(r) as c_int
 }
 
+/// What a trace says of bytes: enough to tell two apart.
+pub(crate) fn digest(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
+}
+
 // --- refused ---
 
 /// Calls that would let the code under simulation leave it: another process, a real network, a wait the scheduler cannot see. A simulated thread
@@ -499,7 +525,7 @@ macro_rules! refused {
 
 refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select bind connect accept getaddrinfo pipe2
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
-    dlopen pthread_cond_wait pthread_cond_timedwait mlock munlock pread);
+    dlopen pthread_cond_wait pthread_cond_timedwait mlock munlock pread realpath readlink);
 
 fn unsimulated(what: std::fmt::Arguments) -> ! {
     raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));

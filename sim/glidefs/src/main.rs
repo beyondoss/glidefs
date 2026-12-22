@@ -40,6 +40,18 @@ enum Sub {
         #[command(flatten)]
         how: How,
     },
+    /// Run one story many times and say where two plays of it part.
+    Repeat {
+        /// A plan file, a failure file or a seed.
+        target: String,
+        #[arg(long, default_value_t = 200)]
+        times: usize,
+        /// Compare results only: a trace moves addresses, and may hide what it looks for.
+        #[arg(long)]
+        no_trace: bool,
+        #[command(flatten)]
+        how: How,
+    },
     /// Run one story once and tell it.
     Replay {
         /// A plan file, a failure file or a seed.
@@ -120,6 +132,12 @@ fn main() -> ExitCode {
 fn command(what: Sub) -> Result<ExitCode, String> {
     match what {
         Sub::One => unreachable!("handled by main"),
+        Sub::Repeat { target, times, no_trace, how } => {
+            runner::catch_interrupts();
+            let (plan, _) = runner::load(&target)?;
+            let one = how.runner()?.repeat(&plan, times, how.jobs(), !no_trace);
+            Ok(ExitCode::from(u8::from(!one)))
+        }
         Sub::Run { seeds, for_time, twice_one_in, how } => {
             runner::catch_interrupts();
             let seeds = seeds.unwrap_or(0..if for_time.is_some() { u64::MAX } else { 100 });
@@ -234,7 +252,7 @@ fn one() -> ! {
         report(panic);
     }));
     let schedule = simos::Schedule::Random { one_in: 2 };
-    let config = simos::Config { seed: plan.seed, schedule, trace: None, limit: Duration::from_secs(24 * 3600) };
+    let config = simos::Config { seed: plan.seed, schedule, trace: std::env::var_os(runner::TRACE).map(PathBuf::from), limit: Duration::from_secs(24 * 3600) };
     let (history, report) = simos::run(config, || {
         if selftest == Selftest::Panic {
             drop(std::thread::spawn(|| panic!("selftest")).join());

@@ -41,6 +41,53 @@ use std::sync::{Mutex, MutexGuard};
 const PAGE: u64 = 4096;
 const SECTOR: u64 = 512;
 
+/// A table keyed by numbers the machine chose: a device and an inode. A `BTreeMap` or a `HashMap` of them allocates by their values (where a node
+/// splits, where a tombstone lies), so the heap of the code under test, whose it shares, would be laid out by the machine. This one is sorted in a
+/// vector, which grows by its length alone.
+pub(crate) struct Numbered<V>(Vec<((u64, u64), V)>);
+
+impl<V: Copy> Numbered<V> {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn at(&self, key: (u64, u64)) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&key, |e| e.0)
+    }
+
+    /// Room for `n` entries, taken once.
+    pub fn reserve(&mut self, n: usize) {
+        if self.0.capacity() < n {
+            self.0.reserve_exact(n - self.0.len());
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn get(&self, key: (u64, u64)) -> Option<V> {
+        self.at(key).ok().map(|i| self.0[i].1)
+    }
+
+    pub fn insert(&mut self, key: (u64, u64), value: V) {
+        match self.at(key) {
+            Ok(i) => self.0[i].1 = value,
+            Err(i) => self.0.insert(i, (key, value)),
+        }
+    }
+
+    pub fn remove(&mut self, key: (u64, u64)) {
+        if let Ok(i) = self.at(key) {
+            self.0.remove(i);
+        }
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(V) -> bool) {
+        self.0.retain(|e| keep(e.1));
+    }
+}
+
 /// One cache directory that outlives the processes using it.
 #[derive(Clone, Debug)]
 pub struct Disk {
@@ -125,7 +172,7 @@ fn inside<R>(f: impl FnOnce() -> R) -> R {
 
 /// Every disk, and what the running processes hold open on them. Locked only between hooked calls: a thread parked or killed never holds it.
 static STATE: Mutex<State> =
-    Mutex::new(State { volumes: Vec::new(), dirs: BTreeMap::new(), fds: BTreeMap::new(), locks: Vec::new(), seq: 0, descriptions: 0, told: BTreeMap::new() });
+    Mutex::new(State { volumes: Vec::new(), dirs: Numbered::new(), fds: BTreeMap::new(), locks: Vec::new(), seq: 0, descriptions: 0, told: BTreeMap::new() });
 
 pub(crate) fn state() -> MutexGuard<'static, State> {
     STATE.lock().expect("the disk's state is whole")
@@ -139,7 +186,7 @@ pub(crate) fn release(proc: Proc) {
 pub(crate) struct State {
     volumes: Vec<Volume>,
     /// Which directory of which disk an inode is, so a path is resolved by the kernel and not by us.
-    pub dirs: BTreeMap<(u64, u64), At>,
+    pub dirs: Numbered<At>,
     pub fds: BTreeMap<i32, Open>,
     locks: Vec<Lock>,
     /// Orders changes, so a sync covers what was written before it began and nothing later.
@@ -551,7 +598,7 @@ impl State {
 
     /// Drop what processes held of disk `id`: after a power cut or a new disk none of it exists.
     fn forget(&mut self, id: usize) {
-        self.dirs.retain(|_, at| at.disk != id);
+        self.dirs.retain(|at| at.disk != id);
         self.fds.retain(|_, o| o.at.disk != id);
         self.locks.retain(|l| l.at.disk != id);
     }
