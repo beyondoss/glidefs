@@ -35,7 +35,7 @@
 //! | chunk pack `.claim.` | collector | that collector; else any, once the pack is gone | 20 min |
 //! | layer, OCI blob | bless, publish | collector, once no descriptor or manifest names it | grace |
 //! | `gc.pass/` record | collector | the pass; else the next run of the same collector id | never, if that id never runs again |
-//! | `gc.state/` | collector | nobody: one object per pool and one for the layers | |
+//! | `gc.state/` | collector | collector: a pool's once it is empty or the pool is gone; the layers' once empty | next run |
 //! | `gc.lease` | collector | collector, once it is all the prefix holds | 20 min |
 //! | `gc.layers.lease`, `gc.oci.lease`, `bless-lease/`, pairing and probe objects | | nobody | |
 //! | `.glidefs_compatibility_test_*` | daemon start | the same start; nobody if it dies between | |

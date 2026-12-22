@@ -951,9 +951,9 @@ fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge
 /// How long the pools under way get to finish once the run is told to stop (a stopped Fargate task is killed after 30 s).
 const STOP_DRAIN: Duration = Duration::from_secs(20);
 
-/// One `glidefs gc` run against stores the caller opened, for the simulator: [`gc_one_shot`] as `run_gc` calls it (not a dry run, no quarantine),
-/// with no `index_delete`, which needs a real S3 endpoint: orphaned snapshot index entries are then counted as failed deletes and left. Returns how
-/// many objects the run removed; it is an error wherever `run_gc`'s would be.
+/// One `glidefs gc` run against stores the caller opened, for the simulator: `run` past its opening of the stores (not a dry run, no quarantine),
+/// with no `index_delete`, which needs a real S3 endpoint: the orphaned snapshot index entries it finds are left, and are no failure of the run.
+/// Returns how many objects the run removed; an error wherever `run_gc` exits non-zero.
 #[cfg(feature = "test-utils")]
 #[allow(clippy::too_many_arguments)]
 pub async fn gc_one_shot_for_test(
@@ -966,11 +966,10 @@ pub async fn gc_one_shot_for_test(
     collector_id: &str,
 ) -> Result<usize> {
     let collector = pass::Collector::new(collector_id, Vec::new())?;
-    let s = gc_one_shot(object_store, db_path, grace_period, 100_000, false, None, Some(metastore), pool_drained, cond_delete, &collector).await?;
-    // The conditions `run_gc` exits non-zero on.
-    if s.prefix_failures > 0 || s.total_wipe_refused > 0 || s.pass_no_verdict > 0 {
-        anyhow::bail!("{} prefix(es) failed, {} refused, {} p/ pass(es) without a verdict", s.prefix_failures, s.total_wipe_refused, s.pass_no_verdict);
-    }
+    let stop = CancellationToken::new();
+    let mut s = gc_orchestrate(object_store, db_path, grace_period, 100_000, false, None, Some(metastore), pool_drained, cond_delete, &collector, &stop).await?;
+    s.index_deletes_failed = 0;
+    exit_verdict(&s)?;
     Ok(s.packs_deleted + s.pass_packs_deleted + s.pass_snapshots_removed + s.pass_tombs_removed + s.layers_deleted + s.index_orphans_deleted + s.creating_heads_reaped + s.base_claims_reaped)
 }
 
