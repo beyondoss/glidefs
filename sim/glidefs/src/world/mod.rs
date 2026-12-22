@@ -147,6 +147,7 @@ fn looked_at(plan: &Plan, vol: Vol, size: u32) -> Vec<(u32, u32)> {
 }
 
 /// Whether an answer says the thing was done.
+#[cfg(test)]
 pub fn done(a: &Answer) -> bool {
     matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_))
 }
