@@ -7,11 +7,14 @@
 //!   them in index order from a `BTreeMap`). [`thm_admitted_chunk_entries_are_distinct_and_ordered`]: entries all admitted are strictly
 //!   ascending, so none overwrites another (a duplicate used to replace an earlier pack list silently). Completeness:
 //!   [`lemma_a_written_chunk_list_is_admitted`].
+//! * [`crc_admits`]: the decoder reads a manifest only when its bytes have the checksum its writer appended. A copy of a stored manifest goes
+//!   through that decoder (`glidefs`'s `VerifiedManifest`), so a damaged object is never written under another name
+//!   ([`thm_a_damaged_manifest_is_refused`]). Completeness: [`lemma_a_written_manifest_passes_its_checksum`].
 //! * [`exact_end`]: the decoder accepts the body only when its trailers end exactly where the CRC begins: bytes between are refused, not
 //!   ignored. Completeness: a written manifest ends exactly there ([`lemma_a_written_manifest_ends_at_the_crc`]).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_new7_today` (any chunk size is written), `mut_new8_today`
-//! (every chunk index is admitted and trailing bytes are ignored).
+//! (every chunk index is admitted and trailing bytes are ignored), `mut_manifest_crc_unchecked` (any checksum is admitted).
 
 use vstd::prelude::*;
 
@@ -148,6 +151,33 @@ pub proof fn lemma_a_written_chunk_list_is_admitted(s: Seq<u32>)
     lemma_ascending_is_admitted(None, s);
 }
 
+pub open spec fn crc_admits_spec(stored: u32, computed: u32) -> bool {
+    cfg!(feature = "mut_manifest_crc_unchecked") || stored == computed
+}
+
+pub fn crc_admits(stored: u32, computed: u32) -> (b: bool)
+    ensures
+        b == crc_admits_spec(stored, computed),
+{
+    cfg!(feature = "mut_manifest_crc_unchecked") || stored == computed
+}
+
+/// Bytes whose checksum is not the one stored with them are refused.
+pub proof fn thm_a_damaged_manifest_is_refused(stored: u32, computed: u32)
+    requires
+        stored != computed,
+    ensures
+        !crc_admits_spec(stored, computed),
+{
+}
+
+/// Completeness partner of [`crc_admits`]: the bytes the writer checksummed, unchanged, are admitted.
+pub proof fn lemma_a_written_manifest_passes_its_checksum(crc: u32)
+    ensures
+        crc_admits_spec(crc, crc),
+{
+}
+
 pub open spec fn exact_end_spec(pos: usize, crc_offset: usize) -> bool {
     cfg!(feature = "mut_new8_today") || pos == crc_offset
 }
@@ -197,5 +227,7 @@ mod tests {
         assert!(!chunk_admit(Some(3), 2));
         assert!(exact_end(100, 100));
         assert!(!exact_end(96, 100));
+        assert!(crc_admits(7, 7));
+        assert!(!crc_admits(7, 6));
     }
 }

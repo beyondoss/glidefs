@@ -1271,10 +1271,10 @@ impl ContentStore {
 
     /// PUT a promoted base create-only: `manifest` and the attempt's trailer. `Landed` carries the ETag of this PUT (the version only this attempt may
     /// delete); `Refused` is the store's answer that an object is at the name; any other failure is `Ambiguous` (the PUT may have landed).
-    pub async fn create_base(&self, name: &str, manifest: &[u8], nonce: &super::base_trailer::Nonce, source: &super::base_trailer::Source) -> Result<BaseCreate, ContentStoreError> {
+    pub async fn create_base(&self, name: &str, manifest: &super::volume_manifest::VerifiedManifest, nonce: &super::base_trailer::Nonce, source: &super::base_trailer::Source) -> Result<BaseCreate, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce, source));
+        let data = bytes::Bytes::from(super::base_trailer::attach(manifest.bytes(), nonce, source));
         let opts = match glidefs_kernels::manifest_publish::publish_mode(ManifestSeen::Absent.kind()) {
             glidefs_kernels::manifest_publish::Mode::CreateOnly => PutOptions::from(PutMode::Create),
             _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
@@ -4490,9 +4490,10 @@ mod tests {
         let cd = Cd(Arc::clone(&store.object_store));
         let src = || crate::block::base_trailer::Source { vol: "vol".to_string(), inc: 0x7e57, seq: 1 };
         let manifest = manifest_at(1, 0);
+        let verified = crate::block::volume_manifest::VerifiedManifest::new(manifest.clone()).unwrap();
         let (mine, theirs) = (derived_nonce("p", "img", "a"), derived_nonce("p", "img", "b"));
-        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine, &src()).await.unwrap() else { panic!("the PUT lands") };
-        assert_eq!(store.create_base("bases/img", &manifest, &theirs, &src()).await.unwrap(), BaseCreate::Refused, "create-only");
+        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &verified, &mine, &src()).await.unwrap() else { panic!("the PUT lands") };
+        assert_eq!(store.create_base("bases/img", &verified, &theirs, &src()).await.unwrap(), BaseCreate::Refused, "create-only");
         assert_eq!(store.get_manifest("bases/img").await.unwrap().unwrap().0, manifest, "decoders see no trailer");
         VolumeManifest::deserialize(&store.get_manifest("bases/img").await.unwrap().unwrap().0).unwrap();
         let (raw, nonce, got) = store.get_base_object("bases/img").await.unwrap().unwrap();
