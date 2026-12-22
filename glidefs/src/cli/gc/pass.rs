@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use futures::StreamExt;
 use glidefs_kernels::ddb_meta::PairVerdict;
@@ -99,12 +99,13 @@ pub(super) async fn collect(
     // A DynamoDB pool: the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
     let ddb = cs.meta().is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
     for n in 1..=PASSES_PER_RUN {
-        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default() };
+        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default(), sizes: Default::default() };
         let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets, ddb).await;
         // Only what this pass listed can be answered from the memo in the next.
         memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
         stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
+        stats.bytes_deleted += io.counts.bytes_deleted.load(Ordering::Relaxed);
         match end {
             End::Done(r) => {
                 info!(prefix = %base, pass = n, candidates = r.candidates, heads = r.heads, packs_deleted = r.packs_deleted, delete_failed = r.delete_failed, "p/ pass done");
@@ -152,6 +153,8 @@ pub(super) struct Counts {
     pub legacy_snapshots: AtomicUsize,
     /// GETs of an `s/` or `manifests/` object the memo answered (its LIST ETag was the memo's).
     pub memo_hits: AtomicUsize,
+    /// Bytes of the `p/` and `m/` objects a DELETE removed.
+    pub bytes_deleted: AtomicU64,
 }
 
 /// The one pool's store access for a pass.
@@ -165,6 +168,8 @@ pub(super) struct Io<'a> {
     pub memo: &'a Memo,
     /// The ETag each `s/` and `manifests/` key's LIST showed in this pass (`None`: the store gave none, so the key is always read).
     pub listed: Mutex<HashMap<Vec<u8>, Option<String>>>,
+    /// The size each `p/` and `m/` key's LIST showed in this pass.
+    pub sizes: Mutex<HashMap<Vec<u8>, u64>>,
 }
 
 fn path(key: &[u8]) -> Option<ObjectPath> {
@@ -264,6 +269,9 @@ impl Io<'_> {
                     Ok(m) => {
                         let key = m.location.to_string().into_bytes();
                         self.listed.lock().unwrap().insert(key.clone(), m.e_tag);
+                        if key.starts_with(format!("{}/p/", self.base).as_bytes()) || key.starts_with(format!("{}/m/", self.base).as_bytes()) {
+                            self.sizes.lock().unwrap().insert(key.clone(), m.size);
+                        }
                         out.push(Listed { key, size: m.size });
                     }
                     Err(e) => {
@@ -436,7 +444,10 @@ impl Io<'_> {
         }
         drop(results);
         for (k, p) in send.into_iter().zip(paths) {
-            if !p.is_some_and(|p| gone.contains(p.as_ref())) {
+            if p.is_some_and(|p| gone.contains(p.as_ref())) {
+                let size = self.sizes.lock().unwrap().get(&k).copied().unwrap_or(0);
+                self.counts.bytes_deleted.fetch_add(size, Ordering::Relaxed);
+            } else {
                 failed.push(k);
             }
         }
