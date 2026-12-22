@@ -382,10 +382,14 @@ Evicted blocks (NOT_PRESENT) resolve through the standard cold path: VolumeManif
 If a crash occurs mid-flush, the flushing file persists on disk. On startup:
 
 1. `load_metadata()` converts SYNCING→DIRTY (conservative)
-2. If `{name}.flushing` exists: copy all DIRTY block data from flushing file to active file
+2. If `{name}.flushing` exists: `init::copy_back_flushing` copies every block whose bytes are only there (below)
 3. fsync the active file and the cache directory, then delete the flushing file (`durability::recover_plan`: the copies are the only copy once the source goes, so they are durable first; the same tail runs in `release_flushing_file`, `recover_pending_flush_file` and the orphan removal in `flush_dirty_inner`)
 
-**Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3). The slot of every NOT_PRESENT block is a hole (see "Backfill on write").
+**One copy-back.** A cold open and a handoff takeover (`recover_pending_flush_file`) run the same `init::copy_back_flushing`: every block the `.meta` on disk or the WAL above `durability::replay_floor` names, at the phase `flushing_file::recovered_phase` gives it, is judged by `recopy_verdict` against the rotation marker (`thm_f_no_block_whose_bytes_are_only_in_the_flushing_file_is_left_behind`). Nothing is decided from a map in memory: the successor's was loaded while warming, and it takes the settled phases afterwards. With no rotation boundary, or an unreadable file, the copy-back fails and the file stays: the open is refused, or the takeover fails and the predecessor revives. A warming successor writes no `.meta` (`finish_recovery`, `checkpoint_locked`): a map loaded before the rotation, stamped with a later sequence, would read a block still in the flushing file as written since. During a takeover the successor still counts as passive, so it leaves the flushing file in place; its first flush syncs the copies and retires it.
+
+A stat or directory read of local state that fails is an error, never "no such file" (`try_exists`): the open, create, flush pass or takeover fails, and an unreadable `owed/` entry is logged at ERROR.
+
+**Invariant**: after a cold open's recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3). The slot of every NOT_PRESENT block is a hole (see "Backfill on write").
 
 ### What an acknowledged FLUSH makes durable
 
