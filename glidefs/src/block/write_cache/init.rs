@@ -32,6 +32,74 @@ fn checked_wal<T>(path: &std::path::Path, opened: std::io::Result<T>) -> Result<
     }
 }
 
+/// The one copy-back from a flushing file, for a cold open and for a handoff takeover: both decide from the files alone, so they cannot
+/// disagree. `meta_phases`, `meta_seq` and `rotation_seq` are the `.meta` on disk, `wal` the records above `durability::replay_floor`.
+/// Every block the `.meta` or the WAL names is judged by `flushing_file::recopy_verdict` over its recovered phase; the flushing file is
+/// finished (`plan`) only after every block whose bytes are only there has been copied, and any failure leaves it in place.
+///
+/// Returns each judged block's recovered phase and the number of blocks copied.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_back_flushing(
+    config: &WriteCacheConfig,
+    meta_phases: &std::collections::HashMap<usize, u8>,
+    meta_seq: u64,
+    rotation_seq: u64,
+    wal: &[crate::block::wal::WalEntry],
+    data_file: &SyncFile,
+    plan: &glidefs_kernels::durability::RecoverPlan,
+    local_sync: &LocalSync,
+) -> Result<(std::collections::HashMap<usize, u8>, usize), CacheError> {
+    use crate::block::block_map::{phase_of_raw, raw_of_phase};
+    use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
+    let flushing_path = config.flushing_path();
+    let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
+    // The boundary: the durable rotation marker; a `.meta` written during the rotation by a release without the marker; else nothing
+    // says which writes the flushing file holds, and recovery refuses.
+    let boundary = match WriteCache::<Initializing>::read_rotation_boundary(config)? {
+        Some(r) => r,
+        None if rotation_seq > 0 => rotation_seq,
+        None => return Err(CacheError::RotationBoundaryLost(flushing_path)),
+    };
+    let num_blocks = config.num_blocks();
+    let mut wal_latest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    for e in wal {
+        let idx = e.block_index as usize;
+        if idx < num_blocks {
+            let slot = wal_latest.entry(idx).or_insert(0);
+            *slot = (*slot).max(e.sequence);
+        }
+    }
+    let blocks: std::collections::BTreeSet<usize> = meta_phases.keys().chain(wal_latest.keys()).copied().collect();
+    let mut settled = std::collections::HashMap::with_capacity(blocks.len());
+    let (mut copied, mut kept) = (0usize, 0usize);
+    let mut buf = vec![0u8; config.block_size];
+    for idx in blocks {
+        let meta = phase_of_raw(meta_phases.get(&idx).copied().unwrap_or(SparseBlockState::NOT_PRESENT));
+        let latest = wal_latest.get(&idx).copied();
+        let phase = recovered_phase(meta, latest.is_some());
+        settled.insert(idx, raw_of_phase(phase));
+        // The kernel decides: copy the block's bytes from the flushing file, or keep the active file's (a write after the rotation).
+        match recopy_verdict(phase, latest, meta, meta_seq, boundary) {
+            Recopy::Skip => {}
+            Recopy::KeepActive => kept += 1,
+            Recopy::CopyFromFlushing => {
+                let offset = idx as u64 * config.block_size as u64;
+                let valid_bytes = std::cmp::min(config.block_size as u64, config.device_size.saturating_sub(offset)) as usize;
+                if valid_bytes > 0 {
+                    flushing_file.read_exact_at(&mut buf[..valid_bytes], offset)?;
+                    data_file.write_all_at(&buf[..valid_bytes], offset)?;
+                    copied += 1;
+                }
+            }
+        }
+    }
+    drop(flushing_file);
+    // The copied blocks are the only copy of data the guest was told is durable: sync them and the directory, then unlink.
+    super::inner::finish_copy_back(plan, data_file, &config.cache_dir, &flushing_path, local_sync)?;
+    info!(recovered_blocks = copied, skipped_blocks = kept, wal_listed_blocks = wal_latest.len(), "flush recovery complete");
+    Ok((settled, copied))
+}
+
 impl WriteCache<Initializing> {
     /// Open or create a write cache.
     ///
@@ -219,8 +287,6 @@ impl WriteCache<Initializing> {
 
         let block_size = config.block_size;
         let (zbb, zbh) = shared_zero_block(block_size);
-        // Read the boundary before the file is opened for writing (a crash recovery needs the previous run's value).
-        let marker_boundary = Self::read_rotation_boundary(&config)?;
         let rotation_file = Self::open_rotation_file(&config)?;
 
         // Crash recovery: if a flushing file exists, we crashed mid-flush.
@@ -265,72 +331,14 @@ impl WriteCache<Initializing> {
                 rotation_seq,
                 "found flushing file — deferring recovery until after handoff cutover (passive mode)"
             );
-        } else if plan.copy_back() {
-            info!(rotation_seq, "found flushing file — recovering from interrupted flush");
-            let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
-            let block_size = config.block_size;
-
-            // The boundary: the durable rotation marker; a `.meta` written during the rotation by a release without the marker; else nothing
-            // says which writes the flushing file holds, and recovery refuses.
-            let boundary = match marker_boundary {
-                Some(r) => r,
-                None if rotation_seq > 0 => rotation_seq,
-                None => return Err(CacheError::RotationBoundaryLost(flushing_path.clone())),
-            };
-            let mut wal_latest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
-            for e in wal_entries {
-                let idx = e.block_index as usize;
-                if idx < num_blocks {
-                    let slot = wal_latest.entry(idx).or_insert(0);
-                    *slot = (*slot).max(e.sequence);
-                }
-            }
-            let mut recovered = 0usize;
-            let mut skipped = 0usize;
-            for (idx, state) in state_map.iter_present() {
-                use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
-                // The kernel decides: copy the block's bytes from the flushing file, or keep the active file's (a write after the rotation).
-                let meta_state = meta_phases.get(&idx).copied().unwrap_or(SparseBlockState::NOT_PRESENT);
-                match recopy_verdict(
-                    crate::block::block_map::phase_of_raw(state),
-                    wal_latest.get(&idx).copied(),
-                    crate::block::block_map::phase_of_raw(meta_state),
-                    persisted_max_seq,
-                    boundary,
-                ) {
-                    Recopy::Skip => continue,
-                    Recopy::KeepActive => skipped += 1,
-                    Recopy::CopyFromFlushing => {
-                        let offset = idx as u64 * block_size as u64;
-                        let valid_bytes = std::cmp::min(
-                            block_size as u64,
-                            config.device_size.saturating_sub(offset),
-                        ) as usize;
-                        if valid_bytes > 0 {
-                            let mut flush_buf = vec![0u8; valid_bytes];
-                            flushing_file.read_exact_at(&mut flush_buf, offset)?;
-                            data_file.write_all_at(&flush_buf, offset)?;
-                            recovered += 1;
-                        }
-                    }
-                }
-                // Convert SYNCING → DIRTY for subsequent processing.
-                let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
-            }
-            drop(flushing_file);
-            // The copied blocks are the only copy of data the guest was told is durable: sync them and the directory, then unlink.
-            super::inner::finish_copy_back(&plan, &data_file, &config.cache_dir, &flushing_path, &local_sync)?;
-            info!(
-                recovered_blocks = recovered,
-                skipped_blocks = skipped,
-                wal_listed_blocks = wal_latest.len(),
-                "flush recovery complete"
-            );
         } else {
-            // No flushing file — convert any SYNCING → DIRTY from metadata.
+            if plan.copy_back() {
+                info!(rotation_seq, "found flushing file — recovering from interrupted flush");
+                copy_back_flushing(&config, &meta_phases, persisted_max_seq, rotation_seq, wal_entries, &data_file, &plan, &local_sync)?;
+            }
+            // Convert SYNCING → DIRTY: a block still to be flushed is flushed again from the active file (`flushing_file::recovered_phase`).
             for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
                 if state == SparseBlockState::SYNCING {
-                    // `flushing_file::recovered_phase`: the `.meta` lists the block as in flight, so it is flushed again from the active file.
                     let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
                     let _ = state_map.cas(idx, SparseBlockState::SYNCING, target);
                 }
@@ -499,7 +507,7 @@ impl WriteCache<Initializing> {
 
     /// The rotation marker's boundary, if the file holds one. No file, or one shorter than a boundary (created empty and not yet written),
     /// holds none; a file that cannot be read is an error, never "no marker" (recovery would then run without the previous run's boundary).
-    fn read_rotation_boundary(config: &WriteCacheConfig) -> Result<Option<u64>, CacheError> {
+    pub(super) fn read_rotation_boundary(config: &WriteCacheConfig) -> Result<Option<u64>, CacheError> {
         let bytes = match std::fs::read(config.rotation_path()) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

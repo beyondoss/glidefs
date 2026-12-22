@@ -30,6 +30,10 @@ impl WriteCache<Recovering> {
 
         if dirty_count == 0 {
             info!("no dirty blocks, recovery complete");
+        } else if super::inner::successor_passive() {
+            // A warming successor writes no `.meta`: it is the predecessor's until the takeover, and a map loaded before a rotation, stamped
+            // with a later sequence, would read a block still in the flushing file as written since (`flushing_file::recopy_verdict`).
+            info!(dirty_blocks = dirty_count, "recovery deferred to the handoff takeover");
         } else {
             info!(dirty_blocks = dirty_count, "starting recovery");
 

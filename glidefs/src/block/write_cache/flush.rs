@@ -1004,11 +1004,10 @@ impl WriteCache<Active> {
     /// still uploading. After PREDS_DEAD, the predecessor is gone and
     /// we can finish the work safely:
     ///
-    /// - **Flushing file still present**: predecessor exited mid-upload.
-    ///   For every SYNCING block in our state_map, copy the bytes from
-    ///   the flushing file back into the active data file, transition
-    ///   SYNCING→DIRTY, then unlink the flushing file. The flush
-    ///   scheduler will re-upload these blocks normally.
+    /// - **Flushing file still present**: the same copy-back a cold open runs
+    ///   (`init::copy_back_flushing`), over the `.meta` and WAL on disk, and
+    ///   the state map is replaced by what it settles. A failure (no
+    ///   rotation boundary, an unreadable file) fails the takeover.
     /// - **Flushing file gone**: predecessor finished its flush before
     ///   exiting. Blocks are CLEAN in S3 and registered in the manifest.
     ///   Our state_map (loaded at WARMING-time open) still says SYNCING.
@@ -1062,35 +1061,38 @@ impl WriteCache<Active> {
             return Ok(syncing_blocks.len());
         }
 
-        // Predecessor exited mid-upload. Recover the blocks.
-        let flushing_file = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&flushing_path)?;
-
-        let df_guard = self.inner.data_file.read();
-        let mut recovered = 0usize;
-        let mut buf = vec![0u8; block_size];
-        for idx in &syncing_blocks {
-            let offset = *idx as u64 * block_size as u64;
-            let valid_bytes = std::cmp::min(
-                block_size as u64,
-                device_size.saturating_sub(offset),
-            ) as usize;
-            if valid_bytes == 0 {
-                continue;
-            }
-            flushing_file.read_exact_at(&mut buf[..valid_bytes], offset)?;
-            df_guard.write_all_at(&buf[..valid_bytes], offset)?;
-            self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
-            // SYNCING -> DIRTY with both counters (`flush_kernel::Event::Requeue`).
-            self.inner.requeue_syncing(*idx);
-            recovered += 1;
+        // Predecessor left the flushing file. The successor's map was loaded at WARMING and may predate the rotation or an eviction, so
+        // nothing is decided from it: the same copy-back as a cold open, over the `.meta` and the WAL as they are now.
+        let (on_disk, meta_seq, rotation_seq) = super::inner::CacheInner::load_metadata(&self.inner.config)?;
+        let meta_phases: std::collections::HashMap<usize, u8> = on_disk.iter_present().collect();
+        let floor = glidefs_kernels::durability::replay_floor(meta_seq, rotation_seq);
+        // Refuses a WAL with a corrupt record, as a cold open does.
+        let wal = crate::block::wal::Wal::replay(&self.inner.config.wal_path(), floor)?;
+        if meta_seq > self.inner.sequence.current() {
+            self.inner.sequence.advance_to(meta_seq);
         }
-        // The copied blocks are the only copy once the flushing file goes: durable first (`durability::recover_plan`).
         let plan = super::inner::copy_back_plan(self.inner.sequence.current())?;
-        super::inner::finish_copy_back(&plan, &df_guard, &self.inner.config.cache_dir, &flushing_path, &self.inner.local_sync)?;
-        drop(df_guard);
-        drop(flushing_file);
+        let (settled, recovered) = super::init::copy_back_flushing(
+            &self.inner.config,
+            &meta_phases,
+            meta_seq,
+            rotation_seq,
+            &wal,
+            &self.inner.data_file.read(),
+            &plan,
+            &self.inner.local_sync,
+        )?;
+        self.inner.copied_epoch.fetch_add(recovered as u64, Ordering::AcqRel);
+        // The map becomes what a cold open would hold: a block left DIRTY by the WARMING load but evicted since would otherwise be flushed
+        // from an empty slot.
+        let live: Vec<usize> = self.inner.state_map.iter_present().map(|(idx, _)| idx).collect();
+        for idx in live.into_iter().chain(settled.keys().copied()) {
+            let current = self.inner.state_map.get(idx);
+            let target = settled.get(&idx).copied().unwrap_or(SparseBlockState::NOT_PRESENT);
+            if current != target && self.inner.state_map.cas(idx, current, target).is_ok() {
+                self.inner.count_move(current, target);
+            }
+        }
         tracing::info!(
             recovered,
             "post-takeover recovery: predecessor exited mid-flush; copied flushing→active"
@@ -1361,9 +1363,11 @@ impl WriteCache<Active> {
                 inner.dir_synced_epoch.load(std::sync::atomic::Ordering::Acquire) < rename_epoch
             };
             if handoff_active() {
-                // Always save the block-state metadata file — it's the canonical record of what's PRESENT/DIRTY/SYNCING. The WAL stays
-                // (the successor's `replay_wal_tail` reads the WAL the predecessor is appending to).
-                inner.save_block_states(None)?;
+                // The predecessor saves the block-state metadata file: it is the canonical record of what's PRESENT/DIRTY/SYNCING. A successor
+                // writes none until it serves (see `finish_recovery`). The WAL stays (the successor's `replay_wal_tail` reads it).
+                if !super::inner::successor_passive() {
+                    inner.save_block_states(None)?;
+                }
                 debug!("checkpoint: skipping WAL truncate (handoff in progress)");
                 return Ok(());
             }

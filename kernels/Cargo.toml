@@ -686,6 +686,8 @@ mut_f17_today = []
 mut_f18_today = []
 # Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
 mut_f19_today = []
+# Only the SYNCING blocks are copied back (the handoff successor's own pick): `thm_f_no_block_whose_bytes_are_only_in_the_flushing_file_is_left_behind`.
+mut_copy_back_syncing_only = []
 # A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
 mut_f20_today = []
 # Main's rotation before F1's fix: the marker is rewritten with a directory change unsynced (a lost unlink beside the new marker is recopied over acknowledged writes): `thm_f1_a_rotation_runs_only_with_every_directory_change_synced`.
