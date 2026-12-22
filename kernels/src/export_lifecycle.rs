@@ -886,6 +886,34 @@ pub proof fn lemma_a_recovering_attempt_lowers_the_withheld_count(n: Node, rec: 
 // R: a resize runs under the token its export holds
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+/// What a close that opens again (a resize's) does with the cache it holds alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    /// The block map is saved: the next open serves every write from the cache's files.
+    Close,
+    /// It is not: the next open would drop what only this cache has, so the cache is kept and drained as a detach drains it.
+    Keep,
+}
+
+pub open spec fn reopen_close_spec(sync_failed: bool, map_saved: bool) -> Reopen {
+    if cfg!(feature = "mut_reopen_discards_unsynced") || (!sync_failed && map_saved) { Reopen::Close } else { Reopen::Keep }
+}
+
+/// `sync_failed`: a sync of the cache's files has failed since it was opened. `map_saved`: its block map was saved just now.
+pub fn reopen_close(sync_failed: bool, map_saved: bool) -> (r: Reopen)
+    ensures
+        r == reopen_close_spec(sync_failed, map_saved),
+{
+    if cfg!(feature = "mut_reopen_discards_unsynced") || (!sync_failed && map_saved) { Reopen::Close } else { Reopen::Keep }
+}
+
+/// A close that opens again never discards a block the store lacks: it closes only over a saved block map.
+pub proof fn thm_a_reopen_closes_only_over_a_saved_map(sync_failed: bool, map_saved: bool)
+    ensures
+        reopen_close_spec(sync_failed, map_saved) == Reopen::Close <==> !sync_failed && map_saved,
+{
+}
+
 /// What `Router::resize_export` does, decided once before it changes anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resize {

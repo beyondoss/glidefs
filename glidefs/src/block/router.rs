@@ -57,6 +57,18 @@ mod quiesce {
 }
 use quiesce::{Quiesced, quiesce};
 
+/// What a teardown does with the blocks the store lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseFor {
+    /// A detach or a shutdown: drain them.
+    Detach,
+    /// A purge, or a close of state that is dropped with them: no drain.
+    Discard,
+    /// A close that opens again (a resize): they stay in the cache's files, so no drain, and the cache is consumed only over a saved block map
+    /// (`export_lifecycle::reopen_close`).
+    Reopen,
+}
+
 /// The detach teardown's decision to clear the writer mark (`cache_loss::clear_go`), asked only with proof the export is quiesced.
 fn clear_go(_q: &Quiesced, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> Option<glidefs_kernels::cache_loss::ClearGo> {
     glidefs_kernels::cache_loss::clear_go(true, remaining, skip_drain, fenced_out, drained, manifest_ahead)
@@ -1748,12 +1760,12 @@ impl ExportRouter {
             Claim::Live(state, _) => {
                 let (dropped, counted) = (owed(&state.cache), counted(&state.cache));
                 let mark = self.closing_mark(name);
-                (dropped, counted, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, true, true, false, true).await) }))
+                (dropped, counted, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, CloseFor::Discard, true, false, true).await) }))
             }
             Claim::Strand(strand) => {
                 let (dropped, counted) = (owed(&strand.cache), counted(&strand.cache));
                 let mark = self.closing_mark(name);
-                (dropped, counted, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, true, false, true).await) }))
+                (dropped, counted, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, CloseFor::Discard, false, true).await) }))
             }
         };
         // The name stays `Closing` (`_held`) until its files are gone.
@@ -5729,7 +5741,7 @@ impl ExportRouter {
     }
 
     /// Where the export named `name` lives (`detach_handoff::Loc`).
-    fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
+    pub(crate) fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
         self.loc_in(&self.detaching.lock(), name)
     }
 
@@ -5946,7 +5958,13 @@ impl ExportRouter {
     /// does not hold it up, and the head keeps this writer's mark: the blocks still dirty are replayed by the open.
     async fn close_for_reopen(&self, name: &str) -> Result<(), RouterError> {
         use glidefs_kernels::detach_handoff::Op;
+        use glidefs_kernels::export_lifecycle::{Reopen, reopen_close};
         self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Detach)?;
+        // A cache known to be unable to save its block map is detached from the start: the drain runs while the export is served, and one that
+        // cannot finish leaves it so. A sync that fails later is caught where the cache would be consumed (`close_export`).
+        if self.exports.get(name).is_some_and(|e| reopen_close(e.value().cache.local_sync_failed(), true) == Reopen::Keep) {
+            return self.detach_export(name).await;
+        }
         #[cfg(target_os = "linux")]
         {
             let transport = self.exports.get(name).map(|e| e.value().transport.clone());
@@ -5958,10 +5976,15 @@ impl ExportRouter {
         let Claim::Live(state, _) = self.claim_export(Op::Detach, name) else { return Err(RouterError::Detaching(name.to_string())) };
         let mark = self.closing_mark(name);
         let task_name = name.to_string();
-        let (owed, _) = tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, true, false, false, true).await) })
+        let (owed, _) = tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, CloseFor::Reopen, false, false, true).await) })
             .await
             .map_err(|e| RouterError::Io(std::io::Error::other(format!("teardown of '{name}' did not finish: {e}"))))?;
         if !crate::block::detach::detach_reported(owed) {
+            // A cache that was kept is finished as a detach: drained, then its files removed. A failure keeps it, and the request repeated
+            // finishes it.
+            if self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Stranded {
+                return self.detach_export(name).await;
+            }
             return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining: owed, iterations: 0 });
         }
         Ok(())
@@ -6033,7 +6056,7 @@ impl ExportRouter {
         }
 
         let retain = false;
-        let torn = Self::teardown_export(name, state, true, true, false, retain).await;
+        let torn = Self::teardown_export(name, state, CloseFor::Discard, true, false, retain).await;
         if torn.owed > 0 {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
@@ -6688,7 +6711,7 @@ impl ExportRouter {
                 let handle = tokio::spawn(async move {
                     // A purge skips draining, but it too must retain a cache
                     // whose last external holder has not released it yet.
-                    let t = Self::teardown_export(&task_name, *state, purge, purge, pre_drained, true).await;
+                    let t = Self::teardown_export(&task_name, *state, if purge { CloseFor::Discard } else { CloseFor::Detach }, purge, pre_drained, true).await;
                     mark.finish(t)
                 });
                 (snapshot_cs, sweep_held, handle)
@@ -6698,7 +6721,7 @@ impl ExportRouter {
                 let mark = self.closing_mark(name);
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
-                    let t = Self::close_export(&task_name, None, strand, false, false, true).await;
+                    let t = Self::close_export(&task_name, None, strand, CloseFor::Detach, false, true).await;
                     mark.finish(t)
                 });
                 (None, None, handle)
@@ -6792,7 +6815,7 @@ impl ExportRouter {
                 info!("Shutting down export '{}'...", name);
                 // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
                 let retain = false;
-                let remaining = Self::teardown_export(&name, state, false, false, false, retain).await.owed;
+                let remaining = Self::teardown_export(&name, state, CloseFor::Detach, false, false, retain).await.owed;
                 (name, remaining)
             })
             .buffer_unordered(16)
@@ -6937,7 +6960,7 @@ impl ExportRouter {
     /// draining is wasted work.
     ///
     /// Returns the number of dirty blocks remaining (0 = fully drained or skipped).
-    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, abort_flush: bool, pre_drained: bool, retain: bool) -> Teardown {
+    async fn teardown_export(name: &str, state: ExportState, close_for: CloseFor, abort_flush: bool, pre_drained: bool, retain: bool) -> Teardown {
         let ExportState {
             handler,
             cache,
@@ -7005,15 +7028,16 @@ impl ExportRouter {
             }
         }
 
-        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, pre_drained, retain).await
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, close_for, pre_drained, retain).await
     }
 
     /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
     /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
-    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
+    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, close_for: CloseFor, pre_drained: bool, retain: bool) -> Teardown {
         let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
         // A writer superseded by a newer token left the volume to it, mark included: it clears nothing.
         let mut fenced_out = false;
+        let skip_drain = close_for != CloseFor::Detach;
         let remaining = if skip_drain {
             // Purge, or a resize's close: nothing is drained. A purge discards the dirty blocks; a resize keeps them on disk for its open.
             info!("Skipping drain for '{}' (purge, or a close to open again)", name);
@@ -7100,6 +7124,20 @@ impl ExportRouter {
         let mut waited = 0u32;
         let (metadata_saved, refs_left, kept) = loop {
             match Arc::try_unwrap(cache) {
+                // A close that opens again saves the block map while it holds the cache alone, so no sync runs beside it; a cache that cannot
+                // save one is kept, and `close_for_reopen` drains it.
+                Ok(owned) if close_for == CloseFor::Reopen => {
+                    let map_saved = !owned.local_sync_failed()
+                        && owned.save_metadata().inspect_err(|e| warn!("Saving the block map of export '{}' failed: {}", name, e)).is_ok();
+                    match glidefs_kernels::export_lifecycle::reopen_close(owned.local_sync_failed(), map_saved) {
+                        glidefs_kernels::export_lifecycle::Reopen::Close => break (true, 0u64, None),
+                        glidefs_kernels::export_lifecycle::Reopen::Keep => {
+                            let owed = (owned.dirty_block_count() + owned.syncing_block_count()).max(1);
+                            warn!("Export '{}' keeps its cache: it cannot be opened again from its files, {} blocks are drained first", name, owed);
+                            return Self::teardown_outcome(owed, false, false, 0, retain, Some(Arc::new(owned)), content_store, pack_index_cache, volume_manifest, metrics);
+                        }
+                    }
+                }
                 Ok(owned) => match owned.shutdown().await {
                     Ok(draining) => {
                         draining.finish();

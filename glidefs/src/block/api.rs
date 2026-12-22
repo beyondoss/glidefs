@@ -2843,6 +2843,120 @@ mod tests {
         assert_resized(&router).await;
     }
 
+    const UNFLUSHED: u64 = 1 << 20;
+
+    /// A write acknowledged and covered by no FLUSH.
+    async fn write_unflushed(router: &Arc<ExportRouter>, offset: u64, byte: u8) {
+        let handler = router.get_handler("vol1").await.expect("attached");
+        handler.write(offset, &[byte; 4096], false).await.unwrap();
+    }
+
+    fn fail_next_data_sync(router: &ExportRouter) {
+        router.exports_map().get("vol1").unwrap().cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+    }
+
+    /// The guest's FLUSH answers an I/O error: the cache is latched.
+    async fn fail_a_flush(router: &Arc<ExportRouter>) {
+        fail_next_data_sync(router);
+        assert!(router.get_handler("vol1").await.expect("attached").flush().is_err());
+    }
+
+    /// No crash happened: every acknowledged write reads back after the resize, and the next FLUSH is Ok.
+    async fn assert_kept_every_write(router: &Arc<ExportRouter>) {
+        assert_block(router, UNFLUSHED, 0x33).await;
+        router.get_handler("vol1").await.expect("attached").flush().unwrap();
+        assert_resized(router).await;
+        assert_block(router, UNFLUSHED, 0x33).await;
+    }
+
+    /// Red on the first form of this fix (the simulator's seed 4220) and under `mut_reopen_discards_unsynced`: the close saved no block map for a
+    /// cache whose sync had failed, and the open after it dropped every write no FLUSH covered.
+    #[tokio::test]
+    async fn a_resize_after_a_failed_sync_keeps_every_acknowledged_write() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        fail_a_flush(&router).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_kept_every_write(&router).await;
+    }
+
+    /// The sync that fails is the close's own.
+    #[tokio::test]
+    async fn a_sync_that_fails_in_the_close_of_a_resize_loses_nothing() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let gate = router.hold_resize_at(2);
+        let resizing = {
+            let (router, uri) = (Arc::clone(&router), uri.clone());
+            tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+        };
+        gate.reached.notified().await;
+        fail_next_data_sync(&router);
+        gate.release.notify_one();
+        assert_eq!(resizing.await.unwrap(), StatusCode::OK);
+        assert_kept_every_write(&router).await;
+    }
+
+    /// The only way to save a failed cache is an upload: while the store refuses it the resize fails, and the export is still served with every
+    /// write. The upload that failed was the cache's one pass (**A failed sync**), so only a restart of the daemon finishes it from there.
+    // Paused: a drain against a store that is down backs off for minutes.
+    #[tokio::test(start_paused = true)]
+    async fn a_resize_of_a_failed_cache_with_the_store_down_leaves_it_served() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(&temp, store.clone()).await;
+        fail_a_flush(&router).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let gate = router.hold_resize_at(2);
+        let resizing = {
+            let (router, uri) = (Arc::clone(&router), uri.clone());
+            tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+        };
+        gate.reached.notified().await;
+        store.set_fail(true);
+        gate.release.notify_one();
+        assert!(!resizing.await.unwrap().is_success());
+        assert_block(&router, 0, 0x11).await;
+        assert_block(&router, UNFLUSHED, 0x33).await;
+        store.set_fail(false);
+        assert!(!request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status().is_success());
+        assert_block(&router, UNFLUSHED, 0x33).await;
+    }
+
+    /// The close's own sync fails and the store is down: the device is gone already, so the cache is kept, and nothing is reported done.
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_that_fails_in_the_close_with_the_store_down_keeps_the_cache() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(&temp, store.clone()).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let gate = router.hold_resize_at(2);
+        let resizing = {
+            let (router, uri) = (Arc::clone(&router), uri.clone());
+            tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+        };
+        gate.reached.notified().await;
+        fail_next_data_sync(&router);
+        store.set_fail(true);
+        gate.release.notify_one();
+        assert!(!resizing.await.unwrap().is_success());
+        assert!(!request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status().is_success());
+        assert_eq!(router.loc_of("vol1"), glidefs_kernels::detach_handoff::Loc::Stranded);
+    }
+
     /// While one resize runs, another of the same volume is told to retry, never 500.
     #[tokio::test]
     async fn two_resizes_at_once() {
