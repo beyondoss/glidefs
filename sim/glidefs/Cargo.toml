@@ -7,7 +7,7 @@ description = "Finds stories that break GlideFS's promises: see ../ARCHITECTURE.
 
 [dependencies]
 simos = { path = "../os" }
-glidefs = { path = "../../glidefs", features = ["test-utils"] }
+glidefs = { path = "../../glidefs", features = ["test-utils", "ublk"] }
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1.10"
