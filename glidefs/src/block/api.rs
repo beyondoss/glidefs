@@ -292,6 +292,12 @@ pub struct ApiResponse {
     /// Unpublished blocks a DELETE dropped with a superseded export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_blocks: Option<u64>,
+    /// The writer attach a `cache_lost` refusal reports, to be named by the rollback that accepts its loss: the mark (32 hex) and the head
+    /// version it was set at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
 }
 
 impl ApiResponse {
@@ -301,6 +307,8 @@ impl ApiResponse {
             message: Some(message.into()),
             error: None,
             dropped_blocks: None,
+            mark: None,
+            since: None,
         }
     }
 
@@ -310,6 +318,8 @@ impl ApiResponse {
             message: None,
             dropped_blocks: None,
             error: Some(error.into()),
+            mark: None,
+            since: None,
         }
     }
 }
@@ -375,6 +385,12 @@ fn error_response(status: StatusCode, message: &str) -> Response<BoxBody> {
     json_response(status, &ApiResponse::error(message))
 }
 
+/// `409 cache_lost:`, carrying the name a rollback must send back (`mark`, `since`).
+fn cache_lost_response(e: &RouterError, attach_id: u128, since_version: u64) -> Response<BoxBody> {
+    let body = ApiResponse { mark: Some(format!("{attach_id:032x}")), since: Some(since_version), ..ApiResponse::error(format!("cache_lost: {e}")) };
+    json_response(StatusCode::CONFLICT, &body)
+}
+
 /// The 32 lowercase hex digits an `inc` travels as (T4.13): fixed width, no bigint needed by a Go or JS client.
 pub fn inc_hex(inc: u128) -> String {
     format!("{inc:032x}")
@@ -393,6 +409,8 @@ struct RecordQuery {
     inc: Option<String>,
     expect_ver: Option<String>,
     expect_inc: Option<String>,
+    mark: Option<String>,
+    since: Option<String>,
     holder: Option<String>,
     class: Option<String>,
     /// The record of a volume source (`from=volume:V`): the pool and incarnation the caller holds for V (T4.12).
@@ -410,6 +428,8 @@ fn record_query(uri: &hyper::Uri) -> RecordQuery {
                 "inc" => q.inc = Some(v.into_owned()),
                 "expect_ver" => q.expect_ver = Some(v.into_owned()),
                 "expect_inc" => q.expect_inc = Some(v.into_owned()),
+                "mark" => q.mark = Some(v.into_owned()),
+                "since" => q.since = Some(v.into_owned()),
                 "holder" => q.holder = Some(v.into_owned()),
                 "class" => q.class = Some(v.into_owned()),
                 "from_pool" => q.from_pool = Some(v.into_owned()),
@@ -500,7 +520,7 @@ fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
         RouterError::PurgeRunning(_) => error_response(StatusCode::GONE, &format!("lineage_lost: a purge of '{name}' is running")),
         RouterError::ExportNotFound(_) => error_response(StatusCode::NOT_FOUND, &format!("Export '{name}' not found")),
         RouterError::InvalidExportName(_) => error_response(StatusCode::BAD_REQUEST, &format!("Invalid export name '{name}'")),
-        e @ RouterError::Cache(CacheError::CacheLost { .. }) => error_response(StatusCode::CONFLICT, &format!("cache_lost: {e}")),
+        ref e @ RouterError::Cache(CacheError::CacheLost { attach_id, since_version }) => cache_lost_response(e, attach_id, since_version),
         e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -980,8 +1000,10 @@ async fn create_or_attach_volume(
             error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
         }
         // 409: the head holds a writer mark this node's cache does not own (bug 22): acknowledged writes may be unpublished. Typed, so instd and the operator
-        // never read the text of a 500; `POST /api/exports/{name}/rollback` accepts the loss.
-        Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => error_response(StatusCode::CONFLICT, &format!("cache_lost: {e}")),
+        // never read the text of a 500; `POST /api/exports/{name}/rollback` accepts the loss, naming the `mark` and `since` given here.
+        Err(ref e @ RouterError::Cache(CacheError::CacheLost { attach_id, since_version })) => cache_lost_response(e, attach_id, since_version),
+        // 404: the fork's source is not in the store (a snapshot deleted under the request included): typed, so it is not retried.
+        Err(e @ RouterError::SourceNotFound(_)) => source_error(e),
         // 409: a head of another definition stands at the name (T4.2): a different volume under the same id.
         Err(e @ RouterError::NameExists(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: the name's own head is claimed by a purge that ends within its retry (T4.2).
@@ -1471,16 +1493,21 @@ where
             }
         }
 
-        // POST /api/exports/{name}/rollback?pool=&inc= - accept a cache loss (bug 22). An attach refused `cache_lost` found the volume's head marked by a
+        // POST /api/exports/{name}/rollback?pool=&inc=&mark=&since= - accept a cache loss (bug 22). An attach refused `cache_lost` found the volume's head marked by a
         // writer whose cache is gone: its acknowledged writes are unpublished. This clears the mark (one CAS, idempotent) and counts the acceptance; the next
-        // attach proceeds from the last published head.
+        // attach proceeds from the last published head. `mark` and `since` are the refusal's: a rollback that lands after another writer attached is
+        // 409 `mark_moved:` and writes nothing.
         (Method::POST, ["api", "exports", name, "rollback"]) => {
             let Some((pool, _)) = record.clone() else {
                 return Ok(error_response(StatusCode::BAD_REQUEST, "missing_pool: a rollback names the pool of the volume's record"));
             };
-            match router.rollback_export(name, &pool).await {
-                Ok((rollbacks, cleared)) => json_response(StatusCode::OK, &serde_json::json!({ "name": name, "rollbacks": rollbacks, "rolled_back": cleared })),
-                Err(e @ RouterError::StillAttached(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
+            let named = record_query(&uri);
+            let (Some(mark), Some(since)) = (named.mark.as_deref().and_then(parse_inc), named.since.as_deref().and_then(|s| s.parse::<u64>().ok())) else {
+                return Ok(error_response(StatusCode::BAD_REQUEST, "missing_mark: a rollback names the `mark` (32 hex) and `since` of the cache_lost refusal it accepts"));
+            };
+            match router.rollback_export(name, &pool, mark, since).await {
+                Ok(rollbacks) => json_response(StatusCode::OK, &serde_json::json!({ "name": name, "rollbacks": rollbacks })),
+                Err(e @ (RouterError::StillAttached(_) | RouterError::MarkMoved(_))) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => record_error(name, e),
             }
         }
@@ -3008,7 +3035,7 @@ mod tests {
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         let q = attach_q(&node_b, "vol1", "vol1").await.replace("holder=1:1", "holder=2:1");
         let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
         assert!(resp.status().is_success(), "node B attaches: {}", resp.status());
@@ -3058,7 +3085,7 @@ mod tests {
         }
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         let q = attach_q(&node_b, "vol1", "vol1").await.replace("holder=1:1", "holder=2:1");
         let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
         assert!(resp.status().is_success(), "node B attaches: {}", resp.status());
@@ -3094,7 +3121,7 @@ mod tests {
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let cs = crate::block::content_store::ContentStore::new_for_test(Arc::clone(&shared), "test/exports/vol1");
@@ -3145,7 +3172,7 @@ mod tests {
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -3241,7 +3268,7 @@ mod tests {
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -3502,6 +3529,86 @@ mod tests {
         let ok = request_raw(&router, Method::DELETE, &q(ver), None).await;
         assert_eq!(ok.status(), StatusCode::OK, "{:?}", body_json(ok).await);
         assert!(heads.read("vol1").await.unwrap().is_none(), "the claimed purge is finished");
+    }
+
+    /// A rollback names the mark its `cache_lost` refusal reported: one that lands late, after the volume was rolled back and another node
+    /// attached (or after the refused writer came back and attached again), is 409 `mark_moved:` and that writer's mark and token stand. Red
+    /// under `mut_rollback_ignores_name` and `mut_seize_keeps_mark_since`.
+    #[tokio::test]
+    async fn a_late_rollback_is_409_once_another_writer_attached() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let mut nodes = Vec::new();
+        for d in &dirs {
+            nodes.push(create_test_router_with_store(d, Arc::clone(&s3)).await);
+        }
+        let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+        let body = |generation: u64| format!(r#"{{"size_gb": 0.01, "generation": {generation}, "lease_revision": 1}}"#);
+        assert_eq!(request(a, Method::PUT, "/api/exports/vol1", Some(&body(1))).await.status(), StatusCode::CREATED);
+        let inc = inc_hex(a.head_incarnation("vol1", "vol1").await.unwrap().unwrap());
+        let attach = |node: u64| format!("/api/exports/vol1?intent=attach&pool=vol1&inc={inc}&holder={node}:1&class=instance");
+        let heads = c.content_store_for_test("vol1").heads().unwrap();
+        let head = || async { heads.read("vol1").await.unwrap().unwrap().head().clone() };
+        let rollback = |mark: u128, since: u64| format!("/api/exports/vol1/rollback?pool=vol1&inc={inc}&mark={mark:032x}&since={since}");
+
+        let refused = request_raw(b, Method::PUT, &attach(2), Some(&body(2))).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let refused = body_json(refused).await;
+        let lost = head().await;
+
+        // The writer the refusal named attaches again (its cache was not lost after all): the name the operator holds is stale.
+        let resp = request_raw(a, Method::PUT, &attach(1), Some(&body(3))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{:?}", body_json(resp).await);
+        let back = head().await;
+        assert_eq!(back.mark, lost.mark, "the same cache attaches under the same id");
+        let late = request_raw(c, Method::POST, &rollback(lost.mark, lost.mark_since), None).await;
+        assert_eq!(late.status(), StatusCode::CONFLICT, "{:?}", body_json(late).await);
+        assert!(body_json(late).await["error"].as_str().unwrap().starts_with("mark_moved:"));
+        assert_eq!(head().await, back, "nothing was written");
+
+        // The operator asks again, accepts, and another node attaches; the request arrives a second time.
+        let accept = rollback(back.mark, back.mark_since);
+        let first = request_raw(c, Method::POST, &accept, None).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = body_json(first).await;
+        let again = request_raw(c, Method::POST, &accept, None).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(body_json(again).await, first, "a repeat answers as the first did");
+        let resp = request_raw(b, Method::PUT, &attach(2), Some(&body(4))).await;
+        assert!(resp.status().is_success(), "{:?}", body_json(resp).await);
+        let theirs = head().await;
+        assert_ne!(theirs.mark, 0);
+        let late = request_raw(c, Method::POST, &accept, None).await;
+        assert_eq!(late.status(), StatusCode::CONFLICT);
+        assert_eq!(head().await, theirs, "the new writer's mark and token stand");
+
+        assert_eq!(refused["mark"].as_str(), Some(format!("{:032x}", lost.mark).as_str()), "the refusal carries the name: {refused}");
+        assert_eq!(refused["since"].as_u64(), Some(lost.mark_since), "{refused}");
+        let unnamed = request_raw(c, Method::POST, &format!("/api/exports/vol1/rollback?pool=vol1&inc={inc}"), None).await;
+        assert_eq!(unnamed.status(), StatusCode::BAD_REQUEST, "a rollback that names no mark is refused");
+    }
+
+    /// A fork of a snapshot whose object is gone while its index entry stands (a snapshot delete's leftover) is a typed 404, not a 500 a
+    /// caller retries for ever.
+    #[tokio::test]
+    async fn a_fork_of_a_snapshot_that_is_gone_is_404() {
+        use futures::TryStreamExt;
+        let temp = TempDir::new().unwrap();
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_with_store(&temp, Arc::clone(&s3)).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let inc = router.export_inc("base").unwrap();
+        let all: Vec<_> = s3.list(None).map_ok(|m| m.location).try_collect().await.unwrap();
+        let key = crate::block::manifest::snapshot_s3_key("base", inc, snap.sequence);
+        let object = all.iter().find(|p| p.as_ref().ends_with(&key)).unwrap_or_else(|| panic!("{key} in {all:?}")).clone();
+        s3.delete(&object).await.unwrap();
+        let body = format!(r#"{{"size_gb": 0.01, "from": "snapshot:base@{}@{}"}}"#, inc_hex(inc), snap.sequence);
+        let resp = request(&router, Method::PUT, "/api/exports/child", Some(&body)).await;
+        let status = resp.status();
+        let said = body_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{said}");
+        assert!(said["error"].as_str().unwrap().starts_with(SOURCE_NOT_FOUND_PREFIX), "{said}");
     }
 
     /// Forking from a logical source that doesn't exist → 404.
@@ -4286,7 +4393,7 @@ mod tests {
         let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
         assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
         let before: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         let refused = crate::head::tag_fenced_total();
@@ -5840,7 +5947,7 @@ mod tests {
         assert_eq!(request(&a, Method::PUT, "/api/exports/held", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await.status(), StatusCode::CREATED);
         let inc = inc_hex(a.head_incarnation("held", "held").await.unwrap().unwrap());
         // The holder never drained and its cache is on another node: the operator accepts its loss first (bug 22), outside the measured request.
-        b.rollback_export("held", "held").await.unwrap();
+        b.rollback_standing_for_test("held", "held").await.unwrap();
         store.reset();
         let resp = request(&b, Method::PUT, &format!("/api/exports/held?{}", q("held", &inc)), Some(at)).await;
         assert!(resp.status().is_success(), "{}", store.table());
@@ -6184,7 +6291,7 @@ mod tests {
         let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
         assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
-        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
         let resp = request(&node_a, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=0", None).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "a purge on a held version that moved is refused");

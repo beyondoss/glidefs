@@ -118,7 +118,7 @@ pub enum CacheError {
     /// The head carries a writer mark this cache directory does not own: a writer attached, acknowledged writes, and did not drain, and this
     /// directory is not that writer's (a lost or replaced cache, or another node's). Opening it would serve the last published head and drop the
     /// acknowledged writes silently, so nothing is opened. `attach_id` names the writer; `since_version` is the head version it attached at. The
-    /// operator accepts the loss with `POST /api/exports/{name}/rollback` (`HeadRegister::rollback`).
+    /// operator accepts the loss with `POST /api/exports/{name}/rollback`, naming both (`HeadRegister::rollback`).
     #[error("cache lost: the head holds writer mark {attach_id:032x} (set at head version {since_version}) and this cache does not own it; acknowledged writes may be unpublished (accept the loss with a rollback)")]
     CacheLost { attach_id: u128, since_version: u64 },
 

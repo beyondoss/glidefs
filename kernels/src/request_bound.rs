@@ -80,6 +80,7 @@ pub open spec fn bound_spec(bytes: u64, level: u32) -> nat {
 }
 
 /// The seconds one try of a request carrying `bytes` is waited for at `level`.
+#[allow(clippy::manual_is_multiple_of, clippy::assign_op_pattern)] // verus! exec code: the form Verus verifies
 pub fn bound_secs(bytes: u64, level: u32) -> (r: u64)
     ensures
         r == bound_spec(bytes, level),
@@ -137,6 +138,7 @@ pub fn after_expiry(s: Slow, used: u32, bytes: u64) -> (r: Slow)
 }
 
 /// The lowest level whose bound is above the `elapsed` seconds a request of `bytes` took.
+#[allow(clippy::manual_is_multiple_of, clippy::assign_op_pattern)] // verus! exec code: the form Verus verifies
 pub fn needed(bytes: u64, elapsed: u64) -> (r: u32)
     ensures
         r <= MAX_LEVEL,
