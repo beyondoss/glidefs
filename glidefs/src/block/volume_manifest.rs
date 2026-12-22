@@ -655,7 +655,7 @@ impl VolumeManifest {
         let crc_offset = data.len() - 4;
         let stored_crc = u32::from_le_bytes(data[crc_offset..].try_into().unwrap());
         let computed_crc = crc_fast::crc32_iscsi(&data[..crc_offset]);
-        if stored_crc != computed_crc {
+        if !glidefs_kernels::manifest_decode::crc_admits(stored_crc, computed_crc) {
             return Err(VolumeManifestError::CrcMismatch {
                 stored: stored_crc,
                 computed: computed_crc,
@@ -818,6 +818,27 @@ impl VolumeManifest {
             pack_epoch: PackEpoch(0),
             writer,
         })
+    }
+}
+
+/// Manifest copies refused because the bytes read from the store do not decode (`glidefs_store_damaged_total{object="manifest"}`).
+pub static DAMAGED_MANIFEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Manifest bytes that decoded (checksum and structure): what a reader may compare, and the only bytes a copy of a stored manifest writes
+/// (`ContentStore::create_base` takes nothing else). The bytes are the store's own, so a copy is byte-identical to its source.
+#[derive(Debug)]
+pub struct VerifiedManifest(Vec<u8>);
+
+impl VerifiedManifest {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, VolumeManifestError> {
+        VolumeManifest::deserialize(&bytes).inspect_err(|_| {
+            DAMAGED_MANIFEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })?;
+        Ok(Self(bytes))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 

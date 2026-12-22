@@ -109,6 +109,8 @@ mut_new4_today = []
 mut_new7_today = []
 # manifest_decode: a duplicate chunk entry is admitted and trailing bytes ignored: `volume_manifest::tests::a_malformed_manifest_body_is_refused`.
 mut_new8_today = []
+# The manifest decoder admits bytes whatever their checksum: a promote stores a damaged copy as a base.
+mut_manifest_crc_unchecked = []
 # resize_claim: every operation is admitted while a resize holds the name (the window between remove and recreate): glidefs `router::tests::test_no_operation_runs_inside_a_resize`.
 mut_n4_today = []
 mut_resize_drops_the_token = []
@@ -919,6 +921,10 @@ mut_reread_not_judged = []
 mut_drain_alone_clears_mark = []
 # `mut_failed_create_clears_ahead`: a failed create's unwind clears the writer mark although the manifest is ahead of the store.
 mut_failed_create_clears_ahead = []
+# `mut_unwind_removes_own_mark`: a failed create's unwind removes the local files although the head holds the mark their attach id owns.
+mut_unwind_removes_own_mark = []
+# `mut_unwind_removes_unread`: a failed create's unwind removes the local files although the head was not read.
+mut_unwind_removes_unread = []
 # Bug 26 liveness: `cache_loss::drain_rank` counts a write before the clear as no step, so the bound `k` is too small (`lemma_every_write_before_the_clear_lowers_the_drain_rank` and `lemma_a_delivered_drain_clears_the_mark_in_rank_steps` fail in Verus).
 mut_drain_rank_flat = []
 # A seize overwrites another attach's mark (its unpublished writes are forgotten).
