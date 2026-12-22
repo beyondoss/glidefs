@@ -179,6 +179,11 @@ pub enum RouterError {
     #[error("name_exists: '{0}' is a head of another definition")]
     NameExists(String),
 
+    /// A create's head write left nothing at the name (the store did not answer and it did not land, or a delete won the race): nothing was
+    /// made, and the create repeated writes it again (`manifest_publish::gone_may_be_said`: never `superseded`).
+    #[error("retry_later: the create of '{0}' wrote no head, nothing was made")]
+    CreateNotWritten(String),
+
     /// A create met its own head while a purge of that incarnation runs (T4.2): the purge ends within its retry, then the create writes a fresh one.
     #[error("retry_later: a purge of '{0}' is running")]
     RetryLater(String),
@@ -762,6 +767,14 @@ pub struct LocalExports {
 
 /// How often [`ExportRouter::supervise_withheld`] tries the withheld exports again.
 const WITHHELD_RETRY: Duration = Duration::from_secs(30);
+
+/// The answer of a create whose head write left nothing at the name: the writer never held a head, so `Gone` may not be said to it.
+fn create_left_no_head(name: &str) -> RouterError {
+    if glidefs_kernels::manifest_publish::gone_may_be_said(false) {
+        return RouterError::ContentStore(crate::head::Error::Gone.into());
+    }
+    RouterError::CreateNotWritten(name.to_string())
+}
 
 /// Maximum drain iterations before giving up (`attempts::Site::DrainPass`). Prevents infinite loops when
 /// concurrent writes keep producing new dirty blocks faster than we flush.
@@ -3413,7 +3426,7 @@ impl ExportRouter {
                         // The retry attaches through the verdict as every writer does (bug 26): a mark this directory does not own refuses it.
                         cache.seize_marked(&heads, *read, Some(tok), who).await?
                     }
-                    Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
+                    Ok(crate::head::Created::DeletedConcurrently) => return Err(create_left_no_head(&name)),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
                     Err(e) => return Err(self.rollback_unanswered_create(&content_store, &name, &def, &bytes, RouterError::ContentStore(e.into())).await),
                 };
@@ -3661,7 +3674,7 @@ impl ExportRouter {
                             let handle = cache.seize_marked(&heads, *read, Some(tok), None).await?;
                             cache.set_head(Arc::new(handle)).await;
                         }
-                        Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
+                        Ok(crate::head::Created::DeletedConcurrently) => return Err(create_left_no_head(&name)),
                         Err(e) => return Err(RouterError::ContentStore(e.into())),
                     }
                     Arc::new(parking_lot::RwLock::new(vm))
@@ -7320,7 +7333,12 @@ impl ExportRouter {
                 let (dirty, syncing) = (cache.dirty_block_count(), cache.syncing_block_count());
                 if !crate::block::detach::leaves_the_map(end, dirty, syncing, final_sync_ok) {
                     let remaining = crate::block::detach::remaining_after_drain(end, dirty, syncing, final_sync_ok);
-                    let owes = RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() };
+                    // A drain that can never succeed says why, not that it ran out of passes.
+                    let owes = if cache.rotation_stuck() {
+                        RouterError::Cache(CacheError::FlushStuck)
+                    } else {
+                        RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() }
+                    };
                     // What a superseded export owes can never be published: it is closed and dropped. Every other export keeps it.
                     let superseded = self.superseded_now(name, &cache, &content_store, Some(inc)).await;
                     drop((cache, content_store, pack_index_cache, volume_manifest, metrics));
@@ -7644,6 +7662,7 @@ impl ExportRouter {
                     metrics.record_flush_error();
                     let kind = match &e {
                         CacheError::Fenced { .. } => glidefs_kernels::detach_handoff::DrainErr::Fenced,
+                        CacheError::FlushStuck => glidefs_kernels::detach_handoff::DrainErr::Latched,
                         CacheError::HandoffInProgress => glidefs_kernels::detach_handoff::DrainErr::Held,
                         _ => glidefs_kernels::detach_handoff::DrainErr::Other,
                     };

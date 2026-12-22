@@ -723,6 +723,12 @@ mut_c2_never_resumes = []
 mut_c2_closed_stays_stranded = []
 # Liveness: a drain pass refused by a handoff retries (100 passes with backoff) instead of ending owed: `lemma_a_held_drain_ends`.
 mut_c2_held_retries = []
+# A drain retries a pass that no cache can ever lift (`flushing_file::rotation_stuck`): the kernel test and `a_drain_of_a_latched_cache_that_can_never_rotate_ends_at_once`.
+mut_stuck_drain_retries = []
+# A create that wrote no head is told `superseded` (`manifest_publish::gone_may_be_said`): `a_create_whose_head_write_is_not_answered_is_retried_not_superseded`.
+mut_create_absent_is_gone = []
+# A latched writer with no head answers the missing pack slot (`manifest_publish::unheld_is_fenced`): `a_superseded_export_a_successor_adopted_answers_fenced_to_every_call`.
+mut_unheld_is_not_fenced = []
 # The flushing file's lifecycle (`flushing_file`): each is the behaviour of origin/main for one suspect; Verus goes red under it.
 # The flushing file is unlinked with an eviction not yet in the `.meta` on disk: `thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta`.
 mut_f2_today = []
