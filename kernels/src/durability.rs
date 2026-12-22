@@ -22,7 +22,7 @@
 //! `mut_d1_today` (a FLUSH never syncs the rotated file), `mut_d2_today` (the FUA bit is dropped), `mut_d4_today` (recovery unlinks the flushing
 //! file before its copied data is synced), `mut_d5_today` (a bad-CRC WAL record that is not the tail is skipped), `mut_d7_today` (a checkpoint
 //! truncates the WAL though its directory fsync failed), `mut_d7b_today` (a FLUSH ignores the directory changes still unsynced),
-//! `mut_w1_today` (a write is admitted on a fenced or degraded export).
+//! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_failed_sync_forgotten` (a failed sync leaves no trace).
 
 use vstd::prelude::*;
 
@@ -179,6 +179,98 @@ pub fn decode_io(tr: Transport, op_flags: u32) -> (r: Io)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// A failed sync
+// ---------------------------------------------------------------------------------------------------------------------------------
+//
+// E-fsync-error: a failed `fsync` or `fdatasync` may leave any byte it covered off the disk, and a later one of the same file succeeds without
+// writing it (Linux reports a write-back error once per open file and marks the pages clean).
+
+/// Whether any sync of a cache's data file, rotated data file or WAL has failed since the cache was opened. The field is private: only
+/// [`SyncLatch::record`] changes it, and nothing clears it (`mut_failed_sync_forgotten`: origin/main, which keeps no trace of a failure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncLatch {
+    failed: bool,
+}
+
+pub open spec fn latch_step(failed: bool, ok: bool) -> bool {
+    failed || (!ok && !cfg!(feature = "mut_failed_sync_forgotten"))
+}
+
+/// The latch after the outcomes `oks`, in order.
+pub open spec fn latch_run(failed: bool, oks: Seq<bool>) -> bool
+    decreases oks.len(),
+{
+    if oks.len() == 0 { failed } else { latch_run(latch_step(failed, oks[0]), oks.drop_first()) }
+}
+
+impl SyncLatch {
+    pub closed spec fn failed_of(&self) -> bool {
+        self.failed
+    }
+
+    pub fn new() -> (r: SyncLatch)
+        ensures
+            !r.failed_of(),
+    {
+        SyncLatch { failed: false }
+    }
+
+    /// A sync ended, with `ok`.
+    /// The row's text: once a sync has failed the latch stays set whatever succeeds after it.
+    /// Liveness partner (completeness): a success never sets it.
+    pub fn record(&mut self, ok: bool)
+        ensures
+            final(self).failed_of() == latch_step(old(self).failed_of(), ok),
+            !ok ==> final(self).failed_of(),
+            old(self).failed_of() ==> final(self).failed_of(),
+            ok && !old(self).failed_of() ==> !final(self).failed_of(),
+    {
+        if !ok && !cfg!(feature = "mut_failed_sync_forgotten") {
+            self.failed = true;
+        }
+    }
+
+    pub fn failed(&self) -> (r: bool)
+        ensures
+            r == self.failed_of(),
+    {
+        self.failed
+    }
+}
+
+/// Over any number of syncs the latch is set exactly when one of them failed (or it was set already).
+pub proof fn lemma_the_latch_is_set_exactly_when_a_sync_failed(failed: bool, oks: Seq<bool>)
+    ensures
+        latch_run(failed, oks) <==> failed || exists|i: int| 0 <= i < oks.len() && !#[trigger] oks[i],
+    decreases oks.len(),
+{
+    if oks.len() > 0 {
+        let rest = oks.drop_first();
+        lemma_the_latch_is_set_exactly_when_a_sync_failed(latch_step(failed, oks[0]), rest);
+        assert forall|i: int| 0 <= i < rest.len() implies #[trigger] rest[i] == oks[i + 1] by {}
+        if exists|i: int| 0 <= i < oks.len() && !#[trigger] oks[i] {
+            let i = choose|i: int| 0 <= i < oks.len() && !#[trigger] oks[i];
+            if i > 0 {
+                assert(!rest[i - 1]);
+            }
+        }
+        if exists|i: int| 0 <= i < rest.len() && !#[trigger] rest[i] {
+            let i = choose|i: int| 0 <= i < rest.len() && !#[trigger] rest[i];
+            assert(!oks[i + 1]);
+        }
+    }
+}
+
+/// Whether a pass to the object store has nothing left to do in a cache whose local sync failed: it can rotate at most once more (retiring
+/// the flushing file needs a checkpoint, which needs a sync), so with no block DIRTY or SYNCING it is complete without rotating.
+pub fn nothing_to_flush(sync_failed: bool, dirty: u64, syncing: u64) -> (r: bool)
+    ensures
+        r <==> sync_failed && dirty == 0 && syncing == 0,
+{
+    sync_failed && dirty == 0 && syncing == 0
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // FLUSH, rotation, checkpoint
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -233,22 +325,23 @@ pub enum Ckpt {
     KeepWal,
 }
 
-pub open spec fn checkpoint_spec(saved: bool, rename_epoch: int, dir_synced_epoch: int, quiet: bool, handoff: bool) -> Ckpt {
-    if saved && (dir_synced_epoch >= rename_epoch || cfg!(feature = "mut_d7_today")) && quiet && !handoff { Ckpt::Truncate } else { Ckpt::KeepWal }
+pub open spec fn checkpoint_spec(saved: bool, rename_epoch: int, dir_synced_epoch: int, quiet: bool, handoff: bool, sync_failed: bool) -> Ckpt {
+    if saved && (dir_synced_epoch >= rename_epoch || cfg!(feature = "mut_d7_today")) && quiet && !handoff && !sync_failed { Ckpt::Truncate } else { Ckpt::KeepWal }
 }
 
 /// Whether a checkpoint may truncate the WAL: only when its metadata snapshot is written and fsynced, the rename that put it in place is
-/// covered by a directory fsync (`rename_epoch` is the directory change count the rename made), no write was appended since the snapshot, and
-/// no handoff is in progress.
+/// covered by a directory fsync (`rename_epoch` is the directory change count the rename made), no write was appended since the snapshot,
+/// no handoff is in progress and no sync of the data files or the WAL has failed ([`SyncLatch`]).
 /// The row's text: the WAL is truncated only after the metadata that replaces it is durable, so a failed directory fsync never loses a dirty mark.
-/// Liveness partner (completeness): when the snapshot is saved and durable, nothing was appended and no handoff runs, the WAL is truncated.
-pub fn checkpoint_verdict(saved: bool, rename_epoch: u64, dir_synced_epoch: u64, quiet: bool, handoff: bool) -> (r: Ckpt)
+/// Liveness partner (completeness): when the snapshot is saved and durable, nothing was appended, no handoff runs
+/// and no sync failed, the WAL is truncated.
+pub fn checkpoint_verdict(saved: bool, rename_epoch: u64, dir_synced_epoch: u64, quiet: bool, handoff: bool, sync_failed: bool) -> (r: Ckpt)
     ensures
-        r == checkpoint_spec(saved, rename_epoch as int, dir_synced_epoch as int, quiet, handoff),
-        r == Ckpt::Truncate ==> saved && dir_synced_epoch >= rename_epoch && quiet && !handoff,
-        (saved && dir_synced_epoch >= rename_epoch && quiet && !handoff) ==> r == Ckpt::Truncate,
+        r == checkpoint_spec(saved, rename_epoch as int, dir_synced_epoch as int, quiet, handoff, sync_failed),
+        r == Ckpt::Truncate ==> saved && dir_synced_epoch >= rename_epoch && quiet && !handoff && !sync_failed,
+        (saved && dir_synced_epoch >= rename_epoch && quiet && !handoff && !sync_failed) ==> r == Ckpt::Truncate,
 {
-    if saved && (dir_synced_epoch >= rename_epoch || cfg!(feature = "mut_d7_today")) && quiet && !handoff { Ckpt::Truncate } else { Ckpt::KeepWal }
+    if saved && (dir_synced_epoch >= rename_epoch || cfg!(feature = "mut_d7_today")) && quiet && !handoff && !sync_failed { Ckpt::Truncate } else { Ckpt::KeepWal }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1247,7 +1340,7 @@ pub open spec fn g_after_checkpoint(g: G, dir_ok: bool, quiet: bool, handoff: bo
 pub open spec fn truncates(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> bool {
     let g1 = g_after_checkpoint_rename(g);
     let g2 = g_after_checkpoint_sync(g, dir_ok);
-    checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, quiet, handoff) == Ckpt::Truncate
+    checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, quiet, handoff, false) == Ckpt::Truncate
 }
 
 pub closed spec fn recover_plan_of(g: G) -> RecoverPlan {
@@ -1707,6 +1800,12 @@ pub proof fn thm_w_no_write_is_acknowledged_on_a_fenced_or_degraded_export(v: Vo
 
 } // verus!
 
+impl Default for SyncLatch {
+    fn default() -> Self {
+        SyncLatch::new()
+    }
+}
+
 impl Default for GroupState {
     fn default() -> Self {
         Self::new()
@@ -1773,12 +1872,13 @@ mod tests {
     /// Red under `mut_d7_today`: a checkpoint truncated the WAL though its directory fsync failed.
     #[test]
     fn a_checkpoint_truncates_only_after_its_rename_is_durable() {
-        assert_eq!(checkpoint_verdict(true, 5, 4, true, false), Ckpt::KeepWal);
-        assert_eq!(checkpoint_verdict(true, 5, 5, true, false), Ckpt::Truncate);
-        assert_eq!(checkpoint_verdict(true, 5, 6, true, false), Ckpt::Truncate);
-        assert_eq!(checkpoint_verdict(true, 5, 5, false, false), Ckpt::KeepWal);
-        assert_eq!(checkpoint_verdict(true, 5, 5, true, true), Ckpt::KeepWal);
-        assert_eq!(checkpoint_verdict(false, 5, 5, true, false), Ckpt::KeepWal);
+        assert_eq!(checkpoint_verdict(true, 5, 4, true, false, false), Ckpt::KeepWal);
+        assert_eq!(checkpoint_verdict(true, 5, 5, true, false, false), Ckpt::Truncate);
+        assert_eq!(checkpoint_verdict(true, 5, 5, true, false, true), Ckpt::KeepWal);
+        assert_eq!(checkpoint_verdict(true, 5, 6, true, false, false), Ckpt::Truncate);
+        assert_eq!(checkpoint_verdict(true, 5, 5, false, false, false), Ckpt::KeepWal);
+        assert_eq!(checkpoint_verdict(true, 5, 5, true, true, false), Ckpt::KeepWal);
+        assert_eq!(checkpoint_verdict(false, 5, 5, true, false, false), Ckpt::KeepWal);
     }
 
     fn rfacts() -> RecoverFacts {

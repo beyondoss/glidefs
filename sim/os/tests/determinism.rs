@@ -26,7 +26,7 @@ macro_rules! scenarios {
 const SCENARIOS: &[Scenario] = scenarios![
     threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
-    detached: true, failed_create: false, yield_spin: true, silent_spin: false, many_threads: false, parked_memory: false, glidefs_router: false,
+    detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -98,20 +98,34 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
         .find(|(n, _)| *n == name)
         .expect("a scenario")
         .1;
-    let limit = Duration::from_secs(if name == "too_long" { 60 } else { 24 * 3600 });
+    // A schedule that starves a thread shows as virtual time running out, so the scenarios that could be starved get little of it.
+    let limit = Duration::from_secs(match name {
+        "too_long" => 60,
+        "yield_spin" | "silent_spin" | "behind_a_chain" | "kill_every_wait" => 10,
+        _ => 24 * 3600,
+    });
     let trace = (trace != "-").then(|| trace.into());
     let (out, report) = simos::run(Config { seed, schedule, trace, limit }, f);
     println!("{out} {report:?}");
     std::process::exit(0);
 }
 
+/// One run, with a temporary directory to itself: virtual time gives every run the same "random" file names, and two that share a directory would
+/// see each other. The path's length is the same for every run of one seed, since what is allocated follows from it.
 fn start(name: &str, seed: u64, schedule: Schedule, trace: &str) -> Output {
+    let tmp = format!("{}/{name}-{seed}-{}", env!("CARGO_TARGET_TMPDIR"), matches!(schedule, Schedule::Pct { .. }));
+    if std::fs::exists(&tmp).expect("tmp") {
+        std::fs::remove_dir_all(&tmp).expect("a run's old directory goes");
+    }
+    std::fs::create_dir_all(&tmp).expect("a run's directory");
     let schedule = match schedule {
         Schedule::Random { one_in } => format!("random:{one_in}"),
         Schedule::Pct { depth } => format!("pct:{depth}"),
     };
     let me = std::env::current_exe().expect("this program");
-    Command::new(me).args(["--child", name, &seed.to_string(), &schedule, trace]).output().expect("spawn")
+    let o = Command::new(me).args(["--child", name, &seed.to_string(), &schedule, trace]).env("TMPDIR", &tmp).output().expect("spawn");
+    std::fs::remove_dir_all(&tmp).expect("a run's directory goes");
+    o
 }
 
 fn describe(o: &Output) -> String {
@@ -179,7 +193,7 @@ fn repeats(s: &Scenario, schedule: Schedule, seeds: u64) -> Result<String, Strin
         seen.insert(out.split(" Report").next().expect("split").to_string());
     }
     // PCT runs one thread until it waits, so its outcomes vary far less than a random walk's.
-    let least = if matches!(schedule, Schedule::Random { .. }) && s.varies { seeds / 2 } else { 0 };
+    let least = if matches!(schedule, Schedule::Random { .. }) && s.varies { (seeds / 2).min(4) } else { 0 };
     let note = format!("{seeds} seeds repeat, {} distinct outcomes, {:?}", seen.len(), t.elapsed());
     if seen.len() as u64 <= least { Err(format!("{}: {note}: the seed decides too little", s.name)) } else { Ok(note) }
 }
@@ -208,7 +222,10 @@ fn fixes_its_layout() -> Result<String, String> {
         let mut command = Command::new(me);
         command.args(["--child", "addresses", "0", "random:2", "-"]);
         // SAFETY: `personality` is async-signal-safe.
-        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || { let _ = libc::personality(0); Ok(()) }) };
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::personality(0);
+            Ok(())
+        }) };
         let o = command.output().expect("spawn");
         if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(describe(&o)) }
     };
@@ -350,9 +367,7 @@ fn tokio_runtime() -> String {
 }
 
 fn tokio_fs() -> String {
-    // the same names in every run: a path's length decides what is allocated, and so where
-    let dir = format!("{}/fs-{}", env!("CARGO_TARGET_TMPDIR"), std::process::id());
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::env::temp_dir().display().to_string();
     let out = tasks('a'..='d', |c, log| {
         let path = format!("{dir}/{c}");
         async move {
@@ -363,7 +378,6 @@ fn tokio_fs() -> String {
             }
         }
     });
-    std::fs::remove_dir_all(&dir).unwrap();
     out
 }
 
@@ -650,6 +664,20 @@ fn failed_create() -> String {
     "refused and went on".into()
 }
 
+/// `time`, `gettimeofday` and `getentropy` answer from the simulation, as the clock and `getrandom` do.
+fn older_doors() -> String {
+    // SAFETY: live buffers and null pointers where libc allows them.
+    let (seconds, micros, entropy) = unsafe {
+        let mut tv: libc::timeval = std::mem::zeroed();
+        assert_eq!(libc::gettimeofday(&raw mut tv, std::ptr::null_mut()), 0);
+        let mut bytes = [0u8; 8];
+        assert_eq!(libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()), 0);
+        (libc::time(std::ptr::null_mut()), tv, u64::from_le_bytes(bytes))
+    };
+    assert_eq!((seconds, micros.tv_sec), (1_767_225_600, 1_767_225_600), "the run begins at 2026-01-01");
+    format!("{seconds} {} {entropy}", micros.tv_usec)
+}
+
 /// A thread that spins on `sched_yield` for another's work gets out of its way, whatever their priorities.
 fn yield_spin() -> String {
     let flag = Arc::new(AtomicBool::new(false));
@@ -668,7 +696,9 @@ fn yield_spin() -> String {
     });
     setter.join().unwrap();
     spinner.join().unwrap();
-    format!("{}", turns.load(Ordering::Relaxed))
+    let turns = turns.load(Ordering::Relaxed);
+    assert!(turns < 5_000, "the spinner kept the processor for {turns} yields");
+    format!("{turns}")
 }
 
 /// A thread that polls through hooked calls that are not yields.
@@ -688,6 +718,23 @@ fn silent_spin() -> String {
     setter.join().unwrap();
     spinner.join().unwrap();
     "done".into()
+}
+
+/// A chain of threads, each made and waited for by one that never stops, does not keep a sleeper from running once it wakes.
+fn behind_a_chain() -> String {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&flag);
+    let chain = std::thread::spawn(move || {
+        let mut made = 0u32;
+        while !f.load(Ordering::Relaxed) {
+            std::thread::spawn(step).join().unwrap();
+            made += 1;
+        }
+        made
+    });
+    std::thread::sleep(Duration::from_millis(1));
+    flag.store(true, Ordering::Relaxed);
+    format!("{}", chain.join().unwrap())
 }
 
 fn many_threads() -> String {

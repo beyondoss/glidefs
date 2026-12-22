@@ -19,6 +19,7 @@
 //! between appends (read guard) and truncation (write guard) — truncation is
 //! rare (~5s).
 
+use crate::block::local_sync::{LocalSync, SyncOf};
 use crate::spawn_gate::LockFd;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::MetadataExt;
@@ -585,7 +586,7 @@ impl Wal {
     ///
     /// Thread-safe — fsync/fdatasync operates on kernel state, not userspace buffers.
     /// Uses fdatasync on Linux (skips metadata update), fsync on other platforms.
-    pub fn sync(&self) -> io::Result<()> {
+    pub fn sync(&self, door: &LocalSync) -> io::Result<()> {
         {
             // Counted as begun before the fdatasync, under the write guard: see `syncs_started`.
             let _guard = self.guard.write();
@@ -594,13 +595,13 @@ impl Wal {
         // SAFETY: `self.fd` is a valid open descriptor owned by `Wal` for its
         // lifetime; fdatasync/fsync only operate on kernel state for that fd
         // and take no userspace buffer, so they are safe to call concurrently.
-        #[cfg(target_os = "linux")]
-        let ret = unsafe { libc::fdatasync(self.fd()) };
-        #[cfg(not(target_os = "linux"))]
-        let ret = unsafe { libc::fsync(self.fd()) };
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        door.sync(SyncOf::Wal, || {
+            #[cfg(target_os = "linux")]
+            let ret = unsafe { libc::fdatasync(self.fd()) };
+            #[cfg(not(target_os = "linux"))]
+            let ret = unsafe { libc::fsync(self.fd()) };
+            if ret != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        })?;
         self.syncs_done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
@@ -1522,9 +1523,9 @@ mod tests {
             let wal = Wal::open(&wal_path).unwrap();
             append_test_entry(&wal, 1);
             append_test_entry(&wal, 2); // the record that goes bad
-            wal.sync().unwrap();
+            wal.sync(&LocalSync::new("test")).unwrap();
             append_test_entry(&wal, 3); // the first intact record after it: 1 sync started, 1 completed
-            wal.sync().unwrap();
+            wal.sync(&LocalSync::new("test")).unwrap();
             append_test_entry(&wal, 4); // 2 completed > 1 started: the sync that began after record 3 covers record 2
         }
         flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES) as u64);
@@ -1546,7 +1547,7 @@ mod tests {
             for i in 1..=3 {
                 append_test_entry(&wal, i);
             }
-            wal.sync().unwrap();
+            wal.sync(&LocalSync::new("test")).unwrap();
             append_test_entry(&wal, 4); // 1 started, 1 completed
             append_test_entry(&wal, 5); // the same: never covered by a sync that began after record 4
         }
@@ -1634,7 +1635,7 @@ mod tests {
             for i in 4..=5 {
                 append_test_entry(&wal, i);
             }
-            wal.sync().unwrap();
+            wal.sync(&LocalSync::new("test")).unwrap();
             // A second FLUSH with nothing new appends no marker.
             wal.append_marker(4).unwrap();
         }

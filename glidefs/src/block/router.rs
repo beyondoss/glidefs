@@ -5145,12 +5145,14 @@ impl ExportRouter {
         let block_size = s.cache.block_size() as u64;
         let dirty_blocks = s.cache.dirty_block_count();
         let manifest = s.volume_manifest.read();
-        s.metrics.snapshot().with_cache_state(
+        let mut snapshot = s.metrics.snapshot().with_cache_state(
             dirty_blocks,
             s.cache.syncing_block_count(),
             dirty_blocks * block_size,
             manifest.stored_bytes(),
-        )
+        );
+        snapshot.local_sync_failed = s.cache.local_sync_failed();
+        snapshot
     }
 
     /// Drain an export's dirty blocks to S3.
@@ -6711,7 +6713,13 @@ impl ExportRouter {
             glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()),
             cache.manifest_ahead(&volume_manifest),
         ) {
-            match cache.clear_writer_mark(go).await {
+            // Before the mark goes: a drained cache whose local sync failed leaves no state behind for a later open to replay over the store.
+            let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state().map_err(CacheError::Io) } else { Ok(()) };
+            let cleared = match discarded {
+                Ok(()) => cache.clear_writer_mark(go).await,
+                Err(e) => Err(e),
+            };
+            match cleared {
                 Ok(()) => 0,
                 Err(e) => {
                     warn!("Clearing the writer mark of '{}' failed: {} — the detach is not reported", name, e);
@@ -7789,6 +7797,41 @@ mod tests {
         assert!(result.is_ok(), "Remove should succeed");
 
         assert_eq!(router.list_exports().await.len(), 0);
+    }
+
+    /// Red under `mut_failed_sync_forgotten`: after a failed sync no FLUSH succeeds, the drain still publishes, the detach leaves no local state
+    /// behind, and the volume opened again serves what was drained and flushes.
+    #[tokio::test]
+    async fn a_failed_sync_still_drains_and_detaches_and_reopens_from_the_store() {
+        use crate::block::local_sync::SyncOf;
+        for of in [SyncOf::Data, SyncOf::Wal] {
+            let temp_dir = TempDir::new().unwrap();
+            let router = create_test_router(&temp_dir).await;
+            router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+            let handler = router.get_handler("vol1").await.unwrap();
+            handler.write(0, &[0xAA; 4096], false).await.unwrap();
+            handler.flush().unwrap();
+            handler.write(128 * 1024, &[0xBB; 4096], false).await.unwrap();
+            router.exports_map().get("vol1").unwrap().cache.fail_next_sync(of);
+            assert!(handler.flush().is_err(), "{of:?}");
+            assert!(handler.flush().is_err(), "{of:?}");
+            assert!(handler.write(4096, &[0xCC; 4096], true).await.is_err(), "{of:?}: a FUA write");
+            drop(handler);
+
+            router.drain_export("vol1").await.expect("the drain publishes");
+            router.drain_export("vol1").await.expect("and can be repeated with nothing left to flush");
+            router.detach_export("vol1").await.expect("the detach is reported");
+            for ext in ["cache", "meta", "wal", "flushing"] {
+                assert!(!temp_dir.path().join(format!("vol1.{ext}")).exists(), "{of:?}: {ext} is older than the store and is gone");
+            }
+
+            router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+            let handler = router.get_handler("vol1").await.unwrap();
+            for (offset, byte) in [(0, 0xAA), (4096, 0xCC), (128 * 1024, 0xBB)] {
+                assert_eq!(handler.read(offset, 4096).await.unwrap().as_ref(), &[byte; 4096][..], "{of:?} at {offset}");
+            }
+            handler.flush().expect("opened anew, the cache flushes");
+        }
     }
 
     #[tokio::test]

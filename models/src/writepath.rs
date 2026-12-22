@@ -1447,7 +1447,7 @@ impl S {
             Bg::CkTrunc => {
                 // Site::WpCkTruncate: the WAL is emptied only when the verdict says so, with appends excluded.
                 let quiet = d.seq == d.ck_seq;
-                if checkpoint_verdict(true, d.ck_rename as u64, d.dir_synced as u64, quiet, false) == Ckpt::Truncate {
+                if checkpoint_verdict(true, d.ck_rename as u64, d.dir_synced as u64, quiet, false, false) == Ckpt::Truncate {
                     disk.wal.clear();
                     disk.wal_dur = 0;
                     d.marker_below = 0;
