@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// `(pool, name)` of every head in the store: `exports/{pool}/h/{4 hex}/{name}` (a pool may hold slashes).
-fn head_of_key(key: &str) -> Option<(String, String)> {
+pub(crate) fn head_of_key(key: &str) -> Option<(String, String)> {
     let seg: Vec<&str> = key.split('/').collect();
     if seg.len() < 5 || seg[0] != "exports" {
         return None;

@@ -297,6 +297,8 @@ mut_scratch_reclaim_unexpired = []
 mut_creating_reaped_early = []
 # A collector run forgets when it first saw a Creating head (the in-process memory of the one-shot `glidefs gc`): no head is ever old enough to reap.
 mut_creating_seen_forgotten = []
+# The collector visits only the pools the object store lists: a pool whose heads are its only trace is never collected.
+mut_gc_pools_object_listing_only = []
 mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []
