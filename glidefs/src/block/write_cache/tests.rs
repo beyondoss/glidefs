@@ -5471,6 +5471,29 @@ async fn test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands() {
     assert!(!config.flushing_path().exists(), "every eviction is in the .meta: the flushing file went");
 }
 
+/// Red under `mut_rotated_closed_while_kept`: the disk is full when the checkpoint after an upload writes its `.meta`, so nothing has synced
+/// the rotated file, which stays on disk as the way back for the evicted blocks. The next FLUSH must sync it: recovery copies from it, and a
+/// power cut would otherwise leave zeros where acknowledged, flushed writes were.
+#[tokio::test]
+async fn test_flush_syncs_the_rotated_file_a_failed_checkpoint_kept() {
+    let dir = TempDir::new().unwrap();
+    let (cache, p) = lifecycle_cache(dir.path(), 3).await;
+    let config = bottomless_config(dir.path());
+    cache.inner.meta_write_fails.store(true, Ordering::Release);
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(stats.packs_uploaded > 0);
+    assert!(config.flushing_path().exists(), "the checkpoint failed: the rotated file stays");
+    assert!(!cache.inner.rotated_synced.load(Ordering::Acquire), "and nothing has synced it");
+
+    cache.flush().unwrap();
+    assert!(cache.inner.rotated_synced.load(Ordering::Acquire), "an acknowledged FLUSH covers every file recovery reads");
+
+    cache.inner.meta_write_fails.store(false, Ordering::Release);
+    cache.write(0, &vec![0x77; 4096]).unwrap();
+    cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(!config.flushing_path().exists(), "a checkpoint landed: the file and its handle go");
+}
+
 /// F-DUR3 (`mut_f3_today`): a block a failed flush stranded SYNCING has its bytes only in the flushing file; `sync_manifest` (which
 /// checkpoints and used to unlink) must leave the file.
 #[tokio::test]
