@@ -181,6 +181,8 @@ mut_keeps_owed_unwind = []
 mut_owed_purge_by_token = []
 # A marker key put again stays owed a delete: Verus red on `object_owner::thm_a_marker_put_again_is_not_deleted`.
 mut_marker_put_leaves_owed = []
+# A resize is judged against the device's size alone: Verus red on `export_lifecycle::thm_a_resize_runs_under_the_holders_token`.
+mut_resize_ignores_recorded = []
 
 # A named pack past its grace period is reclaimed; only snapshots name a pack: Verus red on `pack_liveness::pack_verdict`.
 mut_gc_reclaims_named = []

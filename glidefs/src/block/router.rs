@@ -6208,11 +6208,13 @@ impl ExportRouter {
         config.compaction_cooldown = (compaction_cooldown != 0).then_some(compaction_cooldown);
         config.ublk_queues = ublk_queues;
         let new_size_bytes = config.size_bytes();
+        // The size the volume has: a grow whose close failed recorded more than the device shows.
+        let recorded = volume_manifest.read().size;
 
-        let token = match resize_plan(read.head().tok, crate::block::fence::compose_token(g, l), current_size, new_size_bytes) {
+        let token = match resize_plan(read.head().tok, crate::block::fence::compose_token(g, l), current_size, recorded, new_size_bytes) {
             Resize::Fenced => return Err(fenced()),
             Resize::Shrink => {
-                return Err(RouterError::CannotShrink { name: name.to_string(), current_gb: current_size as f64 / 1_073_741_824.0, requested_gb: new_size_gb });
+                return Err(RouterError::CannotShrink { name: name.to_string(), current_gb: current_size.max(recorded) as f64 / 1_073_741_824.0, requested_gb: new_size_gb });
             }
             Resize::Noop => return Ok(()),
             Resize::Grow { token } => token,
@@ -9732,6 +9734,26 @@ mod tests {
         // Only mapped exports with an export.json: not global-c (in S3 but not
         // owned here), not ghost (mapped but no export.json).
         assert_eq!(names, vec!["local-a".to_string(), "local-b".to_string()]);
+    }
+
+    /// A grow whose close failed leaves the head at the larger size and the device at the old one. A size between the two is a shrink of the
+    /// volume; the recorded size repeated finishes the grow.
+    #[tokio::test]
+    async fn a_resize_between_the_device_and_the_recorded_size_never_shrinks_the_volume() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&temp_dir).await);
+        router.create_export(test_export_config("vol"), false, None, None).await.unwrap();
+        let start = router.get_export_info("vol").await.unwrap().size;
+        let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+        let (big, between) = (start * 4, start * 2);
+        router.device_fault.store(true, Ordering::Relaxed);
+        router.resize_export("vol", gb(big)).await.expect_err("the close fails");
+        router.device_fault.store(false, Ordering::Relaxed);
+        assert_eq!(router.get_export_info("vol").await.unwrap().size, start, "the device kept the old size");
+        let answered = router.resize_export("vol", gb(between)).await;
+        assert!(matches!(answered, Err(RouterError::CannotShrink { .. })), "a size under the recorded one: {answered:?}");
+        router.resize_export("vol", gb(big)).await.expect("the recorded size repeated");
+        assert_eq!(router.get_export_info("vol").await.unwrap().size, big);
     }
 
     /// Boot recovers a mapped export from the pool this node recorded for it (`{name}.pool`) and the head there, and only from them: a mapped
