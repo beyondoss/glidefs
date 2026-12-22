@@ -101,12 +101,17 @@ fn in_sim(name: &str, scenario: fn(&Stage, &Control)) {
         std::process::exit(i32::from(!passed));
     }
     for seed in 0..4 {
+        // The nodes' disks are under the temporary directory, so each process has its own.
+        let dir = std::env::temp_dir().join(format!("glidefs-sim-{}-{name}-{seed}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory for the disks");
         let out = Command::new(std::env::current_exe().expect("this program"))
             .args(["--exact", &format!("world::control::tests::{name}"), "--nocapture"])
             .env("SIM_SCENARIO", name)
             .env("SIM_SEED", seed.to_string())
+            .env("TMPDIR", &dir)
             .output()
             .expect("the scenario runs");
+        std::fs::remove_dir_all(&dir).expect("the disks go");
         assert!(out.status.success(), "seed {seed}: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
     }
 }
