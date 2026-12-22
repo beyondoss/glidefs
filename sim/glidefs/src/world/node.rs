@@ -484,7 +484,7 @@ impl Node {
                 }
             }
         });
-        let Some(daemon) = started else { return self.exit(me, None) };
+        let Some(daemon) = started else { self.exit(me, None) };
         me.up.store(true, Ordering::Relaxed);
         self.history.push(What::Up(me.boot));
         me.bell.ring();
