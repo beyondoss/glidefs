@@ -1018,8 +1018,10 @@ HTTP REST API for orchestrators (scale-to-zero, live migration). (`api.rs`)
 | `/api/exports/{name}/metrics` | `GET` | Per-export metrics snapshot (JSON) |
 | `/metrics` | `GET` | Prometheus scrape endpoint (all exports) |
 | `/health` | `GET` | Liveness probe (always 200) |
-| `/health/ready` | `GET` | Readiness probe (200 if all exports healthy) |
+| `/health/ready` | `GET` | Readiness probe (200 if all exports healthy; 503 while stopping) |
 | `/api/version` | `GET` | `{"layout": "v5.2", "release": <crate version>}`: the store layout this build implements; instd checks it at start (`require_layout`) and refuses to run against another |
+
+**A stopping daemon never answers from the map its shutdown empties** (`glidefs_kernels::stop_answer`). Connections already accepted are served until the process ends, and the shutdown removes every export from the router's map before it drains them, so a route would answer a held volume with 404 (`not found`; instd reads one on `.../metrics` as "nothing attached, already detached") or 409 `fork_source_not_held`, or report a detach that drained nothing. `ExportRouter::begin_stop` sets a flag before the first removal (`server.rs` calls it on every path that ends the process: SIGTERM, SIGINT, a successful or failed-unserved handoff). `handle_request`, which every request passes, asks `stop_answer::answers` when the request arrives and again when its answer is ready: from the flag on, the only answers are facts about the process (`/health`, `/api/version`, `/metrics`) and a 2xx of a `PUT` or `POST` that was already running (work it did); everything else is **503** `retry_later` with `Retry-After: 1`, `/health/ready` included. A `DELETE` or a read that was running gets 503 even when it succeeded: its success can be read off an empty map, and it is idempotent. The stop waits for no request.
 
 ### Export Persistence & Discovery
 
@@ -1192,6 +1194,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | Circuit breaker opens (5 consecutive S3 failures) | All S3 operations fail immediately (no network call). Writes continue to local SSD. Reads for non-local blocks fail with EIO. | Half-open after 30s: 3 probe requests allowed. If any succeed, circuit closes. If all fail, re-open for another 30s. |
 | Export discovery fails on startup (S3 unreachable) | Warning logged. Server starts with config-defined exports only. Dynamically-created exports from prior sessions are not restored. | Config-defined exports work locally. Discovery retried on next restart. |
 | NBD module not loaded | Netlink family resolution fails with descriptive error. | `modprobe nbd` then retry. |
+| A request reaches a daemon that is stopping | **503** `retry_later` (`stop_answer`); a `PUT` or `POST` already running that finished its work answers its 2xx | The caller repeats it; the next process answers |
 | Process killed without shutdown | Writes acknowledged to the guest are still in the page cache and are replayed (**A restart is not a power loss**). NBD: `nbd_devices.json` persists; kernel devices remain alive for `dead_conn_timeout` (30s). ublk: kernel transitions devices to QUIESCED. | Next process hot-reloads NBD devices via `NBD_CMD_RECONFIGURE`. ublk devices recovered via `recover_quiesced_devices()`; a `DEAD` device (a reservation dropped at shutdown) or an unplaceable one is deleted by the same scan. |
 
 (`flush_scheduler.rs`, `write_cache/read.rs`, `capacity_monitor.rs`, `handler.rs`, `circuit_breaker.rs`)
