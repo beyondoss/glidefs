@@ -3182,8 +3182,7 @@ mod tests {
         assert_eq!((stats.packs_deleted, stats.oci_blobs_deleted), (1, 1), "the drained pool's pack and unnamed blob are reclaimed");
     }
 
-    /// A register that cannot be listed is a refusal, not a fall-through: no layer or index sweep, and the refusal is counted (`run_gc` exits non-zero
-    /// on it). Red under no mutant of its own: the early return is what is asserted.
+    /// A register that cannot be listed fails the run before any pool is visited: no phase of any pool, no layer or index sweep.
     #[tokio::test]
     async fn test_gc_refuses_a_pool_whose_register_cannot_be_listed() {
         struct Down;
@@ -3230,9 +3229,11 @@ mod tests {
         s3.put(&ObjectPath::from("test/index/snapshots/vm9@1.json"), vec![1u8].into()).await.unwrap();
         let down: Arc<dyn crate::metastore::MetaStore> = Arc::new(Down);
         let mut state = GcState::default();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.unwrap();
-        assert_eq!(stats.total_wipe_refused, 1, "counted as a refusal (run_gc bails on it: non-zero exit)");
-        assert_eq!((stats.packs_deleted, stats.layers_deleted, stats.index_entries_checked), (0, 0, 0), "no phase ran");
+        let objects = || async { s3.list(None).map(|m| m.unwrap().location).collect::<Vec<_>>().await };
+        let before = objects().await;
+        let err = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.expect_err("the run fails");
+        assert!(format!("{err:#}").contains("the heads could not be listed"), "{err:#}");
+        assert_eq!(objects().await, before, "nothing was written or deleted");
     }
 
     /// `PoolDrained` is accepted only while the register listing is empty: a pool that has a head is judged by its roots whatever is named
@@ -4386,8 +4387,9 @@ mod tests {
             }
             self.inner.list(prefix).await
         }
+        // Not the in-memory store's own "dynamodb": that pool would need a paired table for its `p/` pass to have a verdict.
         fn backend(&self) -> &'static str {
-            self.inner.backend()
+            "object"
         }
         fn max_value_bytes(&self) -> usize {
             self.inner.max_value_bytes()
