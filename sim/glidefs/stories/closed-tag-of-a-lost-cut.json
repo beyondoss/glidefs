@@ -1,0 +1,16 @@
+{
+  "seed": 7355508291357368027,
+  "commit": "unknown",
+  "violation": {"rule":"storage","kind":"leak_owner-marker","text":"at 6748.735441413s: sim/exports/vol-0/so/2e7c/vol-2/8b754ddac129b57f2baea47f26d50336/cut-0000000000000016/closed (needed by \"\"; )"},
+  "plan": {
+    "seed": 7355508291357368027,
+    "nodes": 1,
+    "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":7},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":8,"gap_ms":337,"act":{"Control":[2,{"Fork":{"on":0,"from":{"Volume":0}}}]}},
+      {"id":22,"gap_ms":0,"act":{"Control":[2,"Snapshot"]}},
+      {"id":23,"gap_ms":1430,"act":{"Chaos":{"PowerLoss":{"node":0,"down_ms":0}}}}
+    ]
+  }
+}
