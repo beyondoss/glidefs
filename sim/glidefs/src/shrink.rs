@@ -147,6 +147,14 @@ impl<T: Fn(&Plan) -> Option<Violation> + Sync> Shrinker<'_, T> {
                 candidates.push(self.with(steps.iter().map(|s| Step { gap_ms: 0, ..s.clone() }).collect()));
             }
             for (i, step) in steps.iter().enumerate() {
+                // A step kept only for the time it takes its lane: drop it and give that time to the lane's next step.
+                let next = steps[i + 1..].iter().position(|s| s.act.lane() == step.act.lane()).filter(|_| step.gap_ms > 0);
+                if let Some(next) = next {
+                    let mut steps = steps.clone();
+                    steps[i + 1 + next].gap_ms += step.gap_ms;
+                    steps.remove(i);
+                    candidates.push(self.with(steps));
+                }
                 let gaps = down(step.gap_ms).map(|gap_ms| Step { gap_ms, ..step.clone() });
                 let acts = smaller(&step.act).into_iter().map(|act| Step { act, ..step.clone() });
                 for new in gaps.chain(acts) {

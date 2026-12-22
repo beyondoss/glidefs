@@ -1,12 +1,10 @@
 //! One daemon process. (The skeleton: the router called directly, never killed.)
-use super::cloud::Cloud;
+use super::cloud::Link;
 use crate::history::{Answer, Boot, PAGE, read_stamp, stamp};
 use crate::plan::{Io, StepId, Vol};
 use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
-use glidefs::metastore::{MetaStore, StoreCondDelete};
-use object_store::ObjectStore;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -22,17 +20,17 @@ fn name(vol: Vol) -> String {
 }
 
 impl Node {
-    pub fn start(boot: Boot, cloud: &Cloud) -> Node {
-        let objects: Arc<dyn ObjectStore> = cloud.objects.clone();
-        let heads: Arc<dyn MetaStore> = cloud.heads.clone();
+    pub fn start(boot: Boot, link: Link) -> Node {
         let cache_dir: PathBuf = std::env::temp_dir().join(format!("glidefs-sim-{}-node{}", std::process::id(), boot.node));
         std::fs::create_dir_all(&cache_dir).expect("a cache directory");
         let (up, ready) = mpsc::channel();
         simos::spawn_in(simos::Proc(u32::from(boot.node) * 1000 + boot.boot), move || {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime");
             rt.block_on(async move {
+                let objects = link.objects();
+                let heads = link.metastore().await;
                 let config = RouterConfig {
-                    object_store: Arc::clone(&objects),
+                    object_store: objects,
                     db_path: super::DB.into(),
                     cache_dir,
                     block_size: 128 * 1024,
@@ -48,7 +46,7 @@ impl Node {
                     base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
                     profile: None,
                 };
-                let router = ExportRouter::new(config).await.expect("a router").with_cond_delete(Some(Arc::new(StoreCondDelete(objects)))).with_metastore(heads);
+                let router = ExportRouter::new(config).await.expect("a router").with_cond_delete(Some(link.cond_delete())).with_metastore(heads);
                 up.send((tokio::runtime::Handle::current(), Arc::new(router))).expect("the world waits for the node");
                 std::future::pending::<()>().await;
             });
