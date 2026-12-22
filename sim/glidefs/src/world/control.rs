@@ -489,6 +489,9 @@ impl Control {
                 }
             }
             Reply::Answered(status, said) => {
+                if status >= 500 {
+                    run.world.history.push(What::Said { step, call, text: said.clone() });
+                }
                 let code = code(status, &said);
                 (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code })
             }
