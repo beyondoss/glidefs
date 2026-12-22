@@ -384,8 +384,10 @@ makecontext : harmless switches stacks, not threads
 swapcontext : harmless switches stacks, not threads
 
 # file attributes the disk does not model and nothing in a run reads back
-ffchown : harmless permissions, owners and times
+fchmod : harmless permissions, owners and times
+fchown : harmless permissions, owners and times
 futimes : harmless permissions, owners and times
+
 # instructions that reach the kernel or the hardware without libc
 syscall in simos::raw::syscall : harmless the simulator's own way to the kernel
 rdtsc in core::core_arch::x86::rdtsc::_rdtsc : harmless see its callers below

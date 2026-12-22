@@ -10,7 +10,6 @@ use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{Ctx, Event, PID_BASE, Proc, Wait, enter, simulated};
 use libc::{c_char, c_int, c_long};
 use std::ffi::CStr;
-use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
 
 struct Process {
