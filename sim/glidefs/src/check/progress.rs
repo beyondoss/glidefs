@@ -436,9 +436,8 @@ impl Progress {
             return;
         }
         // Either closes the export, and with it the cache.
-        if matches!(c.request, Request::Detach | Request::Purge) {
-            self.latched.remove(&(c.on.node, c.vol));
-        }
+        // A latched cache cannot drain (`ARCHITECTURE.md`, `SyncLatch`), and only a drain that emptied it clears the mark.
+        let latched = matches!(c.request, Request::Detach | Request::Purge) && self.latched.remove(&(c.on.node, c.vol));
         if claims(c.request) {
             v.held.remove(&c.on.node);
             v.resizing.remove(&c.on.node);
@@ -468,7 +467,7 @@ impl Progress {
             (Request::Detach, _) => {
                 v.may_hold.remove(&c.on.node);
                 // `c.superseded`: the node may have been sent a newer attach since, which this answer is not about.
-                if !c.superseded && !v.superseded(c.on.node) {
+                if !latched && !c.superseded && !v.superseded(c.on.node) {
                     v.mark.clear();
                     v.lost = false;
                 }
@@ -1094,6 +1093,21 @@ mod tests {
         };
         assert_eq!(detach(true), None);
         assert_eq!(detach(false).as_deref(), Some("wrong_refusal"), "its record is the volume's");
+    }
+
+    #[test]
+    fn a_detach_of_a_latched_cache_may_leave_the_mark() {
+        let takeover = |failed: bool| {
+            let mut h = made();
+            if failed {
+                h.fault(Fault::FailSyncs { node: 0, n: 1 });
+            }
+            h.call(N0, 0, DETACH.0, DETACH.1, 1).ok();
+            h.call(N1, 0, attach_on(1).0, Request::Attach, 2).refused(409, "cache_lost");
+            h.judge()
+        };
+        assert_eq!(takeover(true), None);
+        assert_eq!(takeover(false).as_deref(), Some("wrong_refusal"), "it drained, and cleared the mark");
     }
 
     #[test]
