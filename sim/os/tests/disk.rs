@@ -45,7 +45,7 @@ const FATAL: &[(&str, Story, &str)] = &[
     ("shared_mapping", shared_mapping, "a shared mapping of a writable descriptor"),
     ("blocking_lock", blocking_lock, "a blocking flock that must wait"),
     ("rename_out", rename_out, "a rename into or out of the disk"),
-    ("record_lock", record_lock, "an fcntl lock"),
+    ("waiting_record_lock", waiting_record_lock, "this fcntl lock"),
     ("synchronous_open", synchronous_open, "open with O_SYNC or O_DSYNC"),
     ("unknown_fallocate", unknown_fallocate, "this fallocate mode"),
     ("unknown_ioctl", unknown_ioctl, "an ioctl"),
@@ -759,14 +759,20 @@ fn blocking_lock() -> String {
     String::new()
 }
 
-fn record_lock() -> String {
-    let (dir, _disk) = disk();
-    let f = create(&dir.path().join("f"));
+/// `fcntl` on the whole of `f`, and its error.
+fn fcntl_lock(f: &File, cmd: libc::c_int, kind: libc::c_int) -> Option<i32> {
     // SAFETY: zero is a valid `flock`.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = libc::F_WRLCK as i16;
+    lock.l_type = kind as i16;
     // SAFETY: an open descriptor and a live lock.
-    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &raw const lock) };
+    let r = unsafe { libc::fcntl(f.as_raw_fd(), cmd, &raw const lock) };
+    (r != 0).then(|| std::io::Error::last_os_error().raw_os_error().expect("an error"))
+}
+
+fn waiting_record_lock() -> String {
+    let (dir, _disk) = disk();
+    let f = create(&dir.path().join("f"));
+    fcntl_lock(&f, libc::F_SETLKW, libc::F_WRLCK);
     String::new()
 }
 

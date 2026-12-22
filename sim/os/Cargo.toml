@@ -19,6 +19,8 @@ rayon = "1.11"
 rand = "0.8"
 tempfile = "3.21"
 serde_json = "1"
+# The C++ the simulator must hold: the version `beyond-slipstream` 0.11.0 uses, with its features.
+rocksdb = { package = "rust-rocksdb", version = "0.50", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
 
 [[test]]
 name = "determinism"

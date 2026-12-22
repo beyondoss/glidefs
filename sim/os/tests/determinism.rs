@@ -1,7 +1,8 @@
 //! The ground everything else stands on. Three kinds of test, each run in OS processes of its own (one simulation per process):
 //! a scenario must repeat, event for event, under every seed, and different seeds must reach different interleavings (or nothing is explored);
 //! a run that must not go on must end with the verdict that says why; and each schedule must find the order bugs it is there to find.
-use simos::{Config, Proc, Schedule};
+use simos::{Config, Disk, Proc, Schedule};
+use std::cell::UnsafeCell;
 use std::io::Write;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -27,7 +28,7 @@ const SCENARIOS: &[Scenario] = scenarios![
     threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
     detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
-    machine_facts: false,
+    machine_facts: false, c_condvar: true, c_timedwait: false, rocks: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -71,7 +72,7 @@ fn main() {
     };
     for s in SCENARIOS {
         // A run of it is seconds of real time, not milliseconds.
-        let seeds = if s.name == "behind_a_chain" { seeds.min(20) } else { seeds };
+        let seeds = if matches!(s.name, "behind_a_chain" | "rocks") { seeds.min(20) } else { seeds };
         for schedule in [RANDOM, PCT] {
             report(&format!("{} {schedule:?}", s.name), repeats(s, schedule, seeds));
         }
@@ -113,7 +114,9 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
     let trace = (trace != "-").then(|| trace.into());
     let (out, report) = simos::run(Config { seed, schedule, trace, limit }, f);
     println!("{out} {report:?}");
-    std::process::exit(0);
+    // RocksDB's static destructors join its threads, which are parked for ever (see `simos::run`).
+    // SAFETY: the line is flushed, and nothing else here needs to run at exit.
+    unsafe { libc::_exit(0) }
 }
 
 /// One run, with a temporary directory to itself: virtual time gives every run the same "random" file names, and two that share a directory would
@@ -946,6 +949,152 @@ fn leak() -> String {
     std::thread::sleep(Duration::from_nanos(cycles % 1_000_000_000));
     std::thread::spawn(step).join().unwrap();
     String::new()
+}
+
+// --- C's locks ---
+
+/// A pthread object as C declares it: static, and used in place.
+struct C<T>(UnsafeCell<T>);
+// SAFETY: pthread objects are made to be shared.
+unsafe impl<T> Sync for C<T> {}
+unsafe impl<T> Send for C<T> {}
+
+impl<T> C<T> {
+    fn new(t: T) -> Arc<Self> {
+        Arc::new(Self(UnsafeCell::new(t)))
+    }
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+/// Call a pthread function that must answer 0.
+macro_rules! ok {
+    ($f:ident($($a:expr),*)) => {
+        // SAFETY: live pthread objects, held in the `Arc`s the call names.
+        assert_eq!(unsafe { libc::$f($($a),*) }, 0, stringify!($f))
+    };
+}
+
+struct Queue {
+    m: Arc<C<libc::pthread_mutex_t>>,
+    /// Signalled when there is something to take, and when there is room.
+    full: Arc<C<libc::pthread_cond_t>>,
+    empty: Arc<C<libc::pthread_cond_t>>,
+    items: Mutex<std::collections::VecDeque<u32>>,
+}
+
+/// Producers and consumers, contending for one mutex, over a queue of two.
+fn c_condvar() -> String {
+    let q = Arc::new(Queue {
+        m: C::new(libc::PTHREAD_MUTEX_INITIALIZER),
+        full: C::new(libc::PTHREAD_COND_INITIALIZER),
+        empty: C::new(libc::PTHREAD_COND_INITIALIZER),
+        items: Mutex::default(),
+    });
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let producers: Vec<_> = [100u32, 200]
+        .into_iter()
+        .map(|base| {
+            let q = Arc::clone(&q);
+            std::thread::spawn(move || {
+                for i in 0..6 {
+                    ok!(pthread_mutex_lock(q.m.get()));
+                    while q.items.lock().unwrap().len() == 2 {
+                        ok!(pthread_cond_wait(q.empty.get(), q.m.get()));
+                    }
+                    q.items.lock().unwrap().push_back(base + i);
+                    ok!(pthread_cond_signal(q.full.get()));
+                    ok!(pthread_mutex_unlock(q.m.get()));
+                }
+            })
+        })
+        .collect();
+    let consumers: Vec<_> = ('a'..='c')
+        .map(|c| {
+            let (q, got) = (Arc::clone(&q), Arc::clone(&got));
+            std::thread::spawn(move || {
+                for _ in 0..4 {
+                    ok!(pthread_mutex_lock(q.m.get()));
+                    while q.items.lock().unwrap().is_empty() {
+                        ok!(pthread_cond_wait(q.full.get(), q.m.get()));
+                    }
+                    let item = q.items.lock().unwrap().pop_front().unwrap();
+                    got.lock().unwrap().push((c, item));
+                    ok!(pthread_cond_signal(q.empty.get()));
+                    ok!(pthread_mutex_unlock(q.m.get()));
+                }
+            })
+        })
+        .collect();
+    producers.into_iter().chain(consumers).for_each(|h| h.join().unwrap());
+    let got = got.lock().unwrap();
+    let mut items: Vec<_> = got.iter().map(|g| g.1).collect();
+    items.sort_unstable();
+    assert_eq!(items, (100..106).chain(200..206).collect::<Vec<_>>(), "each item once");
+    format!("{got:?}")
+}
+
+fn timespec_after(clock: libc::clockid_t, secs: i64) -> libc::timespec {
+    // SAFETY: zero is a valid `timespec`, which the call fills.
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    ok!(clock_gettime(clock, &raw mut t));
+    t.tv_sec += secs;
+    t
+}
+
+/// An hour's wait on a condition variable takes an hour of the run's time and ends holding the mutex.
+fn c_timedwait() -> String {
+    let m = C::new(libc::PTHREAD_MUTEX_INITIALIZER);
+    let cond = C::new(libc::PTHREAD_COND_INITIALIZER);
+    ok!(pthread_mutex_lock(m.get()));
+    let t = timespec_after(libc::CLOCK_REALTIME, 3600);
+    let before = simos::now();
+    // SAFETY: live objects and a live time.
+    assert_eq!(unsafe { libc::pthread_cond_timedwait(cond.get(), m.get(), &raw const t) }, libc::ETIMEDOUT);
+    let took = simos::now() - before;
+    assert!(took >= Duration::from_secs(3599) && took < Duration::from_secs(3601), "took {took:?}");
+    // SAFETY: a live mutex.
+    assert_eq!(unsafe { libc::pthread_mutex_trylock(m.get()) }, libc::EBUSY, "held again");
+    ok!(pthread_mutex_unlock(m.get()));
+    "timed out".into()
+}
+
+/// RocksDB, with the threads of its own, on a disk: written past many memtables by two threads at once, compacted, closed, opened and read back.
+fn rocks() -> String {
+    const KEYS: u32 = 2000;
+    let value = |i: u32| format!("{i:08}").repeat(32);
+    let dir = tempfile::tempdir().unwrap();
+    let _disk = Disk::mount(dir.path());
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    options.set_write_buffer_size(64 << 10);
+    options.set_target_file_size_base(64 << 10);
+    options.set_level_zero_file_num_compaction_trigger(2);
+    options.increase_parallelism(4);
+    let db = Arc::new(rocksdb::DB::open(&options, dir.path()).expect("opens"));
+    let writers: Vec<_> = [0, 1]
+        .into_iter()
+        .map(|half| {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                for i in (half..KEYS).step_by(2) {
+                    db.put(i.to_be_bytes(), value(i)).expect("puts");
+                }
+            })
+        })
+        .collect();
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    db.flush().expect("flushes");
+    db.compact_range(None::<&[u8]>, None::<&[u8]>);
+    let files = db.live_files().expect("lists");
+    assert!(!files.is_empty() && files.iter().all(|f| f.level > 0), "not compacted: {:?}", files.iter().map(|f| f.level).collect::<Vec<_>>());
+    drop(db);
+    let db = rocksdb::DB::open(&options, dir.path()).expect("opens again");
+    for i in 0..KEYS {
+        assert_eq!(db.get(i.to_be_bytes()).expect("reads").expect("there"), value(i).as_bytes(), "key {i}");
+    }
+    format!("{} files", files.len())
 }
 
 // --- verdicts ---

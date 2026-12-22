@@ -40,6 +40,9 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 * **Threads.** Every simulated thread is a real OS thread; exactly one holds the baton and runs. It gives the baton up only inside a hook, and the seed picks
   who is next. Tokio runs its normal multi-threaded runtime on top.
 * **Time** is virtual: it creeps at each hooked call and jumps to the next deadline when every thread sleeps. Hours of leases and backoff cost milliseconds.
+* **Locks of C and C++** (`hooks_sync.rs`: the pthread calls RocksDB and libstdc++ make; other waits are refused by name). A mutex or reader-writer
+  lock stays glibc's and a simulated thread only tries it, sleeping in the scheduler between tries; a condition variable is the scheduler's alone.
+  libstdc++ is a shared library: the linker exports the hooks to it, so its calls land on them too.
 * **Entropy** is the seed's: `HashMap` order and `rand` repeat.
 * **A `Proc`** is what a crash kills together, with its own wall-clock skew. `kill` never schedules its threads again: no destructor runs, like `SIGKILL`.
 * **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded

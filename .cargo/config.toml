@@ -3,3 +3,7 @@ rustflags = ["-C", "target-cpu=x86-64-v3", "--cfg", "tokio_unstable"]
 
 [build]
 rustflags = ["--cfg", "tokio_unstable"]
+
+[env]
+# RocksDB (a dev-dependency of simos) uses carry-less multiply, which every x86-64-v3 processor has and `target-cpu` does not name.
+CXXFLAGS_x86_64_unknown_linux_gnu = "-mpclmul"

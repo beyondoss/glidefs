@@ -11,7 +11,7 @@ use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
-fn ns(t: &timespec) -> u64 {
+pub(crate) fn ns(t: &timespec) -> u64 {
     (t.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec as u64)
 }
 
@@ -117,6 +117,19 @@ unsafe extern "C" fn getentropy(buf: *mut c_void, len: size_t) -> c_int {
     if unsafe { getrandom(buf, len, 0) } == len as ssize_t { 0 } else { -1 }
 }
 
+/// `std::random_device`, which libstdc++ feeds from the processor where no hook sees: RocksDB names its sessions by it.
+#[unsafe(export_name = "_ZNSt13random_device9_M_getvalEv")]
+unsafe extern "C" fn random_device_getval(this: *mut c_void) -> libc::c_uint {
+    let mut bytes = [0; 4];
+    if enter(|c| c.fill(&mut bytes)).is_some() {
+        return libc::c_uint::from_le_bytes(bytes);
+    }
+    static REAL: OnceLock<usize> = OnceLock::new();
+    let real = *REAL.get_or_init(|| next(c"_ZNSt13random_device9_M_getvalEv") as usize);
+    // SAFETY: libstdc++'s function of this name, with the caller's object.
+    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void) -> libc::c_uint>(real)(this) }
+}
+
 // --- threads ---
 
 type Start = extern "C" fn(*mut c_void) -> *mut c_void;
@@ -134,18 +147,31 @@ struct Libc {
 }
 
 /// The function `name` as libc defines it, past ours.
-fn next(name: &CStr) -> *mut c_void {
+pub(crate) fn next(name: &CStr) -> *mut c_void {
     // SAFETY: a C string.
     let p = unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) };
     assert!(!p.is_null(), "libc has no {name:?}");
     p
 }
 
+/// [`next`] of one version of `name`.
+pub(crate) fn next_versioned(name: &CStr, version: &CStr) -> *mut c_void {
+    // SAFETY: two C strings.
+    let p = unsafe { libc::dlvsym(libc::RTLD_NEXT, name.as_ptr(), version.as_ptr()) };
+    assert!(!p.is_null(), "libc has no {name:?} {version:?}");
+    p
+}
+
 fn real() -> &'static Libc {
     static REAL: OnceLock<Libc> = OnceLock::new();
     REAL.get_or_init(|| {
-        extern "C" fn at_exit(_: *mut c_void) {
-            sched::dying();
+        // Other keys' destructors (C++ libraries have them) lock and free, so the thread stays simulated until the last round of them.
+        extern "C" fn at_exit(rounds: *mut c_void) {
+            match rounds.addr() {
+                1 => sched::dying(),
+                // SAFETY: this process's key.
+                n => drop(unsafe { libc::pthread_setspecific(real().exit_key, std::ptr::without_provenance(n - 1)) }),
+            }
         }
         // SAFETY: libc exports these names with these signatures.
         unsafe {
@@ -161,6 +187,9 @@ fn real() -> &'static Libc {
     })
 }
 
+/// `PTHREAD_DESTRUCTOR_ITERATIONS`.
+const DESTRUCTOR_ROUNDS: usize = 4;
+
 struct Birth {
     me: usize,
     baton: &'static AtomicU32,
@@ -174,7 +203,7 @@ extern "C" fn born(b: *mut c_void) -> *mut c_void {
     let (start, arg) = (b.start, b.arg);
     sched::newborn(b.me, b.baton);
     // SAFETY: a key this process created; any non-null value arms its destructor.
-    unsafe { libc::pthread_setspecific(real().exit_key, std::ptr::dangling::<c_void>()) };
+    unsafe { libc::pthread_setspecific(real().exit_key, std::ptr::without_provenance(DESTRUCTOR_ROUNDS)) };
     start(arg)
 }
 
@@ -257,6 +286,24 @@ extern "C" fn gettid() -> libc::pid_t {
     enter(|c| 1000 + c.me as libc::pid_t).unwrap_or_else(|| raw::tid() as libc::pid_t)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn sched_getcpu() -> c_int {
+    if simulated() {
+        return 0;
+    }
+    let mut cpu: libc::c_uint = 0;
+    // SAFETY: a local to fill and nothing else asked.
+    unsafe { raw::syscall(libc::SYS_getcpu, [&raw mut cpu as i64, 0, 0, 0, 0, 0]) };
+    cpu as c_int
+}
+
+/// How libstdc++ counts processors.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn get_nprocs() -> c_int {
+    // SAFETY: no pointers.
+    unsafe { sysconf(libc::_SC_NPROCESSORS_ONLN) as c_int }
+}
+
 /// A fixed machine: what a program sizes its pools by.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sched_getaffinity(pid: libc::pid_t, size: size_t, set: *mut libc::cpu_set_t) -> c_int {
@@ -273,6 +320,13 @@ unsafe extern "C" fn sched_getaffinity(pid: libc::pid_t, size: size_t, set: *mut
     // SAFETY: the caller's arguments, unchanged.
     let r = errno_result(unsafe { raw::syscall(libc::SYS_sched_getaffinity, [i64::from(pid), size as i64, set as i64, 0, 0, 0]) });
     if r < 0 { -1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn usleep(us: libc::useconds_t) -> c_int {
+    let t = timespec_of(i64::from(us) * 1_000);
+    // SAFETY: a live time and nothing to fill.
+    unsafe { nanosleep(&t, std::ptr::null_mut()) }
 }
 
 // --- facts of the machine ---
@@ -525,15 +579,16 @@ macro_rules! refused {
 
 refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select bind connect accept getaddrinfo pipe2
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
-    dlopen pthread_cond_wait pthread_cond_timedwait mlock munlock pread realpath readlink);
+    dlopen mlock munlock readlink pthread_cond_clockwait pthread_condattr_setclock pthread_mutex_timedlock pthread_mutex_clocklock
+    pthread_rwlock_timedrdlock pthread_rwlock_timedwrlock);
 
-fn unsimulated(what: std::fmt::Arguments) -> ! {
+pub(crate) fn unsimulated(what: std::fmt::Arguments) -> ! {
     raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));
     std::process::abort()
 }
 
 pub fn assert_linked() {
-    let ours: [(usize, usize, &str); 17] = [
+    let ours: [(usize, usize, &str); 18] = [
         (clock_gettime as *const () as usize, libc::clock_gettime as *const () as usize, "clock_gettime"),
         (clock_nanosleep as *const () as usize, libc::clock_nanosleep as *const () as usize, "clock_nanosleep"),
         (getrandom as *const () as usize, libc::getrandom as *const () as usize, "getrandom"),
@@ -551,11 +606,12 @@ pub fn assert_linked() {
         (getentropy as *const () as usize, libc::getentropy as *const () as usize, "getentropy"),
         (getpid as *const () as usize, libc::getpid as *const () as usize, "getpid"),
         (sysconf as *const () as usize, libc::sysconf as *const () as usize, "sysconf"),
+        (usleep as *const () as usize, libc::usleep as *const () as usize, "usleep"),
     ];
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the simulation would not be one");
     }
-    std::hint::black_box(sched_getaffinity as *const ());
+    std::hint::black_box([sched_getaffinity as *const (), sched_getcpu as *const (), get_nprocs as *const (), random_device_getval as *const ()]);
     link_refused();
     real();
 }

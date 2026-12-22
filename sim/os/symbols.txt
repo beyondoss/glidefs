@@ -26,6 +26,35 @@ getentropy : hooked
 # facts of the machine: a run learns a simulated one's
 getpid : hooked
 sysconf : hooked
+usleep : hooked
+
+# pthread's locks and condition variables (`hooks_sync`), those RocksDB and libstdc++ take: a wait is the scheduler's
+pthread_mutex_lock : hooked
+pthread_mutex_trylock : hooked
+pthread_mutex_unlock : hooked
+pthread_rwlock_rdlock : hooked
+pthread_rwlock_wrlock : hooked
+pthread_rwlock_unlock : hooked
+pthread_cond_wait : hooked
+pthread_cond_timedwait : hooked
+pthread_cond_signal : hooked
+pthread_cond_broadcast : hooked
+pthread_once : hooked
+# the other waits
+pthread_cond_clockwait : refused
+pthread_condattr_setclock : refused
+pthread_mutex_timedlock : refused
+pthread_mutex_clocklock : refused
+pthread_rwlock_timedrdlock : refused
+pthread_rwlock_timedwrlock : refused
+# processors, of a fixed machine
+sched_getcpu : hooked
+get_nprocs : hooked
+# libstdc++ is a shared library: its calls into libc bind to the names above, which the binary exports to it. Of what it does itself, this alone
+# reads what no hook sees (`rdrand`)
+std::random_device::_M_getval() : hooked
+realpath : hooked
+
 fstat : hooked
 fstat64 : hooked
 fstatat64 : hooked
@@ -73,10 +102,9 @@ rmdir : hooked
 mkdir : hooked
 mkdirat : hooked
 
-# the ublk device's own buffers and `USER_COPY` arms, which only a ublk worker reaches
+# the ublk device's own buffers, which only a ublk worker reaches
 mlock : refused
 munlock : refused
-pread : refused
 exit : refused
 _exit : refused
 kill : refused
@@ -118,8 +146,6 @@ symlink : refused
 setxattr : refused
 lsetxattr : refused
 dlopen : refused
-pthread_cond_wait : refused
-pthread_cond_timedwait : refused
 
 # the toolchain's and the loader's
 _Unwind_Backtrace : harmless walks this thread's stack
@@ -171,8 +197,6 @@ pthread_detach : harmless does not wait
 pthread_key_create : harmless thread-local bookkeeping
 pthread_key_delete : harmless thread-local bookkeeping
 pthread_setspecific : harmless thread-local bookkeeping
-pthread_mutex_lock : harmless only getrandom's fallback for a kernel without the syscall takes it, and the hook never fails
-pthread_mutex_unlock : harmless as pthread_mutex_lock
 sched_setaffinity : harmless moves a thread between cores, of which the simulation uses one at a time
 sigaction : harmless installs a handler; nothing in a simulation sends a signal
 signal : harmless as sigaction
@@ -224,9 +248,9 @@ getcwd : hooked
 lseek64 : harmless a file operation
 lseek : harmless a file operation; SEEK_DATA and SEEK_HOLE follow what the program itself wrote and punched
 pread64 : hooked
+pread : hooked
 readv : hooked
 readlink : refused
-realpath : refused
 
 # memory and strings, and the checked forms of them
 __memcpy_chk : harmless reads or writes the caller's memory
@@ -275,21 +299,61 @@ perror : harmless buffered files and the standard streams
 stderr : harmless buffered files and the standard streams
 stdin : harmless buffered files and the standard streams
 
-# vendored C's locks. One held by a descheduled thread would block the thread that wants it in the kernel, and the watchdog ends the run
-pthread_attr_setdetachstate : harmless a lock or thread-local bookkeeping
-pthread_cond_broadcast : harmless a lock or thread-local bookkeeping
-pthread_cond_destroy : harmless a lock or thread-local bookkeeping
-pthread_cond_init : harmless a lock or thread-local bookkeeping
-pthread_cond_signal : harmless a lock or thread-local bookkeeping
-pthread_getspecific : harmless a lock or thread-local bookkeeping
-pthread_mutex_destroy : harmless a lock or thread-local bookkeeping
-pthread_mutex_init : harmless a lock or thread-local bookkeeping
-pthread_once : harmless a lock or thread-local bookkeeping
-pthread_rwlock_destroy : harmless a lock or thread-local bookkeeping
-pthread_rwlock_init : harmless a lock or thread-local bookkeeping
-pthread_rwlock_rdlock : harmless a lock or thread-local bookkeeping
-pthread_rwlock_unlock : harmless a lock or thread-local bookkeeping
-pthread_rwlock_wrlock : harmless a lock or thread-local bookkeeping
+# the rest of pthread's locks: none waits
+pthread_attr_setdetachstate : harmless a struct of the caller's
+pthread_getspecific : harmless thread-local bookkeeping
+pthread_mutex_destroy : harmless does not wait
+pthread_mutex_init : harmless does not wait
+pthread_rwlock_destroy : harmless does not wait
+pthread_rwlock_init : harmless does not wait
+
+# what a RocksDB binary imports besides (`tests/determinism.rs`); the C++ runtime's own symbols compute on memory and reach libc through the above
+RocksDbThreadYieldAndCheckAbort : harmless weak, never defined
+_ZTHN7rocksdb10perf_levelE : harmless weak, never defined
+_ZTHN7rocksdb15ConcurrentArena9tls_cpuidE : harmless weak, never defined
+__libc_single_threaded : harmless a flag that follows from the threads the run makes
+pthread_cond_init : harmless does not wait
+pthread_cond_destroy : harmless does not wait: no simulated thread is among glibc's waiters
+pthread_mutexattr_init : harmless a struct of the caller's
+pthread_mutexattr_destroy : harmless a struct of the caller's
+pthread_mutexattr_settype : harmless a struct of the caller's
+access : harmless whether a file is there, as the run made it
+fstatfs : harmless RocksDB reads the filesystem's kind, the same in every run on one machine, and not the space
+fdopen : harmless buffered files and the standard streams
+clearerr : harmless buffered files and the standard streams
+fread_unlocked : harmless buffered files and the standard streams
+getline : harmless buffered files and the standard streams
+stdout : harmless buffered files and the standard streams
+posix_fadvise : harmless advice about a file
+posix_madvise : harmless advice about pages
+readahead : harmless advice about a file
+sync_file_range : harmless makes nothing durable, as the disk's rules say
+msync : harmless only for a shared mapping of a writable descriptor, which is refused
+posix_fallocate : harmless only RocksDB's mapped writes call it, whose mapping is refused
+sched_setscheduler : harmless lowers a thread's priority with the kernel, which runs one at a time here
+setpriority : harmless as sched_setscheduler
+clock : harmless zstd's dictionary trainer times its progress display by it
+getrusage : harmless the test's own measure of itself
+getrlimit : harmless the same in every run on one machine
+getpagesize : harmless the same in every run on one machine
+gethostname : harmless the same in every run on one machine
+localtime_r : harmless the same in every run on one machine
+gnu_dev_major : harmless arithmetic
+gnu_dev_minor : harmless arithmetic
+exp : harmless arithmetic
+log : harmless arithmetic
+llround : harmless arithmetic
+isspace : harmless reads or writes the caller's memory
+tolower : harmless reads or writes the caller's memory
+snprintf : harmless reads or writes the caller's memory
+vsnprintf : harmless reads or writes the caller's memory
+strdup : harmless reads or writes the caller's memory
+strerror_r : harmless a table lookup
+strnlen : harmless reads or writes the caller's memory
+strtod : harmless reads or writes the caller's memory
+strtoll : harmless reads or writes the caller's memory
+strtoull : harmless reads or writes the caller's memory
+dlvsym : harmless as dlsym
 
 # facts and no-ops
 __cxa_atexit : harmless the same in every run on one machine
