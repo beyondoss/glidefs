@@ -1,6 +1,6 @@
 //! What `/proc` says of the simulated processes. A WAL lock is believed to be the parent's only when `/proc/self/status` names a parent and
 //! `/proc/locks` shows that parent holding the file (`block/wal.rs`, `parent_holds`), so both are answered from what is known here: who started
-//! whom, and the `flock`s of [`crate::disk`]. Every other file under `/proc` is the real machine's.
+//! whom, and the `flock`s of [`crate::disk`]. No other file under `/proc` is there.
 use crate::disk::state;
 use crate::sched::Proc;
 use std::collections::BTreeMap;

@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// Names the file a story writes its trace to.
+pub const TRACE: &str = "GLIDEFS_SIM_TRACE";
 pub const COMMIT: &str = env!("SIM_COMMIT");
 /// Room in the temporary filesystem for one story: a full disk there would look like a GlideFS failure.
 const STORY_BYTES: u64 = 64 << 20;
@@ -47,6 +49,8 @@ pub struct Outcome {
     pub history: Vec<Event>,
     /// The child's last lines, if it broke something.
     pub stderr: Vec<String>,
+    /// A line for every decision and door, if the play was traced.
+    pub trace: String,
 }
 
 /// How many times the user has asked to stop: once lets stories in flight finish, twice kills them.
@@ -109,6 +113,42 @@ impl Runner {
 
     /// Run `plan` once. `None`: the user killed it.
     pub fn story(&self, plan: &Plan) -> Option<Outcome> {
+        self.play(plan, false)
+    }
+
+    /// Play `plan` `times` times, `jobs` at once, and compare each with the first. Prints how many distinct results there were, and where the first
+    /// play that differed parted from it. Whether all were one.
+    pub fn repeat(&self, plan: &Plan, times: usize, jobs: usize, traced: bool) -> bool {
+        let Some(first) = self.play(plan, traced) else { return false };
+        let print = |o: &Outcome| o.done.as_ref().map_or(0, |d| d.fingerprint);
+        let next = AtomicU64::new(1);
+        let found = Mutex::new((BTreeMap::from([(print(&first), 1usize)]), None::<String>));
+        std::thread::scope(|scope| {
+            for _ in 0..jobs.max(1) {
+                scope.spawn(|| {
+                    while !stopping() && next.fetch_add(1, Ordering::Relaxed) < times as u64 {
+                        let Some(o) = self.play(plan, traced) else { break };
+                        let difference = parted(&first.trace, &o.trace).or_else(|| differ(&first, &o));
+                        let mut found = found.lock().expect("no panic");
+                        *found.0.entry(print(&o)).or_default() += 1;
+                        if found.1.is_none() {
+                            found.1 = difference;
+                        }
+                    }
+                });
+            }
+        });
+        let (fingerprints, difference) = found.into_inner().expect("no panic");
+        let said: Vec<String> = fingerprints.iter().map(|(f, n)| format!("{f:016x} x{n}")).collect();
+        println!("{} plays of seed {}: {} fingerprint(s): {}", fingerprints.values().sum::<usize>(), plan.seed, said.len(), said.join(", "));
+        match &difference {
+            Some(d) => println!("they part {d}"),
+            None => println!("no two plays differ"),
+        }
+        difference.is_none() && fingerprints.len() == 1
+    }
+
+    fn play(&self, plan: &Plan, traced: bool) -> Option<Outcome> {
         let slot = {
             let mut slots = self.slots.lock().expect("no panic");
             slots.0.pop().unwrap_or_else(|| {
@@ -118,14 +158,20 @@ impl Runner {
         };
         let dir = self.root.join(format!("{slot:04}"));
         std::fs::create_dir(&dir).expect("a story's directory");
-        let outcome = self.child(plan, &dir);
+        let mut outcome = self.child(plan, &dir, traced);
+        if traced && let Some(o) = &mut outcome {
+            o.trace = String::from_utf8_lossy(&std::fs::read(dir.join("trace")).unwrap_or_default()).into_owned();
+        }
         std::fs::remove_dir_all(&dir).expect("a story's directory goes");
         self.slots.lock().expect("no panic").0.push(slot);
         outcome
     }
 
-    fn child(&self, plan: &Plan, dir: &Path) -> Option<Outcome> {
+    fn child(&self, plan: &Plan, dir: &Path, traced: bool) -> Option<Outcome> {
         let mut command = one_story(dir);
+        if traced {
+            command.env(TRACE, "trace");
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own group, so that Ctrl-C reaches this process only and a story is never mistaken for a crash.
         command.process_group(0);
@@ -224,6 +270,8 @@ const INHERITED: [&str; 2] = ["GLIDEFS_SIM_SELFTEST", "RUST_BACKTRACE"];
 fn one_story(dir: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("this program"));
     command.arg("one").current_dir(dir).env_clear().env("TMPDIR", ".");
+    // glibc allows eight arenas to a core: with one, the heap is laid out the same whatever the cores, and one thread at a time does not contend.
+    command.env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1");
     command.envs(INHERITED.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
     command
 }
@@ -264,6 +312,37 @@ fn verdict(status: ExitStatus, timed_out: bool, panics: &[String], done: Option<
         (None, signal) => ("crash", format!("the process was killed by signal {}", signal.unwrap_or_default())),
     };
     Some(run_violation(kind, text))
+}
+
+/// Where two traces part: the lines before, the two that differ, and for each thread of those the last line it wrote before them.
+fn parted(a: &str, b: &str) -> Option<String> {
+    let (mut x, mut y) = (a.lines(), b.lines());
+    let mut before = VecDeque::new();
+    let mut last: BTreeMap<&str, &str> = BTreeMap::new();
+    for n in 1.. {
+        let (l, r) = (x.next(), y.next());
+        if l != r {
+            let mut out = format!("at trace line {n}; before it, the same in both:\n");
+            before.iter().for_each(|l| out += &format!("    {l}\n"));
+            out += &format!("  one play:     {}\n  the other:    {}\n  then, one:\n", l.unwrap_or("(ends)"), r.unwrap_or("(ends)"));
+            x.take(5).for_each(|l| out += &format!("    {l}\n"));
+            out += "  then, the other:\n";
+            y.take(5).for_each(|l| out += &format!("    {l}\n"));
+            for t in [l, r].into_iter().flatten().filter_map(|l| l.split(' ').nth(1)).collect::<BTreeSet<_>>() {
+                out += &format!("  last line of {t} before: {}\n", last.get(t).unwrap_or(&"(none)"));
+            }
+            return Some(out);
+        }
+        let line = l?;
+        if before.len() == 12 {
+            before.pop_front();
+        }
+        before.push_back(line);
+        if let Some(thread) = line.split(' ').nth(1) {
+            last.insert(thread, line);
+        }
+    }
+    None
 }
 
 /// The first way two runs of one plan are not the same, if any. A dead process's last words may hold addresses and ids, so they are not compared.

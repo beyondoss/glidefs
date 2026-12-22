@@ -7,9 +7,9 @@
 //! These are the file symbols the binary imports (`nm -D`). `rustix` is built with `use-libc` so that `tempfile`'s renames and `fs4`'s locks are
 //! among them and not raw syscalls.
 #![allow(clippy::missing_safety_doc)]
-use crate::disk::{At, Change, DirChange, state};
+use crate::disk::{At, Change, DirChange, Numbered, state};
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{Ctx, Event, Wait, enter, simulated};
+use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -51,12 +51,12 @@ fn parent<'a>(dirfd: c_int, path: &'a CStr) -> Option<(At, &'a OsStr)> {
     }
     let cut = bytes.iter().rposition(|b| *b == b'/').map_or(0, |i| i + 1);
     let (dir, name) = bytes.split_at(cut);
-    if matches!(name, b"" | b"." | b"..") || state().dirs.is_empty() {
+    if matches!(name, b"" | b"." | b"..") || state().dirs.len() == 0 {
         return None;
     }
     let dir = CString::new(if dir.is_empty() { b".".as_slice() } else { dir }).expect("a path holds no nul");
     let st = real_stat(dirfd, &dir, 0)?;
-    let at = *state().dirs.get(&(st.st_dev, st.st_ino))?;
+    let at = state().dirs.get((st.st_dev, st.st_ino))?;
     Some((at, OsStr::from_bytes(name)))
 }
 
@@ -82,15 +82,45 @@ fn in_memory(said: &str) -> i64 {
 
 // --- the machine's own files ---
 
-/// Whether this is the code under simulation asking about `/proc` or `/sys`. What they hold is the machine's: its load, its memory, its locks,
-/// whoever else runs on it. A simulated machine has neither, so they are not there.
+/// Whether this is the code under simulation asking about `/proc`, `/sys` or a device. What they hold is the machine's: its load, its memory, its
+/// locks, its drivers, its randomness. A simulated machine has none of them, so they are not there. `/dev/zero` and `/dev/null` are the same
+/// everywhere.
 ///
 /// # Safety
 /// `path` is a C string.
 unsafe fn of_the_machine(path: *const c_char) -> bool {
     // SAFETY: the caller's.
     let path = unsafe { CStr::from_ptr(path) }.to_bytes();
-    simulated() && [b"/proc".as_slice(), b"/sys"].iter().any(|root| path.strip_prefix(*root).is_some_and(|rest| matches!(rest.first(), None | Some(b'/'))))
+    let under = |root: &[u8]| path.strip_prefix(root).is_some_and(|rest| matches!(rest.first(), None | Some(b'/')));
+    simulated() && !matches!(path, b"/dev/zero" | b"/dev/null") && [b"/proc".as_slice(), b"/sys", b"/dev"].iter().any(|root| under(root))
+}
+
+// --- where a thread is ---
+
+/// The run's directory is `.`, and that is all a simulated thread learns of it: its real path holds the runner's number. A program that makes a
+/// path absolute (`tempfile` does) gets one that is still relative to the directory.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn getcwd(buf: *mut c_char, len: size_t) -> *mut c_char {
+    if simulated() {
+        if buf.is_null() || len < 2 {
+            refuse_call("getcwd into no room for `.`");
+        }
+        // SAFETY: the caller's buffer of `len` bytes, at least 2.
+        unsafe { std::ptr::copy_nonoverlapping(c".".as_ptr(), buf, 2) };
+        return buf;
+    }
+    if sys(libc::SYS_getcwd, [buf as i64, len as i64, 0, 0, 0, 0]) >= 0 && !buf.is_null() {
+        return buf;
+    }
+    static REAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let real = *REAL.get_or_init(|| next(c"getcwd") as usize);
+    // SAFETY: libc's function of this name, with the caller's arguments.
+    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_char, size_t) -> *mut c_char>(real)(buf, len) }
+}
+
+fn refuse_call(what: &str) -> ! {
+    raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));
+    std::process::abort()
 }
 
 /// libc's function `$name`, unless the path is the machine's.
@@ -125,29 +155,58 @@ not_there! {
 // A file's times are the machine's clock and its inode number the machine's counter. A simulated thread reads the run's first moment for every
 // time, and numbers inodes in the order it first sees them, so that two names of one file still agree.
 
-/// The real inode numbers seen, and what each is called. Never locked across a hooked call.
-static INODES: std::sync::Mutex<std::collections::BTreeMap<u64, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// The real inode numbers seen, what each is called, and the last number given. Never locked across a hooked call.
+static INODES: std::sync::Mutex<(Numbered<u64>, u64)> = std::sync::Mutex::new((Numbered::new(), 0));
 
-fn number(ino: u64) -> u64 {
+/// More files than a run sees. A filesystem that hands a freed number out again (ext4; tmpfs does not) holds fewer entries than one that does not,
+/// so the table takes its room at once and never grows.
+const ROOM: usize = 1 << 16;
+
+/// Each filesystem counts its own, and two of them meet at a number only by the machine's chance: the pair is the file.
+fn number(dev: u64, ino: u64) -> u64 {
     let mut seen = INODES.lock().expect("no panic");
-    let next = seen.len() as u64 + 1;
-    *seen.entry(ino).or_insert(next)
+    let known = seen.0.get((dev, ino));
+    known.unwrap_or_else(|| name_file(&mut seen, (dev, ino)))
+}
+
+fn name_file(seen: &mut (Numbered<u64>, u64), file: (u64, u64)) -> u64 {
+    seen.0.reserve(ROOM);
+    seen.1 += 1;
+    seen.0.insert(file, seen.1);
+    seen.1
+}
+
+/// A file the run just made is a new file, whatever number the filesystem gave it: a deleted one may have had it.
+fn made(dirfd: c_int, path: &CStr, flags: c_int) {
+    if let Some(st) = real_stat(dirfd, path, flags) {
+        name_file(&mut INODES.lock().expect("no panic"), (st.st_dev, st.st_ino));
+    }
 }
 
 /// 2026-01-01, when every run begins.
 const FILE_TIME: i64 = 1_767_225_600;
 
 fn stat_into(dirfd: c_int, path: *const c_char, out: *mut libc::stat, flags: c_int) -> c_int {
+    // SAFETY: the caller's C string, as libc's contract.
+    if unsafe { of_the_machine(path) } {
+        set_errno(libc::ENOENT);
+        return -1;
+    }
     let r = sys(libc::SYS_newfstatat, [i64::from(dirfd), path as i64, out as i64, i64::from(flags), 0, 0]);
     if r == 0 {
         enter(|_| {
             // SAFETY: filled by the successful call.
             let st = unsafe { &mut *out };
-            st.st_ino = number(st.st_ino);
+            st.st_ino = number(st.st_dev, st.st_ino);
             (st.st_atime, st.st_mtime, st.st_ctime) = (FILE_TIME, FILE_TIME, FILE_TIME);
             (st.st_atime_nsec, st.st_mtime_nsec, st.st_ctime_nsec) = (0, 0, 0);
         });
     }
+    door(|say| {
+        // SAFETY: the caller's C string, and a struct the successful call filled.
+        let (path, st) = unsafe { ((!path.is_null()).then(|| CStr::from_ptr(path)), (r == 0).then(|| &*out)) };
+        say(format_args!("stat {dirfd} {path:?} = {r} {:?}", st.map(|s| (s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_blocks, s.st_blksize))));
+    });
     errno_result(r) as c_int
 }
 
@@ -174,17 +233,27 @@ stats! {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_uint, out: *mut libc::statx) -> c_int {
+    // SAFETY: the caller's C string, or null as `std` probes for the call.
+    if !path.is_null() && unsafe { of_the_machine(path) } {
+        set_errno(libc::ENOENT);
+        return -1;
+    }
     let r = sys(libc::SYS_statx, [i64::from(dirfd), path as i64, i64::from(flags), i64::from(mask), out as i64, 0]);
     if r == 0 {
         enter(|_| {
             // SAFETY: filled by the successful call.
             let st = unsafe { &mut *out };
-            st.stx_ino = number(st.stx_ino);
+            st.stx_ino = number(libc::makedev(st.stx_dev_major, st.stx_dev_minor), st.stx_ino);
             for t in [&mut st.stx_atime, &mut st.stx_btime, &mut st.stx_ctime, &mut st.stx_mtime] {
                 (t.tv_sec, t.tv_nsec) = (FILE_TIME, 0);
             }
         });
     }
+    door(|say| {
+        // SAFETY: the caller's C string, and a struct the successful call filled.
+        let (path, st) = unsafe { ((!path.is_null()).then(|| CStr::from_ptr(path)), (r == 0).then(|| &*out)) };
+        say(format_args!("statx {dirfd} {path:?} = {r} {:?}", st.map(|s| (s.stx_ino, s.stx_mode, s.stx_nlink, s.stx_size, s.stx_blocks, s.stx_blksize))));
+    });
     errno_result(r) as c_int
 }
 
@@ -201,7 +270,9 @@ macro_rules! entries {
                 let entry = unsafe { std::mem::transmute::<usize, Real>(real)(dir) };
                 if !entry.is_null() {
                     // SAFETY: the stream's own buffer, ours until the next call on it.
-                    enter(|_| unsafe { (*entry).d_ino = number((*entry).d_ino) });
+                    enter(|_| unsafe { (*entry).d_ino = number(real_fstat(libc::dirfd(dir)).st_dev, (*entry).d_ino) });
+                    // SAFETY: as above; `d_name` is a C string.
+                    door(|say| unsafe { say(format_args!("readdir {:?} {}", CStr::from_ptr((&raw const (*entry).d_name).cast()), (*entry).d_ino)) });
                 }
                 entry
             }
@@ -253,15 +324,20 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         if entry.is_some() && flags & libc::O_DSYNC != 0 {
             refuse("open with O_SYNC or O_DSYNC");
         }
+        let tmpfile = flags & libc::O_TMPFILE == libc::O_TMPFILE;
+        let creates = tmpfile || flags & libc::O_CREAT != 0 && real_stat(dirfd, name, 0).is_none();
         let fd = open();
-        if fd < 0 || state().dirs.is_empty() {
+        if fd >= 0 && creates {
+            made(fd as c_int, c"", libc::AT_EMPTY_PATH);
+        }
+        if fd < 0 || state().dirs.len() == 0 {
             return fd;
         }
         let st = real_fstat(fd as c_int);
         let mut s = state();
         s.fds.remove(&(fd as c_int));
         if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            if let Some(&at) = s.dirs.get(&(st.st_dev, st.st_ino)) {
+            if let Some(at) = s.dirs.get((st.st_dev, st.st_ino)) {
                 s.open(fd as c_int, at);
             }
         } else if let Some((dir, name)) = entry {
@@ -282,7 +358,9 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         }
         fd
     });
-    errno_result(r.unwrap_or_else(open)) as c_int
+    let r = r.unwrap_or_else(open);
+    door(|say| say(format_args!("open {name:?} {flags:#o} = {r}")));
+    errno_result(r) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -385,7 +463,7 @@ unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
         };
         // Named as the process's own `stat` names the file, for `/proc/locks`.
         let st = real_fstat(fd);
-        let file = (st.st_dev, number(st.st_ino));
+        let file = (st.st_dev, number(st.st_dev, st.st_ino));
         let mut s = state();
         let o = *s.fds.get(&fd)?;
         Some(match s.flock(o, file, lock, proc) {
@@ -489,24 +567,30 @@ fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce()
 }
 
 /// A read of a file of a disk, which the disk may fail. Not a preemption point: it changes nothing a kill could land between.
-fn read_call(fd: c_int, call: impl Fn() -> i64) -> ssize_t {
+fn read_call(fd: c_int, buf: *const c_void, call: impl Fn() -> i64) -> ssize_t {
     let r = on_fd(fd, |_, at| if state().read_fails(at.disk) { i64::from(-libc::EIO) } else { call() });
-    errno_result(r.unwrap_or_else(call)) as ssize_t
+    let r = r.unwrap_or_else(call);
+    door(|say| {
+        // SAFETY: the `r` bytes the call read.
+        let got = (!buf.is_null() && r > 0).then(|| crate::hooks::digest(unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), r as usize) }));
+        say(format_args!("read {fd} = {r} {got:x?}"));
+    });
+    errno_result(r) as ssize_t
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t {
-    read_call(fd, || sys(libc::SYS_read, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]))
+    read_call(fd, buf, || sys(libc::SYS_read, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]))
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pread64(fd: c_int, buf: *mut c_void, len: size_t, off: off_t) -> ssize_t {
-    read_call(fd, || sys(libc::SYS_pread64, [i64::from(fd), buf as i64, len as i64, off, 0, 0]))
+    read_call(fd, buf, || sys(libc::SYS_pread64, [i64::from(fd), buf as i64, len as i64, off, 0, 0]))
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
-    read_call(fd, || sys(libc::SYS_readv, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]))
+    read_call(fd, std::ptr::null(), || sys(libc::SYS_readv, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]))
 }
 
 /// `write(2)` on a tracked file; the hook itself is in [`crate::hooks`], which wakes pollers for every other descriptor.
@@ -624,7 +708,7 @@ unsafe fn space(path: *const c_char, out: *mut libc::statvfs) -> c_int {
     let full = enter(|_| {
         let st = real_stat(libc::AT_FDCWD, name, 0);
         let s = state();
-        st.and_then(|st| s.dirs.get(&(st.st_dev, st.st_ino))).is_some_and(|at| s.is_full(at.disk))
+        st.and_then(|st| s.dirs.get((st.st_dev, st.st_ino))).is_some_and(|at| s.is_full(at.disk))
     });
     static REAL: std::sync::OnceLock<Statvfs> = std::sync::OnceLock::new();
     let real = REAL.get_or_init(|| {
@@ -691,7 +775,7 @@ fn rename_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_c
             // `rename(2)`: two names of one file are both left as they are.
             if moved != there {
                 if let Some(old) = replaced.filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR) {
-                    s.dirs.remove(&(old.st_dev, old.st_ino));
+                    s.dirs.remove((old.st_dev, old.st_ino));
                 }
                 s.dir_change(a.disk, DirChange::Move { dir: a.node, name: a_name.to_owned(), to: b.node, to_name: b_name.to_owned() });
             }
@@ -769,7 +853,7 @@ fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
             let mut s = state();
             // A removed directory's inode may be reused: a disk's root included.
             if let Some(st) = dir {
-                s.dirs.remove(&(st.st_dev, st.st_ino));
+                s.dirs.remove((st.st_dev, st.st_ino));
             }
             if let Some((at, name)) = entry {
                 s.dir_change(at.disk, DirChange::Remove { dir: at.node, name: name.to_owned() });
@@ -800,13 +884,20 @@ fn mkdir_at(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
     // SAFETY: the caller's C string, as libc's contract.
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
-        parent(dirfd, name)?;
+        if parent(dirfd, name).is_none() {
+            let r = call();
+            if r == 0 {
+                made(dirfd, name, 0);
+            }
+            return Some(r);
+        }
         c.preempt(Event::Name, u64::from(mode));
         let entry = parent(dirfd, name);
         let r = call();
         if r == 0
             && let Some((at, entry_name)) = entry
         {
+            made(dirfd, name, 0);
             let st = real_stat(dirfd, name, 0).expect("the directory just made");
             let mut s = state();
             let node = s.new_dir(at.disk);
@@ -846,7 +937,7 @@ pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
 }
 
 pub(crate) fn assert_linked() {
-    let ours: [(usize, usize, &str); 20] = [
+    let ours: [(usize, usize, &str); 21] = [
         (readv as *const () as usize, libc::readv as *const () as usize, "readv"),
         (read as *const () as usize, libc::read as *const () as usize, "read"),
         (pread64 as *const () as usize, libc::pread64 as *const () as usize, "pread64"),
@@ -864,6 +955,7 @@ pub(crate) fn assert_linked() {
         (mkdir as *const () as usize, libc::mkdir as *const () as usize, "mkdir"),
         (statvfs64 as *const () as usize, libc::statvfs64 as *const () as usize, "statvfs64"),
         (statx as *const () as usize, libc::statx as *const () as usize, "statx"),
+        (getcwd as *const () as usize, libc::getcwd as *const () as usize, "getcwd"),
         (fstat64 as *const () as usize, libc::fstat64 as *const () as usize, "fstat64"),
         (stat64 as *const () as usize, libc::stat64 as *const () as usize, "stat64"),
         (readdir64 as *const () as usize, libc::readdir64 as *const () as usize, "readdir64"),
