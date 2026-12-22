@@ -21,7 +21,7 @@
 //! | 409 `owner_closed` | an owner's close may have happened |
 //! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
-//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized) |
+//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken over, so the cut of it was refused (`CutRefused`) |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
@@ -565,7 +565,8 @@ impl Progress {
             404 if code == "source_not_found" => source_gone || c.remade,
             404 if code == "manifest_missing" => source_gone,
             404 | 410 if code == "lineage_lost" => gone || source_gone,
-            503 if code == "retry_later" => unfinished || c.raced,
+            // A fork cuts its live source, and a source taken over under the cut refuses it: the retry is told it is not held.
+            503 if code == "retry_later" => unfinished || c.raced || source_vol.is_some_and(|s| self.vols.get(&s).is_some_and(|s| s.holder != Some(c.on))),
             503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
             500 if code == "resizing" => resizing,
