@@ -513,7 +513,57 @@ pub proof fn lemma_a_seeded_writer_at_the_store_token_syncs(w: Tok)
 {
 }
 
+/// Whether the attach fence decides on the read the route made before the create (`first`) or reads again: the read is kept only while the cache's
+/// handle (`handle_ver`, `None` = the cache holds no head) has not passed it. The create that is attaching seizes the head itself (its token, its
+/// writer mark), so a decision on the older read would see a head without the mark it holds and be refused `MarkHeld` (bug 31: every wake after a clean
+/// sleep).
+pub open spec fn keep_first_spec(first_ver: u64, handle_ver: Option<u64>) -> bool {
+    match handle_ver {
+        Some(h) => h <= first_ver,
+        None => true,
+    }
+}
+
+/// Called verbatim by `Router::enforce_attach_fence_on` and by the handoff model (`models/src/handoff.rs`, `AttRead`).
+/// `mut_fence_decides_on_stale_read`: the route's read is kept whatever the handle holds.
+pub fn keep_first_read(first_ver: u64, handle_ver: Option<u64>) -> (keep: bool)
+    ensures
+        keep == keep_first_spec(first_ver, handle_ver),
+{
+    if cfg!(feature = "mut_fence_decides_on_stale_read") {
+        return true;
+    }
+    match handle_ver {
+        Some(h) => h <= first_ver,
+        None => true,
+    }
+}
+
+/// A read the cache's handle has passed is never kept; liveness partner: one it has not passed (or no handle) is kept, so the attach still costs one GET
+/// when nothing moved.
+pub proof fn thm_a_passed_read_is_read_again(first_ver: u64, h: u64)
+    ensures
+        h > first_ver ==> !keep_first_spec(first_ver, Some(h)),
+        h <= first_ver ==> keep_first_spec(first_ver, Some(h)),
+        keep_first_spec(first_ver, None),
+{
+}
+
 } // verus!
+
+#[cfg(test)]
+mod keep_first_tests {
+    use super::*;
+
+    /// `thm_a_passed_read_is_read_again`: red under `mut_fence_decides_on_stale_read`.
+    #[test]
+    fn a_read_the_handle_passed_is_read_again() {
+        assert!(!keep_first_read(3, Some(4)), "the open's own seize moved the head past the route's read");
+        assert!(keep_first_read(4, Some(4)));
+        assert!(keep_first_read(5, Some(4)));
+        assert!(keep_first_read(3, None));
+    }
+}
 
 #[cfg(test)]
 mod w_tests {

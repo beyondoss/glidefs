@@ -184,7 +184,7 @@ mut_family_name_forgets_ix	y	glidefs:a_volume_named_for_a_key_family_is_refused	
 mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
-mut_fence_decides_on_stale_read	-	glidefs:a_reattach_at_a_higher_lease_is_not_refused_its_own_mark	-
+mut_fence_decides_on_stale_read	y	kernels+glidefs:a_reattach_at_a_higher_lease_is_not_refused_its_own_mark+models:h6_a_wake_attaches_twice_and_is_never_refused	-
 mut_flush_unwritten	-	kernels+glidefs:a_flush_waits_for_the_file_write	-
 mut_fork_copies_creating_snapshot_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
 mut_fork_copies_creating_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
@@ -237,7 +237,7 @@ mut_head_deleted_before_inc_tomb	y	kernels	-
 mut_head_deleted_first	y	kernels	-
 mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_trailing_bytes_accepted	y	kernels	head_kernel
-mut_head_write_unbounded	-	glidefs:a_head_write_is_bounded_at_ten_seconds	P6b
+mut_head_write_unbounded	-	glidefs:a_head_write_is_bounded_at_ten_seconds+glidefs:an_unanswered_dynamodb_head_request_is_ambiguous_at_ten_seconds	P6b
 mut_heads_in_object_store	-	glidefs:heads_land_in_the_metastore_and_never_in_the_object_store	-
 mut_held_version_dropped	y	kernels	-
 mut_higher_tok_reads_dead	y	kernels	head_kernel
