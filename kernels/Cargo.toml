@@ -86,6 +86,7 @@ mut_head_deleted_before_inc_tomb = []
 mut_purge_absent_creates_head = []
 # A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
 mut_fast_path_with_cut_hw = []
+mut_marker_before_any_cut = []
 # A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
 mut_purge_plan_ignores_inc = []
 # A held head's version is dropped at admission: `a_held_head_is_deleted_at_the_version_held`.
@@ -944,6 +945,9 @@ mut_rollback_no_fence = []
 mut_rollback_ignores_name = []
 # `mut_seize_keeps_mark_since`: a later attach of the same cache keeps the earlier attach's name.
 mut_seize_keeps_mark_since = []
+# A writer that re-opens the same cache. `mut_restamp_keeps_name`: the restamp leaves `mark_since`. `mut_reopen_owes_nothing`: an open that wrote nothing owes no restamp.
+mut_restamp_keeps_name = []
+mut_reopen_owes_nothing = []
 # An attach whose token is equal but whose holder differs writes nothing (write == seize): `reconcile` cannot see a holder change.
 mut_attach_skips_holder_change = []
 mut_slot_lost_abandons = []

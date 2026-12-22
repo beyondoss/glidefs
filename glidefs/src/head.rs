@@ -1278,6 +1278,41 @@ impl HeadHandle {
         }
     }
 
+    /// `W-restamp`: a writer that re-opened its cache and wrote nothing takes a new name (`FreshEvent::Restamp`), so a rollback that named it before
+    /// it re-opened is `MarkMoved`. `mark` and `since` are the name the open found. `Ok`: it landed, or nothing is owed (the kernel refused: the
+    /// head no longer holds that name, or the fence refuses this writer; or there is no head). `Err`: the store did not answer, and the caller tries
+    /// again. A landed write whose answer was lost is found by the next try as a moved name. Conditioned on a fresh read; when that read is this
+    /// writer's own version the written head is adopted, otherwise the next commit rebases over it.
+    pub async fn restamp(&self, held: u128, mark: u128, since: u64) -> Result<()> {
+        let mut st = self.st.lock().await;
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Ok(()) };
+            let inc = st.v_own.head().inc;
+            let Ok(c) = hk::step_fresh(&f, &FreshEvent::Restamp { inc, held, mark, since }) else { return Ok(()) };
+            let r = io.last_read(&f)?;
+            let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    if f.head().ver == st.v_own.head().ver {
+                        let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied restamp left no etag" })?;
+                        st.v_own = o;
+                        st.etag = etag;
+                        st.body = r.body;
+                    }
+                    return Ok(());
+                }
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
     /// `W-live`: `Creating -> Live` after the create's recheck.
     pub async fn live(&self) -> Result<()> {
         let mut st = self.st.lock().await;

@@ -11,7 +11,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use glidefs_kernels::head_kernel::{
-    Cas, Checked, Class, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
+    owes_restamp, Cas, Checked, Class, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
     attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
 };
 
@@ -572,6 +572,29 @@ fn a_later_attach_of_the_same_cache_gets_its_own_name() {
         let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: h.tok + 1, holder: h.holder, class: h.class, mark }));
         assert_eq!((c.head().mark, c.head().mark_since), (9, h.ver + 1));
         assert_eq!(step_fresh(&fresh(c.head()), &rb(9, h.mark_since)), Err(Refusal::MarkMoved));
+    }
+}
+
+#[test]
+fn a_restamp_gives_the_writer_a_new_name_and_nothing_else() {
+    // `thm_a_rollback_named_before_a_restamp_is_refused` (red: mut_restamp_keeps_name), `lemma_an_owed_restamp_is_admitted`.
+    let h = marked(9);
+    let ev = FreshEvent::Restamp { inc: INC, held: h.tok, mark: h.mark, since: h.mark_since };
+    let c = ok(step_fresh(&fresh(&h), &ev));
+    assert_eq!(*c.head(), Head { ver: h.ver + 1, mark_since: h.ver + 1, ..h });
+    assert_eq!(step_fresh(&fresh(c.head()), &rb(h.mark, h.mark_since)), Err(Refusal::MarkMoved));
+    // Landed once: the same event again finds the name moved. A head with no mark and a fenced writer owe nothing either.
+    assert_eq!(step_fresh(&fresh(c.head()), &ev), Err(Refusal::MarkMoved));
+    assert_eq!(step_fresh(&fresh(&head()), &ev), Err(Refusal::NoMark));
+    assert_eq!(step_fresh(&fresh(&Head { tok: h.tok + 1, ..h }), &ev), Err(Refusal::Fenced));
+}
+
+#[test]
+fn an_open_that_left_the_name_standing_owes_a_restamp() {
+    // `owes_restamp` (red: mut_reopen_owes_nothing).
+    assert!(owes_restamp(9, 5, 9, 5));
+    for (found, now) in [((0, 0), (0, 0)), ((0, 0), (9, 5)), ((9, 5), (9, 7)), ((9, 5), (0, 0))] {
+        assert!(!owes_restamp(found.0, found.1, now.0, now.1), "{found:?} {now:?}");
     }
 }
 

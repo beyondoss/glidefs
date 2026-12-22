@@ -1567,6 +1567,7 @@ impl ContentStore {
     pub async fn put_snapshot_owner(
         &self,
         _hold: &crate::block::cut_hold::CutHold<'_>,
+        _swept: glidefs_kernels::purge_plan::MarkersSwept,
         name: &str, inc: u128,
         owner: &str,
         sequence: u64,
@@ -1614,7 +1615,7 @@ impl ContentStore {
 
     /// Close an owner tag (idempotent): a cut under it that cut nothing is refused from now on.
     #[instrument(skip(self, _hold), fields(name = %name, owner = %owner))]
-    pub async fn put_owner_closed(&self, _hold: &crate::block::cut_hold::CutHold<'_>, name: &str, inc: u128, owner: &str) -> Result<(), ContentStoreError> {
+    pub async fn put_owner_closed(&self, _hold: &crate::block::cut_hold::CutHold<'_>, _swept: glidefs_kernels::purge_plan::MarkersSwept, name: &str, inc: u128, owner: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_owner_closed_s3_key(name, inc, owner));
         self.put_empty_marker(_hold, ObjectPath::from(key)).await
@@ -3391,7 +3392,7 @@ mod tests {
         store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
         store.seed_manifest("vol", b"m".to_vec()).await.unwrap();
         store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
-        store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "cap-a", 7).await.unwrap();
+        store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "vol", 0x7e57u128, "cap-a", 7).await.unwrap();
         let list = || async { object_store.list(None).map_ok(|m| m.location.to_string()).try_collect::<Vec<String>>().await.unwrap() };
         let keys = list().await;
         let packs: Vec<&String> = keys.iter().filter(|k| k.ends_with(".pack")).collect();
@@ -4151,13 +4152,13 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
-        store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.expect("the landed marker is adopted");
+        store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "vol", 0x7e57u128, "own", 7).await.expect("the landed marker is adopted");
         assert_eq!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap(), vec![7]);
         arm(&raw.effect_then_err);
-        store.put_owner_closed(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own").await.expect("the landed close is adopted");
+        store.put_owner_closed(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "vol", 0x7e57u128, "own").await.expect("the landed close is adopted");
         assert!(store.owner_closed("vol", 0x7e57u128, "own").await.unwrap());
         arm(&raw.err_before);
-        store.put_owner_closed(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "other").await.unwrap_err();
+        store.put_owner_closed(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "vol", 0x7e57u128, "other").await.unwrap_err();
         assert!(!store.owner_closed("vol", 0x7e57u128, "other").await.unwrap(), "a 503 before the effect closes nothing");
     }
 
@@ -4204,7 +4205,7 @@ mod tests {
         use glidefs_kernels::snapshot_delete::{step_go, Del, Obs, Phase};
         let store = ContentStore::new_for_test(Arc::new(object_store::memory::InMemory::new()), "db/exports/vol");
         let hold = crate::block::cut_hold::CutLock::new();
-        store.put_snapshot_owner(&hold.lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.unwrap();
+        store.put_snapshot_owner(&hold.lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "vol", 0x7e57u128, "own", 7).await.unwrap();
         for (why, go) in [("the entry's go-ahead", step_go(Del { phase: Phase::Tomb }, Obs::Ok, 0x7e57u128, 7).1.unwrap()), ("another snapshot's go-ahead", markers_go(0x7e57u128, 8)), ("another incarnation's", markers_go(0x7e58u128, 7))] {
             let err = store.delete_snapshot("vol", 0x7e57u128, 7, go).await.expect_err(why);
             assert!(matches!(err, ContentStoreError::PurgeRefused(..)), "{why}: {err:?}");
@@ -4224,7 +4225,7 @@ mod tests {
         store.delete_manifest("db", "vol").await.unwrap_err();
         store.delete_manifest("db", "vol").await.expect("already gone is done");
         store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
-        store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.unwrap();
+        store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "vol", 0x7e57u128, "own", 7).await.unwrap();
         arm(&raw.effect_then_err);
         store.delete_snapshot("vol", 0x7e57u128, 7, markers_go(0x7e57u128, 7)).await.unwrap_err();
         store.delete_snapshot("vol", 0x7e57u128, 7, markers_go(0x7e57u128, 7)).await.expect("already gone is done");
