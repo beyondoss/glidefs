@@ -724,7 +724,7 @@ Nothing read from the store decides anything before it has matched a check made 
 | Head (S3 and DynamoDB) | CRC32C over the fields; BLAKE3-128 ids of the definition, inline manifest and `m/` spill | `head.rs:decode`, `resolve` | refused (`Corrupt`) |
 | Volume, base, snapshot and layer manifest | CRC32C | `volume_manifest.rs:deserialize` | refused |
 
-`glidefs_store_damaged_total{object="pack_index"|"block"}` counts refused replies, healed ones included. The pack header is written but no reader decides anything by it. **Not covered** (no checksum): the JSON objects (image index entries, snapshot index entries, image and layer descriptors, boot-set metadata, run specs), the boot-set block list (a prefetch hint), collector leases, base claims and the promoted base's trailer. Nor does the pack checksum bind an index to its key: a store that answers with another pack's whole footer is caught only by the block hashes of the blocks that footer names.
+`glidefs_store_damaged_total{object="pack_index"|"block"|"manifest"}` counts refused replies, healed ones included (`manifest`: see VolumeManifest, below). The pack header is written but no reader decides anything by it. **Not covered** (no checksum): the JSON objects (image index entries, snapshot index entries, image and layer descriptors, boot-set metadata, run specs), the boot-set block list (a prefetch hint), collector leases, base claims and the promoted base's trailer. Nor does the pack checksum bind an index to its key: a store that answers with another pack's whole footer is caught only by the block hashes of the blocks that footer names.
 
 ### VolumeManifest (GLVM)
 
@@ -755,6 +755,8 @@ CRC32 trailer: 4 bytes
 ```
 
 Sparse: only chunks with written data appear. Absent chunk = all-zero / unwritten.
+
+**A copy of a stored manifest carries only verified bytes.** Promote is the one path that reads a manifest from the store and writes those bytes under other names (`manifests/bases/{name}` and its image-index entry; a fork, a tag and a bless decode or re-serialize). It reads through `VerifiedManifest`, which decodes the bytes (the CRC32 is `manifest_decode::crc_admits`, proven) and is the only thing `ContentStore::create_base` accepts, so the copy is byte-identical to a source that passed its checksum. A damaged reply fails the promote with nothing written, counted and logged, and a retry reads again. The same applies before such bytes decide something: the base already at the name (a damaged read is an error, not a 409). An owned snapshot retry needs no such check: it only looks at a cut that wrote no index entry, so was never reported; bytes that do not match the head, damaged ones included, are tombed and cut again, so an object damaged at rest cannot hold the owner up. Mutant `mut_manifest_crc_unchecked`. **Not verified**: the reads that only compare bytes and fail closed with a conflict when they differ (a bless's look at its base name, a publish's or snapshot PUT's re-read after a refusal).
 
 **Stored bytes (what is billed).** `live_blocks` is the number of blocks in the chunk whose newest pack-index entry per `chunk_offset` has `comp_length > 0` (`comp_length == 0` is a zero tombstone). The export's `stored_bytes` (`GET /api/exports`, `glidefs_stored_bytes`) is `Σ live_blocks × block_size`: the data actually stored, base image included. Deduplication and compression are GlideFS's saving and do not reduce it. The sum is O(chunks) over the in-memory manifest; reading it does no I/O.
 

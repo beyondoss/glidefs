@@ -16,7 +16,7 @@ use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::registry::{FromRef, ImageEntry, ResolvedSource, SnapshotEntry};
 use crate::block::metrics::{ExportMetrics, MetricsSnapshot};
 use crate::block::state::Active;
-use crate::block::volume_manifest::VolumeManifest;
+use crate::block::volume_manifest::{VerifiedManifest, VolumeManifest};
 use crate::block::wal::WalPurge;
 use crate::block::write_cache::{CacheError, CutIndex, SnapshotResult, WriteCache, WriteCacheConfig};
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
@@ -3921,10 +3921,16 @@ impl ExportRouter {
         // caller with no stable id gets a fresh one and the base is held (409) to a retry after a crash until its operator removes it.
         let derived = request_id.map_or(0, |r| crate::block::base_trailer::derived_nonce(&pool, base_name, r));
         let nonce = pick_nonce(request_id.map(|_| derived), derived, rand::random::<u128>());
-        let snapshot_manifest = {
-            let (m, _) = crate::block::base_trailer::split(&snapshot_bytes);
-            m.to_vec()
+        // What the base and its index entry are copied from, and what the base at the name is compared with: verified before any of it
+        // (`VerifiedManifest`). A damaged reply fails this attempt with nothing written; the snapshot stands and a retry reads it again.
+        let verified = |bytes: &[u8], what: &str| {
+            let (manifest, _) = crate::block::base_trailer::split(bytes);
+            VerifiedManifest::new(manifest.to_vec()).map_err(|e| {
+                error!(export = %name, sequence, base = %base_name, error = %e, "promote: {what} read from the store is damaged: nothing is copied");
+                promote_gave_up(name, sequence, base_name, &format!("{what} read from the store is damaged ({e}); retry"))
+            })
         };
+        let snapshot_manifest = verified(&snapshot_bytes, "the snapshot")?;
         // The version of the base this attempt wrote (the PUT's ETag, or the one read back with our nonce): the only version the rollback deletes.
         let mut base_etag: Option<String> = None;
         let mut pre_existing = false;
@@ -3957,8 +3963,8 @@ impl ExportRouter {
                     match existing {
                         None => Ev::Read(None),
                         Some((bytes, found_nonce, etag)) => {
-                            let (manifest, _) = crate::block::base_trailer::split(&bytes);
-                            let same = glidefs_kernels::promote_base::promote_verdict(Some(manifest), &snapshot_manifest) == glidefs_kernels::promote_base::Promote::AlreadyThere;
+                            let manifest = verified(&bytes, "the base at the name")?;
+                            let same = glidefs_kernels::promote_base::promote_verdict(Some(manifest.bytes()), snapshot_manifest.bytes()) == glidefs_kernels::promote_base::Promote::AlreadyThere;
                             let idx = idx_of(self.load_image_entry(base_name).await?);
                             // A base with no trailer (a bless, or one written before the trailer) is no attempt's: foreign.
                             let owner = found_nonce.map_or(Nonce::Foreign, |t| owner_of(t, nonce));
@@ -3975,7 +3981,7 @@ impl ExportRouter {
                     Ev::Recheck(fork_source_read(version.as_deref(), &now, head))
                 }
                 Act::IndexCas => {
-                    match self.index_image(base_name, &pool, &manifest_name, Some(&snapshot_manifest)).await {
+                    match self.index_image(base_name, &pool, &manifest_name, Some(snapshot_manifest.bytes())).await {
                         Ok(()) => Ev::Ix(IxOut::Created),
                         Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
                         Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::ObjectStore(
@@ -9930,6 +9936,8 @@ mod tests {
         at_snapshot: parking_lot::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
         /// When a key ending in `.0` is PUT, delete the key `.1`.
         vanish_on_put: parking_lot::Mutex<Option<(String, String)>>,
+        /// A GET of a key containing this answers with one bit flipped (in the manifest's device size: only its checksum tells).
+        damage: parking_lot::Mutex<Option<String>>,
     }
 
     impl CopyStore {
@@ -9992,7 +10000,15 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
-            self.inner.get_opts(location, options).await
+            let got = self.inner.get_opts(location, options).await?;
+            if !self.damage.lock().as_ref().is_some_and(|d| location.as_ref().contains(d.as_str())) {
+                return Ok(got);
+            }
+            let (meta, range, attributes) = (got.meta.clone(), got.range.clone(), got.attributes.clone());
+            let mut bytes = got.bytes().await?.to_vec();
+            bytes[18] ^= 1;
+            let body = futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) });
+            Ok(object_store::GetResult { payload: object_store::GetResultPayload::Stream(Box::pin(body)), meta, range, attributes })
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
             self.log.lock().push(format!("DELETE {}", location.as_ref()));
@@ -10207,7 +10223,7 @@ mod tests {
         let bytes = cs.get_snapshot("composed", router.export_inc("composed").unwrap(), snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
         let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
-        assert!(matches!(cs.create_base("bases/held", &bytes, &theirs, &crate::block::base_trailer::Source { vol: "src".into(), inc: 1, seq: 1 }).await.unwrap(), BaseCreate::Landed(_)));
+        assert!(matches!(cs.create_base("bases/held", &crate::block::volume_manifest::VerifiedManifest::new(bytes).unwrap(), &theirs, &crate::block::base_trailer::Source { vol: "src".into(), inc: 1, seq: 1 }).await.unwrap(), BaseCreate::Landed(_)));
 
         let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;
         assert!(matches!(held, Err(RouterError::BaseConflict(_))), "{held:?}");
@@ -10341,6 +10357,33 @@ mod tests {
         let source = trailer.expect("a promoted base carries its trailer").source;
         assert_eq!((source.vol.as_str(), source.inc, source.seq), ("src", inc, snap.sequence));
         assert_ne!(source.inc, 0, "a trailer never names incarnation 0");
+    }
+
+    /// A damaged reply to the promote's snapshot read fails the promote with nothing written; so does a damaged read of the base already at
+    /// the name, which is not a conflict. The retry, on an undamaged reply, succeeds.
+    #[tokio::test]
+    async fn a_damaged_snapshot_is_never_promoted() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        let before = store.puts().len();
+
+        *store.damage.lock() = Some("/s/".to_string());
+        let failed = router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await;
+        assert!(matches!(&failed, Err(RouterError::Manifest(why)) if why.contains("damaged")), "{failed:?}");
+        assert_eq!(store.puts().len(), before, "nothing was written: {:?}", store.puts());
+
+        *store.damage.lock() = None;
+        assert!(router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await.unwrap(), "the retry promotes");
+        let cs = Arc::clone(&router.exports.get("src").unwrap().content_store);
+        let (base, _) = cs.get_manifest("bases/img").await.unwrap().expect("the base");
+        VolumeManifest::deserialize(&base).expect("the base decodes");
+
+        *store.damage.lock() = Some("manifests/bases/img".to_string());
+        let again = router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await;
+        assert!(matches!(&again, Err(RouterError::Manifest(why)) if why.contains("damaged")), "a damaged read is no conflict: {again:?}");
+        *store.damage.lock() = None;
+        assert!(!router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await.unwrap());
     }
 
     #[tokio::test]
