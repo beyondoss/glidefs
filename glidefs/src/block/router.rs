@@ -1698,7 +1698,9 @@ impl ExportRouter {
         let Some(id) = glidefs_kernels::cache_loss::holder_to_record(held.unwrap_or(0), who.map(|w| w.id)) else { return Ok(()) };
         std::fs::create_dir_all(&self.cache_dir)?;
         let tmp = self.cache_dir.join(format!("{NODE_HOLDER_FILE}.tmp"));
-        crate::block::local_record::write(&self.cache_dir.join(NODE_HOLDER_FILE), &tmp, &id.to_le_bytes())?;
+        crate::block::local_record::write_tmp(&tmp, &id.to_le_bytes())?;
+        std::fs::rename(&tmp, self.cache_dir.join(NODE_HOLDER_FILE))?;
+        std::fs::File::open(&self.cache_dir)?.sync_all()?;
         *held = Some(id);
         Ok(())
     }

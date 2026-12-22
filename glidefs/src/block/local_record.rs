@@ -60,14 +60,12 @@ pub(crate) fn read(path: &Path, len: Option<usize>, what: &'static str) -> Resul
     Ok(Some(bytes))
 }
 
-/// Replace `path` with `payload`, sealed: written to `tmp`, synced, renamed over it, the directory synced.
-pub(crate) fn write(path: &Path, tmp: &Path, payload: &[u8]) -> io::Result<()> {
+/// `payload`, sealed, written to `tmp` and synced: a replaced file's next content. The caller renames it over the record and syncs the directory.
+pub(crate) fn write_tmp(tmp: &Path, payload: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(tmp)?;
     f.write_all(&seal(payload))?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)?;
-    std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
+    f.sync_all()
 }
 
 /// The in-place record of `len` payload bytes at `at` in `file`, the whole contents of `path`. `None`: never written, or a crash left it

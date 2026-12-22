@@ -546,7 +546,10 @@ impl WriteCache<Active> {
         // `mut_attach_mark_not_persisted`: the seize sets the mark but the directory keeps the id it held, so a later attach finds a mark it does not own.
         if mark != 0 && !cfg!(feature = "mut_attach_mark_not_persisted") {
             let path = self.inner.config.attach_path();
-            crate::block::local_record::write(&path, &path.with_extension("attach.tmp"), &mark.to_le_bytes())?;
+            let tmp = path.with_extension("attach.tmp");
+            crate::block::local_record::write_tmp(&tmp, &mark.to_le_bytes())?;
+            std::fs::rename(&tmp, &path)?;
+            std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         }
         Ok(go)
     }
@@ -699,7 +702,10 @@ impl WriteCache<Active> {
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&generation.to_le_bytes());
         bytes[8..].copy_from_slice(&lease_revision.to_le_bytes());
-        crate::block::local_record::write(&path, &path.with_extension("token.tmp"), &bytes)?;
+        let tmp = path.with_extension("token.tmp");
+        crate::block::local_record::write_tmp(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         *self.inner.current_generation.lock() = generation;
         *self.inner.current_lease_revision.lock() = lease_revision;
         Ok(())
