@@ -669,7 +669,7 @@ fn production_wal() -> String {
         let (s, a, wal_path, root) = (Arc::clone(&synced), Arc::clone(&appended), path.clone(), dir.path().to_path_buf());
         simos::spawn_in(Proc(seed + 1), move || {
             let wal = Wal::open(&wal_path).expect("opens");
-            let door = LocalSync::new("vol");
+            let door = LocalSync::new("vol", root.join("vol.boot"));
             sync_dir(&root);
             let mut next = 0;
             loop {

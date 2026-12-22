@@ -1155,6 +1155,9 @@ pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durabilit
         flushing_exists: true,
         passive: successor_passive(),
         wal_corrupt: false,
+        wal_torn: false,
+        // The process that reads its own writes: the latch, not the plan, refuses the syncs of a cache whose sync failed.
+        trust: glidefs_kernels::durability::Trust::PageCache,
         persisted_max_seq: sequence,
         wal_max_seq: sequence,
     }) {
@@ -2050,7 +2053,8 @@ impl CacheInner {
         let path = config.metadata_path();
         let num_blocks = config.num_blocks();
 
-        if !path.exists() {
+        // A stat that fails is an error, never "no file": a fresh map would drop every unflushed write.
+        if !path.try_exists()? {
             // No metadata file -- all blocks are NOT_PRESENT
             debug!(path = %path.display(), "no metadata file, starting fresh");
             return Ok((SparseStateMap::new(num_blocks), 0, 0));

@@ -109,6 +109,8 @@ mut_new4_today = []
 mut_new7_today = []
 # manifest_decode: a duplicate chunk entry is admitted and trailing bytes ignored: `volume_manifest::tests::a_malformed_manifest_body_is_refused`.
 mut_new8_today = []
+# The manifest decoder admits bytes whatever their checksum: a promote stores a damaged copy as a base.
+mut_manifest_crc_unchecked = []
 # resize_claim: every operation is admitted while a resize holds the name (the window between remove and recreate): glidefs `router::tests::test_no_operation_runs_inside_a_resize`.
 mut_n4_today = []
 mut_resize_drops_the_token = []
@@ -259,6 +261,13 @@ mut_d7b_today = []
 mut_w1_today = []
 # A failed sync of the data files or the WAL leaves no trace (origin/main): the next FLUSH answers Ok.
 mut_failed_sync_forgotten = []
+mut_restart_is_power_loss = []
+mut_restart_forgets_failed_sync = []
+mut_latched_open_rewrites_wal = []
+mut_open_recorded_after_failed_sync = []
+mut_unmarked_record_kept = []
+mut_successor_ignores_failed_sync = []
+mut_takeover_never_looks = []
 # Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
 # A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
 mut_g1_today = []
@@ -692,6 +701,8 @@ mut_f17_today = []
 mut_f18_today = []
 # Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
 mut_f19_today = []
+# Only the SYNCING blocks are copied back (the handoff successor's own pick): `thm_f_no_block_whose_bytes_are_only_in_the_flushing_file_is_left_behind`.
+mut_copy_back_syncing_only = []
 # A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
 mut_f20_today = []
 # Main's rotation before F1's fix: the marker is rewritten with a directory change unsynced (a lost unlink beside the new marker is recopied over acknowledged writes): `thm_f1_a_rotation_runs_only_with_every_directory_change_synced`.
@@ -907,6 +918,10 @@ mut_reread_not_judged = []
 mut_drain_alone_clears_mark = []
 # `mut_failed_create_clears_ahead`: a failed create's unwind clears the writer mark although the manifest is ahead of the store.
 mut_failed_create_clears_ahead = []
+# `mut_unwind_removes_own_mark`: a failed create's unwind removes the local files although the head holds the mark their attach id owns.
+mut_unwind_removes_own_mark = []
+# `mut_unwind_removes_unread`: a failed create's unwind removes the local files although the head was not read.
+mut_unwind_removes_unread = []
 # Bug 26 liveness: `cache_loss::drain_rank` counts a write before the clear as no step, so the bound `k` is too small (`lemma_every_write_before_the_clear_lowers_the_drain_rank` and `lemma_a_delivered_drain_clears_the_mark_in_rank_steps` fail in Verus).
 mut_drain_rank_flat = []
 # A seize overwrites another attach's mark (its unpublished writes are forgotten).

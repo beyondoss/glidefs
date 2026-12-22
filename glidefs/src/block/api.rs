@@ -2273,9 +2273,10 @@ where
                     let _ = writeln!(output, "glidefs_multipart_abort_total{{result=\"{result}\"}} {}", c.load(Ordering::Relaxed));
                 }
                 use crate::block::pack::{DAMAGED_BLOCK, DAMAGED_PACK_INDEX};
-                let _ = writeln!(output, "# HELP glidefs_store_damaged_total Replies refused because their bytes are not what their writer wrote (a pack index: checksum, format or entries; a block: its hash), by object; a read healed by the second try counts too");
+                use crate::block::volume_manifest::DAMAGED_MANIFEST;
+                let _ = writeln!(output, "# HELP glidefs_store_damaged_total Replies refused because their bytes are not what their writer wrote (a pack index: checksum, format or entries; a block: its hash; a manifest about to be copied or compared: checksum or format), by object; a read healed by the second try counts too");
                 let _ = writeln!(output, "# TYPE glidefs_store_damaged_total counter");
-                for (object, c) in [("pack_index", &DAMAGED_PACK_INDEX), ("block", &DAMAGED_BLOCK)] {
+                for (object, c) in [("pack_index", &DAMAGED_PACK_INDEX), ("block", &DAMAGED_BLOCK), ("manifest", &DAMAGED_MANIFEST)] {
                     let _ = writeln!(output, "glidefs_store_damaged_total{{object=\"{object}\"}} {}", c.load(Ordering::Relaxed));
                 }
             }

@@ -167,6 +167,8 @@ pub struct Owner {
     pub reign: u32,
     /// A rollback fenced the holder.
     fenced: bool,
+    /// Rollbacks sent and neither answered Ok nor refused, that may have run since the holder last opened.
+    rollbacks: BTreeSet<Call>,
     /// The newest token attached, and when its attach was first answered.
     token: Token,
     token_at: Time,
@@ -216,13 +218,15 @@ impl Owner {
     fn serve(&mut self, disk: Disk) -> Served {
         let served = match self.holder {
             Some(was) if was != disk => Served::Reloaded { same_disk: false },
-            Some(_) if self.fenced => Served::Reloaded { same_disk: true },
+            Some(_) if self.fenced || !self.rollbacks.is_empty() => Served::Reloaded { same_disk: true },
             _ => Served::Same,
         };
         if served != Served::Same || self.holder != Some(disk) {
             self.reign += 1;
         }
         (self.holder, self.fenced) = (Some(disk), false);
+        // One still in its node may run after this.
+        self.rollbacks.retain(|c| self.mark.pending.contains_key(c));
         served
     }
 
@@ -232,8 +236,19 @@ impl Owner {
         self.holder == Some(disk) && !self.fenced
     }
 
+    pub fn send_rollback(&mut self, call: Call, node: NodeId) {
+        self.rollbacks.insert(call);
+        self.mark.send(call, node, Ask::Rollback);
+    }
+
+    /// The rollback was refused, so it never ran.
+    pub fn rollback_refused(&mut self, call: Call) {
+        self.rollbacks.remove(&call);
+    }
+
     /// The rollback was answered Ok: the loss is accepted and the old writer fenced.
     pub fn rolled_back(&mut self, call: Call) {
+        self.rollbacks.remove(&call);
         self.mark.answer(call, |ran| ran == Some(Ran::Did));
         self.fenced = true;
     }
