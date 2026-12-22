@@ -456,12 +456,14 @@ impl WriteCache<Active> {
 
     /// Phase 1 of a two-phase write: prepare blocks before data lands on disk.
     ///
-    /// Marks blocks as present. This MUST be called before the data write
-    /// (pwrite) to prevent prefetch races. See `write()` for the full
+    /// Marks the blocks the write brings whole as present. This MUST be called before the data write
+    /// to prevent prefetch races. See `write()` for the full
     /// invariant explanation.
     ///
-    /// After pre_write, call `pwrite_and_commit()` to write data and mark
-    /// dirty under one lock. The blocks this call makes CLEAN go into `claims`:
+    /// A block covered only in part is never made CLEAN here (`backfill_kernel::covers_whole`): it is present because the caller filled it,
+    /// and if it was evicted since it stays NOT_PRESENT, which the promote before the data write refuses (`BlockEvicted`).
+    ///
+    /// The blocks this call makes CLEAN go into `claims`:
     /// if the data write fails they are given back (CLEAN to NOT_PRESENT), or
     /// writers park on the CLEAN-wait forever (`claim::ClaimSet`).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -491,62 +493,13 @@ impl WriteCache<Active> {
         // The blocks this call makes CLEAN go into `claims`: the caller owns them until its data write lands.
         for block in start_block..=end_block {
             let idx = block as usize;
-            if idx < self.inner.num_blocks {
+            if idx < self.inner.num_blocks
+                && glidefs_kernels::backfill_kernel::covers_whole(offset, len, block * block_size, block_size)
+            {
                 claims.mark_present(idx);
             }
         }
 
-        Ok(())
-    }
-
-    /// Combined pwrite + dirty-marking under one data_file read lock.
-    ///
-    /// Prevents rotate_and_snapshot() from interleaving between the data
-    /// write and the dirty marking. Without this, rotation can snapshot
-    /// dirty blocks AFTER pwrite but BEFORE transition_to_dirty, causing
-    /// the block's data to be stranded in the flushing file (deleted after
-    /// flush) while the block stays DIRTY in the new active file (zeros).
-    ///
-    /// The read lock is shared — concurrent writers are not blocked. Only
-    /// rotation (which takes the write lock) waits for all writers.
-    ///
-    #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pwrite_and_commit(
-        &self,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<(), CacheError> {
-        let len = data.len() as u64;
-        if self.admit_write(offset, len)?.is_none() {
-            return Ok(());
-        }
-
-        let block_size = self.inner.config.block_size as u64;
-        let start_block = offset / block_size;
-        let end_block = (offset + len - 1) / block_size;
-
-        // Hold the data_file read lock across pwrite + dirty marking.
-        // See cache.write() for the full explanation of the race.
-        let df = self.inner.data_file.read();
-
-        // Promote SYNCING blocks from flushing → active before pwrite.
-        // Also recovers NOT_PRESENT blocks if flushing file is still available.
-        // require_promotion=true: if the flushing file was already taken and
-        // any block is NOT_PRESENT/SYNCING, return BlockEvicted so the ublk
-        // handler can fall back to the full write path with S3 backfill.
-        let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, true)?;
-
-        let landed = promoted.land(|| {
-            self.inner.write_data(&df, data, offset)?;
-            self.inner.capture_page_crcs(offset, data);
-            Ok(())
-        })?;
-
-        let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
-
-        drop(df);
-
-        tracing::debug!(start_block, end_block, "pwrite_and_commit: wrote + marked dirty");
         Ok(())
     }
 
@@ -562,7 +515,7 @@ impl WriteCache<Active> {
     ///
     /// `write_order::write_step` requires the
     /// write phase order `Promote* → PwriteData → WalAppend →
-    /// TransitionDirty`. For USER_COPY, `pwrite_and_commit` runs all four
+    /// TransitionDirty`. [`write`](Self::write) runs all four
     /// under the data_file read lock in that order. For ZC the kernel
     /// does the data write (PwriteData) via WRITE_FIXED, and we have to
     /// arrange for promote to happen *before* that — otherwise promote's
@@ -616,9 +569,7 @@ impl WriteCache<Active> {
         //   zeros after a cold restart. That is the `fio_verify_random_cold_
         //   wake` corruption. `require_promotion=true` surfaces it as
         //   `BlockEvicted` so the caller (`BlockHandler::zc_prepare_write`)
-        //   re-backfills from S3 and retries — exactly what USER_COPY's
-        //   `pwrite_and_commit` does (require_promotion=true) and
-        //   `backfill_and_write` retries on.
+        //   re-backfills from S3 and retries, as `backfill_and_write` does.
         let fully_covers = offset % block_size == 0 && length % block_size == 0;
         super::order::Promoted::promote(&self.inner, df, start_block, end_block, !fully_covers)
     }
@@ -631,7 +582,7 @@ impl WriteCache<Active> {
     /// `write_order`'s `Promote* → PwriteData → WalAppend →
     /// TransitionDirty` order).
     ///
-    /// The CRC capture that `pwrite_and_commit` does is omitted — for ZC
+    /// The CRC capture that `write` does is omitted — for ZC
     /// the data never enters userspace, so we have no source bytes to
     /// hash. Instead any existing baseline for the touched pages is
     /// invalidated (a stale one would fail verification), and flush skips

@@ -626,7 +626,7 @@ impl BlockHandler {
         'block_loop: for block in start_block..=end_block {
             let idx = block as usize;
             let block_start = block * block_size_u64;
-            let whole = offset <= block_start && offset + len >= block_start + block_size_u64;
+            let whole = backfill_kernel::covers_whole(offset, len, block_start, block_size_u64);
             loop {
                 let state = self.cache.block_state(idx);
                 match fill_verdict(phase_of_raw(state.raw()), state.is_clean() && claims.owns(idx)) {
@@ -726,6 +726,7 @@ impl BlockHandler {
     /// one deadline.
     async fn zero_filled(&self, offset: u64, length: u64) -> CommandResult<()> {
         let started = Instant::now();
+        let mut evicted = 0u32;
         loop {
             let mut claims = self.cache.claim_set();
             self.backfill_blocks_in_range(offset, length, &mut claims, started).await?;
@@ -741,6 +742,10 @@ impl BlockHandler {
                         tracing::error!(offset, length, waited_ms, "zero: a block was still evicted under the write at its deadline; failing it");
                         return Err(CommandError::IoError);
                     }
+                    // Nothing to wake on: a bounded, ramped pause, never past the deadline, as the zero-copy path's.
+                    evicted += 1;
+                    let pause = glidefs_kernels::attempts::zc_evict_pause_ms(evicted, waited_ms, self.zc_slot_wait_deadline_ms);
+                    tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -887,7 +892,7 @@ impl BlockHandler {
 
                 // === NOT_PRESENT: backfill from S3 ===
 
-                if write_len >= block_size {
+                if backfill_kernel::covers_whole(offset, data.len() as u64, block_start, block_size_u64) {
                     // Full block overwrite — no prior data to preserve, but
                     // the block claim must be WON first: a concurrent
                     // sub-block backfill holding the claim is about to
@@ -1510,9 +1515,7 @@ impl BlockHandler {
                 continue;
             }
             let block_start = block * block_size;
-            let write_start = offset.max(block_start);
-            let write_end = (offset + length).min(block_start + block_size);
-            if write_end - write_start < block_size {
+            if !backfill_kernel::covers_whole(offset, length, block_start, block_size) {
                 // Partial write to NOT_PRESENT block — needs backfill.
                 return None;
             }
@@ -1565,84 +1568,13 @@ impl BlockHandler {
             return Ok(claims);
         }
 
-        // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
-        // Phase 2 (pwrite_and_commit) is synchronous and can't fetch from S3.
+        // One fill, over the write's own range. A flush that evicts a filled block after it is not re-checked here: nothing below makes a
+        // part-covered block present again (`WriteCache::pre_write`), so the promote under the rotation gate refuses it (`BlockEvicted`) and
+        // `zc_prepare_write` fills the range again.
         self.backfill_blocks_in_range(offset, length, &mut claims, started).await?;
         self.cache.pre_write(offset, length, &mut claims)?;
 
-        // Guard against a flush completing between backfill and
-        // pwrite_and_commit. If any block was SYNCING during backfill
-        // (skipped as "present"), the flush may have evicted it
-        // (SYNCING→NOT_PRESENT) and taken the flushing file by now.
-        // pwrite_and_commit can't recover from this (sync, no S3 access).
-        // Re-backfill any blocks that were evicted during the gap.
-        {
-            let block_size = self.cache.block_size() as u64;
-            let start_block = offset / block_size;
-            let end_block = (offset + length - 1) / block_size;
-            for block in start_block..=end_block {
-                let idx = block as usize;
-                let state = self.cache.block_state(idx);
-                if state.is_syncing() || state.is_not_present() {
-                    // Block was evicted or is still being flushed.
-                    // Re-backfill to ensure it's present before pwrite.
-                    self.backfill_blocks_in_range(
-                        block * block_size,
-                        block_size,
-                        &mut claims,
-                        started,
-                    )
-                    .await?;
-                    self.cache.pre_write(block * block_size, block_size, &mut claims)?;
-                }
-            }
-        }
-
         Ok(claims)
-    }
-
-    /// Phase 2 of ublk zero-copy write: pwrite data + commit metadata atomically.
-    ///
-    /// Holds the data_file read lock across both pwrite and dirty marking to
-    /// prevent rotate_and_snapshot() from interleaving. Without this, rotation
-    /// can snapshot dirty blocks between pwrite and transition_to_dirty, leaving
-    /// the block's data stranded in the flushing file (deleted after flush).
-    #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pwrite_and_commit(
-        &self,
-        offset: u64,
-        data: &[u8],
-        fua: bool,
-    ) -> CommandResult<()> {
-        let length = data.len() as u64;
-        if length == 0 {
-            return Ok(());
-        }
-
-        let start = Instant::now();
-
-        self.metrics.record_guest_write(length);
-        self.cache
-            .pwrite_and_commit(offset, data)
-            .map_err(|e| match e {
-                CacheError::BlockEvicted => CommandError::BlockEvicted,
-                other => {
-                    tracing::warn!(error = %other, "pwrite_and_commit failed");
-                    CommandError::IoError
-                }
-            })?;
-
-        if let Some(ref tracer) = self.write_tracer {
-            tracer.record(offset, length, super::write_trace::TraceOp::Write);
-        }
-        self.check_flush_threshold();
-
-        if fua {
-            self.flush()?;
-        }
-
-        self.metrics.record_write_latency(start.elapsed());
-        Ok(())
     }
 
     /// A zero-copy write that failed: see `WriteCache::discard_failed_write`.
@@ -1808,13 +1740,13 @@ impl BlockHandler {
     /// The kernel has already drained the bio into the data file via
     /// `IORING_OP_WRITE_FIXED` by the time this is called. We promote any
     /// SYNCING blocks back to the active file and append + mark dirty under
-    /// the data_file read lock — same invariants as `pwrite_and_commit`,
+    /// the data_file read lock — same invariants as `WriteCache::write`,
     /// minus the pwrite (kernel did it) and the per-page CRC capture (no
     /// userspace data to hash).
     ///
     /// # Integrity contract (ZC writes vs USER_COPY)
     ///
-    /// `pwrite_and_commit` (the USER_COPY path) records a per-page CRC32C
+    /// `write` (the USER_COPY path) records a per-page CRC32C
     /// from the guest's write buffer at the moment of pwrite, via
     /// `write_cache/inner.rs::capture_page_crcs`. The flush path
     /// (`write_cache/flush.rs::flush_block`, the `stored_crc == 0` branch
@@ -2534,6 +2466,49 @@ pub(crate) mod tests {
         let got = handler.read(0, 4096).await.unwrap();
         assert!(got[..2048].iter().chain(&got[2560..]).all(|&b| b == 0xAA), "the rest of the block is lost");
         assert!(got[2048..2560].iter().all(|&b| b == 0));
+    }
+
+    /// A flush evicts the zero-copy write's first block between the fill and the commit: the write is refused and filled again, and its
+    /// commit keeps the rest of the block. (`zc_prepare_write` pins its range; this is the eviction that beats the pin.)
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test]
+    async fn a_zero_copy_write_over_a_block_evicted_under_it_refills_it() {
+        let (handler, cache, content_store, pack_index_cache, volume_manifest, _t) = cold_blocks().await;
+        let mut sibling = cache.claim_set();
+        assert!(sibling.claim(1), "block 1 is claimable");
+        let mut first = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.pre_write(2048, 4096, false, Instant::now()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!first.is_finished(), "block 1 is held");
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert!(!cache.is_block_present(0), "the flush evicted block 0, which the fill had landed");
+        drop(sibling);
+        let mut claims = (&mut first).await.unwrap().unwrap();
+        // The rest of `zc_prepare_write` and the kernel's `WRITE_FIXED`, by hand: promote under the gate, land, commit.
+        for attempt in 0.. {
+            assert!(attempt < 3, "still refused");
+            let gate = handler.zc_inflight_enter();
+            match handler.zc_promote_for_write_with(&gate, 2048, 4096) {
+                Ok(promoted) => {
+                    cache.inner().pwrite_data_file(&[0xEE; 4096], 2048).unwrap();
+                    handler.commit_after_zc_write_with(&gate, promoted.kernel_landed(), 2048, 4096, false).unwrap();
+                    break;
+                }
+                Err(CommandError::BlockEvicted) => {
+                    drop(gate);
+                    drop(claims);
+                    claims = handler.pre_write(2048, 4096, false, Instant::now()).await.unwrap();
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        claims.settle(0);
+        let got = handler.read(0, 2 * 4096).await.unwrap();
+        let mut want = [0xAAu8; 2 * 4096];
+        want[2048..2048 + 4096].fill(0xEE);
+        assert!(got.as_ref() == want, "{} bytes differ, first at {:?}", got.iter().zip(want).filter(|(a, b)| *a != b).count(), got.iter().zip(want).position(|(a, b)| *a != b));
     }
 
     /// A flush evicts the zero's first block while it waits on its second: the zero refills the first before it lands.

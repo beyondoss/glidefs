@@ -234,7 +234,7 @@ async fn test_concurrent_flushes_share_syncs_and_a_failed_one_acknowledges_nobod
 }
 
 /// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
-/// others refuse (NEW-7: `write_materialized`, `zero_range`, `pwrite_and_commit` and the zero-copy commit had no fence check).
+/// others refuse (NEW-7: `write_materialized`, `zero_range` and the zero-copy commit had no fence check).
 #[tokio::test]
 async fn test_every_cache_write_path_refuses_when_fenced() {
     let dir = TempDir::new().unwrap();
@@ -252,7 +252,6 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
         let df = cache.inner.data_file.read();
         assert!(fenced(cache.commit_after_zc_write_with(&df, cache.zc_promote_for_write_with(&df, 0, 4096).unwrap().kernel_landed(), 0, 4096)));
         drop(df);
-        assert!(fenced(cache.pwrite_and_commit(0, b"x")));
     }
     assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
 }
@@ -3026,7 +3025,7 @@ async fn test_bottomless_flush_failure_recovery() {
 /// Prove: ublk two-phase write race causes data corruption.
 ///
 /// When a flush completes (SYNCING→NOT_PRESENT + flushing_file.take())
-/// between pre_write and pwrite_and_commit, promote_syncing_blocks
+/// between the fill and the data landing, promote_syncing_blocks
 /// silently skips the NOT_PRESENT block. A sub-block pwrite then lands
 /// in a sparse active file, leaving the non-written portion as zeros.
 ///
@@ -3096,7 +3095,7 @@ async fn test_promote_syncing_blocks_silent_skip_when_ff_none() {
         "without the fix: non-written portion is zeros (original 0xAA data lost)"
     );
 
-    // === Part 2: With require_promotion (ublk pwrite_and_commit safety net) ===
+    // === Part 2: With require_promotion (the sub-block safety net) ===
     // promote_syncing_blocks with require_promotion=true returns BlockEvicted,
     // preventing the corrupt pwrite from happening.
     //

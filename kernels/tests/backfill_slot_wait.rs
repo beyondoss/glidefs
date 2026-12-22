@@ -1,7 +1,7 @@
 //! `backfill_kernel::slot_wait`: a refused zero-copy promote looks again only when no block of its range has its promote slot held, and a held
 //! slot is waited on only until the deadline. Red under `mut_zc3_slot_wait_proceeds` and `mut_zc4_slot_wait_ignores_deadline`.
 
-use glidefs_kernels::backfill_kernel::{fill_verdict, slot_wait, Fill, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D};
+use glidefs_kernels::backfill_kernel::{covers_whole, fill_verdict, slot_wait, Fill, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D};
 use glidefs_kernels::flush_kernel::Phase;
 
 #[test]
@@ -31,4 +31,14 @@ fn no_write_goes_on_over_a_block_that_does_not_hold_its_bytes() {
     }
     assert_eq!(fill_verdict(Phase::Clean, false), Fill::Wait);
     assert_eq!(fill_verdict(Phase::Clean, true), Fill::Ready);
+}
+
+/// Only a block a write brings whole may be made CLEAN with nothing in it. Red under `mut_fill2_part_is_whole`.
+#[test]
+fn only_a_block_the_write_brings_whole_needs_no_fill() {
+    assert!(covers_whole(4096, 4096, 4096, 4096));
+    assert!(covers_whole(0, 3 * 4096, 4096, 4096));
+    assert!(!covers_whole(4096, 4095, 4096, 4096));
+    assert!(!covers_whole(4097, 8192, 4096, 4096));
+    assert!(!covers_whole(2048, 4096, 0, 4096));
 }

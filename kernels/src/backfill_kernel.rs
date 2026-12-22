@@ -10,7 +10,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv12_today` (a pack that names the block counts as lacking it
 //! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out), `mut_zc6_clean_wait_proceeds_at_deadline` (it goes on past a CLEAN block at the deadline), `mut_fill1_unfilled_lands` ([`fill_verdict`]
-//! lets a writer go on over another writer's unfilled `CLEAN` block; `kernels/tests/backfill_slot_wait.rs`).
+//! lets a writer go on over another writer's unfilled `CLEAN` block), `mut_fill2_part_is_whole` ([`covers_whole`] takes a part-covered block for a whole one; `kernels/tests/backfill_slot_wait.rs`).
 
 #[cfg(verus_only)]
 use crate::read_locate::{cold_location_spec, Cold};
@@ -367,6 +367,33 @@ pub fn fill_verdict(st: Phase, mine: bool) -> (r: Fill)
         #[cfg(feature = "mut_fill1_unfilled_lands")]
         Phase::Clean => Fill::Ready,
         Phase::NotPresent => Fill::Claim,
+    }
+}
+
+// ---- which blocks a write brings whole ----
+
+pub open spec fn whole_spec(offset: u64, len: u64, block_start: u64, block_size: u64) -> bool {
+    offset <= block_start && offset + len >= block_start + block_size
+}
+
+/// Whether the write of `len` bytes at `offset` brings every byte of the block at `block_start`. Only such a block may be made `CLEAN` with
+/// nothing filled into it (the fill's claim, the write path's full-block claim, `WriteCache::pre_write`'s claim): a part-written one keeps
+/// bytes the write does not bring.
+pub fn covers_whole(offset: u64, len: u64, block_start: u64, block_size: u64) -> (r: bool)
+    requires
+        offset + len <= u64::MAX,
+        block_start + block_size <= u64::MAX,
+    ensures
+        r == whole_spec(offset, len, block_start, block_size),
+{
+    #[cfg(not(feature = "mut_fill2_part_is_whole"))]
+    {
+        offset <= block_start && offset + len >= block_start + block_size
+    }
+    // Mutation: any block the write touches is taken for one it brings whole.
+    #[cfg(feature = "mut_fill2_part_is_whole")]
+    {
+        offset < block_start + block_size && offset + len > block_start
     }
 }
 
