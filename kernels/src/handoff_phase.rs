@@ -326,6 +326,8 @@ pub proof fn thm_no_write_is_admitted_after_the_writes_ended(g: Gate, ops: Seq<G
     ensures
         writes_ended_spec(run_ops(g, ops)),
         enter_spec(run_ops(g, ops)) is None,
+        g.inflight == 0,
+        run_ops(g, ops).inflight == 0,
     decreases ops.len(),
 {
     if ops.len() > 0 {
