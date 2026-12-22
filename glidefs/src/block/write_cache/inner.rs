@@ -843,6 +843,8 @@ pub(crate) struct CacheInner {
     /// stops. Self-contained so the cache fences itself without reaching for the
     /// handler/router.
     pub(crate) fenced: AtomicBool,
+    /// This cache's unpublished blocks were already counted as dropped (`ExportRouter::report_stranded`).
+    pub(crate) stranded_counted: AtomicBool,
 
     /// The flush gate (`handoff::gate`, the proven `handoff_phase` kernel): every path that PUTs to the store (`flush_dirty_inner`, the snapshot
     /// and drain passes, `sync_manifest`, the attach stamp) holds a guard from it. The predecessor freezes it when a handoff starts and cuts it
