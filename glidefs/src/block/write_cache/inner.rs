@@ -4,6 +4,7 @@
 // GlideFS runs on. Scoped to this one lint so `cast_possible_wrap` /
 // `cast_sign_loss` stay active and catch genuinely new sign/wrap mistakes.
 #![allow(clippy::cast_possible_truncation)]
+use crate::block::local_sync::{LocalSync, SyncOf};
 use parking_lot::Mutex;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as IoWrite};
@@ -90,10 +91,10 @@ mod sync_file {
             self.file.write_all_at(buf, offset)
         }
 
-        /// Sync all data and metadata to disk.
+        /// Sync all data and metadata to disk, through the cache's one door (`LocalSync`).
         #[inline]
-        pub fn sync_all(&self) -> std::io::Result<()> {
-            self.file.sync_all()
+        pub fn sync_all(&self, door: &crate::block::local_sync::LocalSync, of: crate::block::local_sync::SyncOf) -> std::io::Result<()> {
+            door.sync(of, || self.file.sync_all())
         }
 
         /// Get the raw file descriptor (for fallocate, etc).
@@ -543,6 +544,9 @@ impl PromoteClaimBitmap {
 pub(crate) const DEFAULT_READAHEAD_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 
 pub(crate) struct CacheInner {
+    /// Every sync of the data file, the rotated file and the WAL, and the latch a failed one sets.
+    pub(super) local_sync: LocalSync,
+
     /// Configuration
     pub(super) config: WriteCacheConfig,
 
@@ -1028,9 +1032,10 @@ pub(super) fn finish_copy_back(
     data_file: &SyncFile,
     dir: &std::path::Path,
     flushing_path: &std::path::Path,
+    door: &LocalSync,
 ) -> std::io::Result<()> {
     if plan.sync_data_before_unlink() {
-        data_file.sync_all()?;
+        data_file.sync_all(door, SyncOf::Data)?;
     }
     if plan.sync_dir_before_unlink() {
         File::open(dir)?.sync_all()?;
@@ -1465,7 +1470,7 @@ impl CacheInner {
     /// `fsync` the active file, then record the copies it covers (`copied_epoch` read before the sync: a copy landing during it is not claimed).
     pub(super) fn sync_data(&self) -> std::io::Result<()> {
         let copied = self.copied_epoch.load(Ordering::Acquire);
-        self.data_file.read().sync_all()?;
+        self.data_file.read().sync_all(&self.local_sync, SyncOf::Data)?;
         self.synced_epoch.fetch_max(copied, Ordering::AcqRel);
         Ok(())
     }
@@ -1868,11 +1873,11 @@ impl CacheInner {
         let rotated = self.flushing_file.lock().clone();
         let plan = glidefs_kernels::durability::checkpoint_data_plan(rotated.is_some(), self.rotated_synced.load(Ordering::Acquire));
         if plan.active {
-            df.sync_all()?;
+            df.sync_all(&self.local_sync, SyncOf::Data)?;
         }
         if plan.rotated {
             if let Some(rotated) = &rotated {
-                rotated.sync_all()?;
+                rotated.sync_all(&self.local_sync, SyncOf::Rotated)?;
                 self.rotated_synced.store(true, Ordering::Release);
             }
         }

@@ -438,7 +438,12 @@ impl Ctx {
             Policy::Random { .. } => 0,
             Policy::Pct(p) => p.priority(&mut s.rng),
         };
-        s.threads.push(Thread::new(proc, name, priority, Wait::Exited));
+        let mut thread = Thread::new(proc, name, priority, Wait::Exited);
+        // Not passed over yet: it has only just come to be.
+        if let Policy::Pct(p) = &s.policy {
+            thread.ran = p.steps;
+        }
+        s.threads.push(thread);
         s.threads.len() - 1
     }
 
@@ -500,10 +505,22 @@ fn take(baton: &AtomicU32) {
             raw::yield_cpu();
         }
     }
-    HOLDER.store(raw::tid(), Ordering::Relaxed);
+    HOLDER.store(my_tid(), Ordering::Relaxed);
+}
+
+/// This thread's kernel id, asked once: the baton changes hands too often for a syscall each time.
+fn my_tid() -> i64 {
+    thread_local! {
+        static TID: Cell<i64> = const { Cell::new(0) };
+    }
+    if TID.get() == 0 {
+        TID.set(raw::tid());
+    }
+    TID.get()
 }
 
 /// A new thread's first act: become simulated thread `me` and wait for the baton. `baton` is read by the creator, before the thread runs.
+/// It does not spin before sleeping on it: that halves a switch on an idle machine and doubles it on a loaded one, and stories run one per core.
 pub fn newborn(me: usize, baton: &'static AtomicU32) {
     take(baton);
     ME.set(me);
@@ -528,7 +545,7 @@ pub fn dying() {
     c.wake(Wait::Join(me), usize::MAX);
     let next = sim().pick();
     let s = sim();
-    s.leaving = Some(raw::tid());
+    s.leaving = Some(my_tid());
     s.trace(next, format_args!("run"));
     let baton = s.threads[next].baton;
     ME.set(NONE);

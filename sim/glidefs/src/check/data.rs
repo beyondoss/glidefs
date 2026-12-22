@@ -8,7 +8,7 @@
 //! * `Down` precedes everything of the node's next boot, and says `Nothing` when that boot's disk is empty.
 use super::content::{Content, Time};
 use super::copies::Cut;
-use super::ownership::{Disk, Mark, Owner, Served};
+use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
 use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
@@ -55,9 +55,10 @@ impl Volume {
     }
 }
 
+/// `reign`: [`Owner::reign`] when it was sent.
 enum Call {
-    Io { vol: Vol, on: Boot, io: Io, at: Time },
-    Control { vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, before: Mark },
+    Io { vol: Vol, on: Boot, io: Io, at: Time, reign: u32 },
+    Control { vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32 },
 }
 
 #[derive(Default)]
@@ -68,8 +69,10 @@ pub struct Data {
     /// When each step first asked each kind of thing: a retry's answer may be the first try's work.
     first: Vec<(StepId, Request, Time)>,
     bases: BTreeMap<u8, Rc<Cut>>,
-    /// Every write sent, for what a foreign value was.
-    written: BTreeMap<StepId, (Vol, Time)>,
+    /// The writes sent of each value (several, with [`crate::plan::Fill::Like`]): where and when.
+    written: BTreeMap<Page, Vec<(Vol, Time)>>,
+    /// The steps of a replaced holder: the caller never learns what they cut.
+    stale: BTreeSet<StepId>,
     epochs: BTreeMap<NodeId, u32>,
 }
 
@@ -88,10 +91,15 @@ impl Rule for Data {
             What::Io { step, vol, on, io } => self.io(*step, *vol, *on, *io),
             What::Control { step, call, vol, on, op, request, token } => self.control((*step, *call), *vol, *on, *op, *request, *token),
             What::Answer { step, call, answer } => match self.calls.remove(&(*step, *call)) {
-                Some(Call::Io { vol, on, io, at }) => self.io_answered(*step, vol, on, io, at, answer)?,
-                Some(Call::Control { vol, on, op, request, token, at, before }) => self.control_answered(*step, vol, on, op, request, token, at, before, answer)?,
+                Some(Call::Io { vol, on, io, at, reign }) => self.io_answered(*step, vol, on, io, at, reign, answer)?,
+                Some(Call::Control { vol, on, op, request, token, at, reign }) => {
+                    self.control_answered((*step, *call), vol, on, op, request, token, at, reign, answer)?
+                }
                 None => {}
             },
+            What::Stale { step } => {
+                self.stale.insert(*step);
+            }
             What::Down { boot, disk } => self.down(*boot, *disk),
             _ => {}
         }
@@ -106,51 +114,62 @@ impl Data {
 
     fn io(&mut self, step: StepId, vol: Vol, on: Boot, io: Io) {
         let (now, disk) = (self.now, self.disk(on.node));
-        self.calls.insert((step, 0), Call::Io { vol, on, io, at: now });
+        let reign = self.volumes.get(&vol).map_or(0, |v| v.owner.reign);
+        self.calls.insert((step, 0), Call::Io { vol, on, io, at: now, reign });
         let (page, pages, value) = match io {
             Io::Write { page, pages, fill, .. } => (page, pages, holds(step, fill)),
             Io::Zero { page, pages, .. } => (page, pages, Page::Zero),
             _ => return,
         };
-        self.written.insert(step, (vol, now));
+        self.written.entry(value).or_default().push((vol, now));
         let Some(v) = self.volumes.get_mut(&vol) else { return };
         // A write to a superseded holder sent after the newer attach is in no later owner's page.
-        if v.owner.holds(on.node) || v.owner.may_serve(disk) {
+        if v.owner.holds(on.node) || v.owner.mark.may_be(Some(disk)) {
             (page..page + pages).for_each(|p| v.page(p).write(step, value, now));
         }
     }
 
-    fn io_answered(&mut self, step: StepId, vol: Vol, on: Boot, io: Io, at: Time, answer: &Answer) -> Result<(), Violation> {
+    #[allow(clippy::too_many_arguments)]
+    fn io_answered(&mut self, step: StepId, vol: Vol, on: Boot, io: Io, at: Time, mut reign: u32, answer: &Answer) -> Result<(), Violation> {
         let (now, disk) = (self.now, self.disk(on.node));
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         let ok = matches!(answer, Answer::Ok | Answer::Pages(_));
         // An answered request proves that the node serves the volume, whatever became of the attach that made it do so.
-        if ok && v.owner.holder != Some(disk) && v.owner.may_serve(disk) {
-            let before = v.owner.mark.clone();
-            if let Ok(served) = v.owner.attached(disk, Token::default(), &before, now) {
-                v.serve(served, now);
+        if ok && v.owner.holder != Some(disk) {
+            let before = v.owner.reign;
+            let served = v.owner.proved(disk);
+            v.serve(served, now);
+            if v.owner.reign != before {
+                reign = v.owner.reign;
             }
         }
         if ok && v.owner.holds(on.node) && v.owner.holder != Some(disk) {
             return Err(broken("ownership", "served_a_lost_cache", format!("step {step}: node {} lost its disk and still serves volume {vol}; {}", on.node, story(v))));
         }
+        // What served it then serves the volume now: only then does the answer say anything of what the volume holds.
+        let here = v.owner.holds(on.node) && v.owner.reign == reign;
         match (io, answer) {
             (Io::Write { page, pages, fua, .. }, _) if *answer != Answer::TimedOut => {
+                // A write whose holder was replaced before it answered may be in the store, or only in a cache nobody will read.
+                let performed = ok && v.owner.reign == reign;
                 for p in page..page + pages {
-                    v.page(p).answered(step, ok, now);
+                    v.page(p).answered(step, performed, now);
                 }
                 if ok {
                     v.owner.wrote(on, at, now);
                     // A FUA write is a flush: it covers every write answered before it, and itself.
-                    if fua && v.owner.holds(on.node) {
+                    if fua && here {
                         v.cover(at, false);
                         (page..page + pages).for_each(|p| v.page(p).fua(step, at));
                     }
                 }
             }
-            (Io::Zero { page, pages, .. }, _) if *answer != Answer::TimedOut => (page..page + pages).for_each(|p| v.page(p).answered(step, ok, now)),
-            (Io::Flush, Answer::Ok) if v.owner.holds(on.node) => v.cover(at, false),
-            (Io::Read { page, .. }, Answer::Pages(got)) if v.owner.holds(on.node) => {
+            (Io::Zero { page, pages, .. }, _) if *answer != Answer::TimedOut => {
+                let ok = ok && v.owner.reign == reign;
+                (page..page + pages).for_each(|p| v.page(p).answered(step, ok, now));
+            }
+            (Io::Flush, Answer::Ok) if here => v.cover(at, false),
+            (Io::Read { page, .. }, Answer::Pages(got)) if here => {
                 for (p, got) in (page..).zip(got) {
                     self.read(step, vol, p, *got, at)?;
                 }
@@ -178,22 +197,24 @@ impl Data {
             }
             Ok(false) => Ok(()),
             Err(bad) => {
+                let writes = self.written.get(&got).map_or(&[][..], Vec::as_slice);
                 let text = || {
                     let found = match got {
-                        Page::Written(s) => match self.written.get(&s) {
-                            Some((of, _)) => format!("the write of step {s} to volume {of}"),
-                            None => format!("a write of step {s}, never sent"),
-                        },
-                        other => format!("{other:?}"),
+                        Page::Written(s) if !writes.is_empty() => {
+                            let to: BTreeSet<Vol> = writes.iter().map(|w| w.0).collect();
+                            format!("the bytes of step {s}, written to volumes {to:?}")
+                        }
+                        other => format!("{other:?}, never written"),
                     };
                     format!("step {step} read page {page} of volume {vol} and found {found}; it could hold {:?}; {}", bad.could, story(&self.volumes[&vol]))
                 };
                 // Of a fork: what it was not forked with, and did not write itself, is a fault of the copy.
                 if let (Some(origin), Some(cell)) = (origin, cell) {
                     let cell = cell.borrow();
-                    let own = matches!(got, Page::Written(s) if self.written.get(&s).is_some_and(|(of, _)| *of == vol));
+                    let own = writes.iter().any(|(of, _)| *of == vol);
                     if !own && got != Page::Garbage && !cell.values.contains(&got) {
-                        let late = matches!(got, Page::Written(s) if self.written.get(&s).is_some_and(|(_, at)| *at > origin.answered));
+                        // Equal bytes may have been written anywhere: what counts is whether the copy's source held them before the cut.
+                        let late = matches!(got, Page::Written(_)) && !writes.iter().any(|(of, at)| origin.descends(*of) && *at <= origin.answered);
                         let kind = if cell.cut.contains(&got) || late { "copy_changed" } else { "copy_missed_write" };
                         return Err(broken("copies", kind, text()));
                     }
@@ -213,7 +234,7 @@ impl Data {
             }
         };
         if request == Request::Create {
-            let v = self.volumes.entry(vol).or_insert_with(|| Volume { owner: Owner::new(), ..Volume::default() });
+            let v = self.volumes.entry(vol).or_default();
             if let Control::Fork { from, .. } = op
                 && v.owner.holder.is_none()
             {
@@ -227,24 +248,24 @@ impl Data {
             self.bases.entry(base).or_insert_with(|| Rc::clone(&copy.1));
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return };
-        let before = match request {
-            // A resize drains, detaches and opens again (`block/router.rs`, `resize_export`): one that fails may have cleared the mark.
-            Request::Attach if matches!(op, Control::Resize { .. }) => {
-                let before = v.owner.attaching(disk);
-                v.owner.releasing(Some(disk));
-                before
-            }
-            Request::Create | Request::Attach => v.owner.attaching(disk),
-            Request::Detach | Request::Purge => v.owner.releasing(Some(disk)),
-            Request::Rollback => v.owner.releasing(None),
-            _ => v.owner.mark.clone(),
+        let ask = match request {
+            Request::Attach if matches!(op, Control::Resize { .. }) => Some(Ask::Resize(disk)),
+            Request::Create | Request::Attach => Some(Ask::Attach(disk)),
+            Request::Detach | Request::Purge => Some(Ask::Release(disk)),
+            Request::Rollback => Some(Ask::Rollback),
+            _ => None,
         };
-        self.calls.insert(key, Call::Control { vol, on, op, request, token, at, before });
+        if let Some(ask) = ask {
+            v.owner.mark.send(key, on.node, ask);
+        }
+        let reign = v.owner.reign;
+        self.calls.insert(key, Call::Control { vol, on, op, request, token, at, reign });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn control_answered(&mut self, step: StepId, vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, before: Mark, answer: &Answer) -> Result<(), Violation> {
+    fn control_answered(&mut self, key: Key, vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32, answer: &Answer) -> Result<(), Violation> {
         let (now, disk) = (self.now, self.disk(on.node));
+        let step = key.0;
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
         if !matches!(answer, Answer::Ok | Answer::Snapshot(_)) {
@@ -256,19 +277,26 @@ impl Data {
                 }
             }
             match answer {
-                Answer::Refused { code, .. } if code == "cache_lost" => v.owner.refused_lost(disk, before),
-                Answer::Refused { status, .. } if *status < 500 => v.owner.mark = before,
-                _ => {}
-            }
+                Answer::Refused { code, .. } if code == "cache_lost" => v.owner.mark.answer(key, |ran| ran == Some(Ran::Lost)),
+                Answer::Refused { status, .. } if *status < 500 => v.owner.mark.answer(key, |ran| matches!(ran, None | Some(Ran::Lost))),
+                _ => v.owner.mark.answer(key, |_| true),
+            };
             return Ok(());
         }
-        if matches!(request, Request::Detach | Request::Drain | Request::Snapshot) && v.owner.published_stale(on, at) {
+        let publishes = matches!(request, Request::Detach | Request::Drain | Request::Snapshot | Request::Tag);
+        if publishes && v.owner.published_stale(on, at) {
             let text = format!("step {step}: node {} answered {request:?} of volume {vol} Ok, owing a write acknowledged after it was superseded; {}", on.node, story(v));
             return Err(broken("ownership", "old_owner_published", text));
         }
+        // A cut and a tag write the head even with nothing dirty (`write_cache/flush.rs`, `commit_cut`; `block/router.rs`, `tag_export`).
+        if matches!(request, Request::Snapshot | Request::Tag) && v.owner.replaced(on.node, at) {
+            let text = format!("step {step}: node {} answered {request:?} of volume {vol} Ok after a newer owner had attached; {}", on.node, story(v));
+            return Err(broken("ownership", "old_owner_published", text));
+        }
+        let here = v.owner.holds(on.node) && v.owner.reign == reign;
         match request {
             Request::Create | Request::Attach => {
-                let Ok(served) = v.owner.attached(disk, token, &before, now) else {
+                let Ok(served) = v.owner.attached(key, disk, token, now) else {
                     let text = format!("step {step}: volume {vol} was opened on node {} while its writer's cache was elsewhere or lost; {}", on.node, story(v));
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
@@ -280,23 +308,24 @@ impl Data {
             }
             Request::Detach => {
                 // The handler is closed before the last drain, so every write answered before this answer is published.
-                if v.owner.detached(disk, &before) {
+                if v.owner.detached(key, disk) && v.owner.reign == reign {
                     v.cover(now, true);
                 }
             }
-            Request::Drain if v.owner.holds(on.node) => v.cover(at, true),
+            Request::Drain if here => v.cover(at, true),
             Request::Snapshot => {
-                if v.owner.holds(on.node) {
+                if here {
                     v.cover(at, true);
                 }
                 if let (Control::Snapshot, Answer::Snapshot(seq)) = (op, answer)
+                    && !self.stale.contains(&step)
                     && !v.snapshots.iter().any(|(s, _)| s == seq)
                 {
-                    let copy = Cut::of(&v.pages, v.origin.as_ref(), at, now);
+                    let copy = Cut::of(vol, &v.pages, v.origin.as_ref(), at, now);
                     v.snapshots.push((*seq, copy));
                 }
             }
-            Request::Rollback => v.owner.rolled_back(),
+            Request::Rollback => v.owner.rolled_back(key),
             Request::Purge => drop(self.volumes.remove(&vol)),
             _ => {}
         }
@@ -311,7 +340,7 @@ impl Data {
                 let v = self.volumes.get_mut(&of).expect("a fork's source exists");
                 // A fork of a live volume is a snapshot of it, which publishes it.
                 v.cover(sent, true);
-                Cut::of(&v.pages, v.origin.as_ref(), sent, now)
+                Cut::of(of, &v.pages, v.origin.as_ref(), sent, now)
             }
             Source::Snapshot(of, nth) => Rc::clone(&self.volumes[&of].snapshots[usize::from(nth)].1),
             Source::Base(base) => Rc::clone(&self.bases[&base]),
@@ -321,6 +350,7 @@ impl Data {
     fn down(&mut self, boot: Boot, left: DiskLeft) {
         let (now, disk) = (self.now, self.disk(boot.node));
         for v in self.volumes.values_mut() {
+            v.owner.mark.ended(boot.node);
             if v.owner.holder == Some(disk) {
                 v.story.push(format!("{boot:?} died, leaving {left:?}"));
                 if left != DiskLeft::Nothing {

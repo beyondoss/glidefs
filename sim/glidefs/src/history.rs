@@ -36,6 +36,8 @@ pub enum What {
     Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, request: Request, token: Token },
     /// The answer to the call. A call with none was cut off: its node died, and it may or may not have happened.
     Answer { step: StepId, call: u32, answer: Answer },
+    /// What follows of this step is a replaced holder's doing ([`crate::plan::Act::Stale`]): the caller does not learn how it ends.
+    Stale { step: StepId },
     /// The step's target did not exist.
     Skipped { step: StepId },
     /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.
