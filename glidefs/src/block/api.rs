@@ -2783,8 +2783,7 @@ mod tests {
         let q = attach_q(&node_a, "vol1", "vol1").await;
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         // Node A is lost to the control plane: its cache is written off (`rollback`), and node B attaches.
-        let rolled = request(&node_b, Method::POST, "/api/exports/vol1/rollback", None).await;
-        assert!(rolled.status().is_success(), "{}", rolled.status());
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
         let taken = request_raw(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 2}"#)).await;
         assert!(taken.status().is_success(), "{}", taken.status());
         let key = object_store::path::Path::from(format!("test/exports/vol1/{}", crate::head::key_of("vol1")));
