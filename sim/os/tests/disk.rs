@@ -682,8 +682,11 @@ fn production_wal() -> String {
 fn unseen_change() -> String {
     let (dir, disk) = disk();
     let f = durable(&dir.path().join("f"), b"seen");
-    // SAFETY: an open descriptor and a live buffer. `syscall(2)` passes the disk by.
-    unsafe { libc::syscall(libc::SYS_pwrite64, f.as_raw_fd(), b"hide".as_ptr(), 4, 0) };
+    // SAFETY: `pwrite64` of a live buffer to an open descriptor, by the instruction itself: libc's doors, `syscall(2)` among them, are all watched.
+    unsafe {
+        std::arch::asm!("syscall", inlateout("rax") libc::SYS_pwrite64 => _, in("rdi") f.as_raw_fd(), in("rsi") b"hide".as_ptr(), in("rdx") 4,
+                        in("r10") 0, lateout("rcx") _, lateout("r11") _);
+    }
     disk.power_loss();
     String::new()
 }
