@@ -1,14 +1,14 @@
 //! The world a plan runs in: nodes, their disks, the cloud and the control plane. It does what the plan says and writes down what happened.
 mod chaos;
 mod cloud;
+mod control;
 mod lanes;
 mod node;
 
-use crate::history::{Answer, History, PAGE, Request, Token, What};
-use crate::plan::{Act, Control, Io, Plan, RECOVERY, Step, StepId, VOLUME_PAGES, Vol};
+use crate::history::{Answer, History, PAGE, What};
+use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,6 +27,7 @@ pub struct World {
     lines: Vec<Line>,
     /// The threads that end the faults still running.
     healers: Mutex<Vec<JoinHandle<()>>>,
+    control: control::Control,
 }
 
 struct Line {
@@ -37,46 +38,46 @@ struct Line {
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
-    // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born to
-    // one node would die with it under every other.
-    rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
-    let cloud = Cloud::new(plan.seed);
-    let history = Arc::new(History::default());
-    let dir = std::env::temp_dir().join("nodes");
-    let lines: Vec<_> = (0..=plan.nodes).map(|n| Line { link: cloud.link(n), newest: AtomicU32::new(0) }).collect();
-    let nodes: Vec<_> = (0..plan.nodes)
-        .map(|n| Node::new(n, dir.join(format!("node{n}")), lines[usize::from(n)].link.clone(), Arc::clone(&history)))
-        .collect();
-    for n in &nodes {
-        n.start();
-        assert!(n.wait_up(DEADLINE), "a healthy node starts");
-    }
-    let world = Arc::new(World { history, nodes, lines, healers: Mutex::default() });
+    let (world, cloud) = World::start(plan.seed, plan.nodes);
+    let world = Arc::new(world);
     lanes::run(&world, &plan.steps);
     world.settle(&cloud, plan);
     world.history.events()
 }
 
 impl World {
+    /// Nodes that are up, one cloud between them and a caller that knows of no volume. Once per simulation.
+    fn start(seed: u64, nodes: NodeId) -> (World, Cloud) {
+        // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
+        // to one node would die with it under every other.
+        rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
+        let cloud = Cloud::new(seed);
+        let history = Arc::new(History::default());
+        let dir = std::env::temp_dir().join("nodes");
+        let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: AtomicU32::new(0) }).collect();
+        let nodes: Vec<_> = (0..nodes)
+            .map(|n| Node::new(n, dir.join(format!("node{n}")), lines[usize::from(n)].link.clone(), Arc::clone(&history)))
+            .collect();
+        for n in &nodes {
+            n.start();
+            assert!(n.wait_up(DEADLINE), "a healthy node starts");
+        }
+        (World { history, nodes, lines, healers: Mutex::default(), control: control::Control::new() }, cloud)
+    }
+
+    fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(usize::from(id)).map(|n| &**n)
+    }
+
     fn step(self: &Arc<Self>, s: &Step) {
         match &s.act {
-            Act::Guest(vol, io) => self.guest(&self.nodes[0], s.id, *vol, *io),
+            Act::Guest(vol, io) => match self.control.attached(*vol).and_then(|id| self.node(id)) {
+                Some(node) => self.guest(node, s.id, *vol, *io),
+                None => self.history.push(What::Skipped { step: s.id }),
+            },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
             Act::Gc => self.history.push(What::NotSimulated { step: s.id }),
-            Act::Control(vol, op @ Control::Create { on }) => {
-                let Some(node) = self.nodes.get(usize::from(*on)) else { return self.history.push(What::Skipped { step: s.id }) };
-                let Some(boot) = node.boot() else { return self.history.push(What::Skipped { step: s.id }) };
-                self.history.push(What::Control { step: s.id, call: 0, vol: *vol, on: boot, op: *op, request: Request::Create, token: Token::default() });
-                let uri = format!("/api/exports/{}?intent=create&holder={on}:{}&class=instance", node::name(*vol), boot.boot);
-                let answer = match node.http(hyper::Method::PUT, uri, format!(r#"{{"size_gb":{}}}"#, f64::from(VOLUME_PAGES) * PAGE as f64 / f64::from(1 << 30)).into_bytes(), DEADLINE) {
-                    Reply::Answered(200 | 201, _) => Answer::Ok,
-                    Reply::Answered(status, body) => Answer::Refused { status, code: body },
-                    Reply::TimedOut => Answer::TimedOut,
-                    Reply::Died => return,
-                };
-                self.history.push(What::Answer { step: s.id, call: 0, answer });
-            }
-            _ => self.history.push(What::Skipped { step: s.id }),
+            Act::Control(vol, op) => self.control.step(self, s, *vol, *op),
         }
     }
 
@@ -107,7 +108,8 @@ impl World {
         std::thread::sleep(RECOVERY);
         self.history.push(What::Settled);
         let mut step = plan.steps.iter().map(|s| s.id).max().unwrap_or(0);
-        for (vol, node) in self.attached(plan) {
+        for vol in self.control.live() {
+            let Some(node) = self.control.attached(vol).and_then(|id| self.node(id)) else { continue };
             let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
             let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false };
             let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
@@ -119,14 +121,6 @@ impl World {
         }
     }
 
-    /// Where each volume is attached: the node its create named.
-    fn attached(&self, plan: &Plan) -> BTreeMap<Vol, &Node> {
-        let creates = plan.steps.iter().filter_map(|s| match s.act {
-            Act::Control(vol, Control::Create { on }) => Some((vol, &**self.nodes.get(usize::from(on))?)),
-            _ => None,
-        });
-        creates.collect()
-    }
 }
 
 /// What the final look reads of a volume of `size` pages: each range the plan wrote to it, and its last pages, which most plans leave untouched
