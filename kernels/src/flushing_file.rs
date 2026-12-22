@@ -125,6 +125,32 @@ pub fn unlink_verdict(syncing: u64, evicted: u64, checkpointed: u64, copied: u64
     }
 }
 
+#[cfg(not(feature = "mut_rotated_closed_while_kept"))]
+pub open spec fn close_rotated_spec(v: Unlink) -> bool {
+    v == Unlink::Unlink
+}
+
+/// Before the fix: the handle went with the rotation, while the file stayed for recovery.
+#[cfg(feature = "mut_rotated_closed_while_kept")]
+pub open spec fn close_rotated_spec(v: Unlink) -> bool {
+    v != Unlink::KeepStranded
+}
+
+/// Whether retiring lets go of the rotated file's handle. The row's text: the handle is let go only when the file is to be unlinked. A FLUSH
+/// syncs the rotated file through it (`durability::flush_plan`'s `rotated_exists`), and recovery copies acknowledged writes out of any file
+/// left at the path, so a kept file that had no handle would be read after a power cut without ever having been synced.
+/// Liveness partner (completeness): a file that is to be unlinked is closed.
+pub fn close_rotated(v: Unlink) -> (r: bool)
+    ensures
+        r == close_rotated_spec(v),
+        r <==> v == Unlink::Unlink,
+{
+    if cfg!(feature = "mut_rotated_closed_while_kept") {
+        return !matches!(v, Unlink::KeepStranded);
+    }
+    matches!(v, Unlink::Unlink)
+}
+
 /// F-liveness (stranded), under FA-flushing-file-readable (a readable flushing file is eventually read: each flush cycle reopens the file and
 /// retries the copy; the rank is the number of blocks SYNCING, which each successful copy lowers by one): once the stranded blocks are given back,
 /// every eviction is checkpointed and every copy synced, the file is unlinked.

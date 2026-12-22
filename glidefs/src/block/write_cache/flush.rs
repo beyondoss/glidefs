@@ -1963,6 +1963,9 @@ impl WriteCache<Active> {
             // cleanup is complete.
             self.inner.flushing_active.store(false, Ordering::Release);
             self.inner.rotation_seq.store(0, Ordering::Release);
+        }
+        // The handle is how a FLUSH reaches the file (`durability::flush_plan`): a file that stays on disk for recovery keeps it.
+        if glidefs_kernels::flushing_file::close_rotated(verdict) {
             drop(self.inner.flushing_file.lock().take());
         }
         if matches!(verdict, Unlink::Unlink) {
