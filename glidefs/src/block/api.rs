@@ -5300,6 +5300,22 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Every refusal a promote's copy verdict can give, and the status it is answered with.
+    #[test]
+    fn a_refused_promote_source_is_answered_by_its_cause() {
+        use glidefs_kernels::copy_verdict::Why;
+        for why in [Why::SourceGone, Why::SourceChanged, Why::SourceTombed, Why::HeadOfAnotherInc, Why::HeadPurging, Why::IncTombed, Why::HeadAbsent, Why::CutHeadGone, Why::CutHeadMoved] {
+            let want = match why {
+                Why::SourceGone | Why::SourceTombed | Why::HeadAbsent | Why::CutHeadGone => 404,
+                Why::HeadOfAnotherInc => 409,
+                Why::HeadPurging | Why::IncTombed => 410,
+                Why::SourceChanged | Why::CutHeadMoved => 503,
+            };
+            let got = refusal("v", crate::block::router::promote_refused(why, "v", 1, "base")).status().as_u16();
+            assert_eq!(got, want, "{why:?}");
+        }
+    }
+
     /// A read that failed in passing (a damaged reply: the object is flipped and put back) is not "no such snapshot": 503 `retry_later`, and
     /// the repeat promotes.
     #[tokio::test]

@@ -86,6 +86,8 @@ mut_head_deleted_before_inc_tomb = []
 mut_purge_absent_creates_head = []
 # The local files are discarded before the head accepts the purge: `a_discard_waits_for_the_heads_answer`, `a_refused_purge_discards_nothing`.
 mut_discard_before_accept = []
+mut_discard_anothers_files = []
+mut_purge_reaches_any_inc = []
 # A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
 mut_fast_path_with_cut_hw = []
 mut_marker_before_any_cut = []

@@ -4,7 +4,7 @@
 //! A purge names the incarnation it destroys (`expected inc`, required: CE-G) and holds a token. [`start`] gives the plan and its first request
 //! (`ReadHead`); [`step`] takes the reply ([`Obs`]) and returns the next plan and request:
 //!
-//! * Admission: no head, or a head of another incarnation, is `AlreadyGone` and writes nothing. A head already Purging (`tok == u128::MAX`,
+//! * Admission: no head is `AlreadyGone`, a head of another incarnation is `AnothersHead`, and neither writes anything. A head already Purging (`tok == u128::MAX`,
 //!   the retry handle of a crashed purge) resumes at the incarnation tomb for any token (D27: the claim was admitted and fenced every holder, so
 //!   `token >= stored` would refuse every retry, the claimed head's tok being MAX; every later write is conditioned on `(inc, ver)` or on an etag read
 //!   from an entry that names `inc`, so a stalled or redelivered purge of one incarnation touches nothing of a later one).
@@ -39,13 +39,16 @@
 //!   [`lemma_a_clean_run_completes`] (every phase advances on its ok reply: a ranking, no fairness beyond the store answering).
 //!
 //! * [`thm_local_files_go_only_after_the_head_accepted`]: an [`Accepted`] (what the performer's discard of the volume's local files takes) is had
-//!   exactly when the head has accepted the purge: it was already `Purging`, absent or of another incarnation, the claim landed, or the clean
-//!   head's delete did. A stale token, a refused or unanswered write and every other reply give none. [`accepted`] is the only constructor.
+//!   exactly when the head has accepted the purge: it was already `Purging` or absent, the claim landed, or the clean
+//!   head's delete did; over another incarnation's head only for local files that are the purged incarnation's. A stale token, a refused or unanswered write and every other reply give none. [`accepted`] is the only constructor.
+//!
+//! * [`purge_reaches`]: what an incarnation is found to be (a served export, the head admission read) is the purge's to act on only when it is
+//!   the one asked, or none was asked.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/purge_plan.rs`): `mut_discard_before_accept`,
 //! `mut_head_deleted_first`,
 //! `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`, `mut_purge_plan_ignores_inc`,
-//! `mut_ix_deleted_by_cut_hw_range`, `mut_image_delete_ignores_inc`, `mut_marker_before_any_cut`.
+//! `mut_ix_deleted_by_cut_hw_range`, `mut_image_delete_ignores_inc`, `mut_marker_before_any_cut`, `mut_discard_anothers_files`, `mut_purge_reaches_any_inc`.
 
 use vstd::prelude::*;
 
@@ -140,8 +143,10 @@ pub enum Next {
     DeleteHead { inc: u128, ver: u64 },
     /// The purge is complete.
     Done,
-    /// Nothing to purge (no head, or another incarnation's): nothing was written.
+    /// Nothing to purge (no head): nothing was written.
     AlreadyGone,
+    /// The head is another incarnation's: the one asked is gone, and nothing was written.
+    AnothersHead,
     /// The token is below the head's: nothing was written; it is admitted once the token catches up.
     Stale,
     /// An error or an unexpected reply: the attempt ends loudly (error, metric, alert) and the retry starts again.
@@ -247,7 +252,7 @@ pub open spec fn fast_ok(h: HeadRead) -> bool {
 pub open spec fn admit_spec(p: Plan, h: HeadRead) -> (Plan, Next) {
     let inc = p.req.inc;
     if h.inc != inc && !cfg!(feature = "mut_purge_plan_ignores_inc") {
-        (ended(p), Next::AlreadyGone)
+        (ended(p), Next::AnothersHead)
     } else if h.tok == PURGING {
         (Plan { phase: Phase::Tomb, ver: h.ver, indexed: h.indexed, hw: h.cut_hw, ..p }, Next::PutIncTomb { inc })
     } else if p.req.token < h.tok {
@@ -338,7 +343,7 @@ pub fn step(p: Plan, o: Obs) -> (r: (Plan, Next))
         },
         (Phase::Admit, Obs::Head(Some(h))) => {
             if h.inc != inc && !cfg!(feature = "mut_purge_plan_ignores_inc") {
-                (Plan { phase: Phase::Ended, ..p }, Next::AlreadyGone)
+                (Plan { phase: Phase::Ended, ..p }, Next::AnothersHead)
             } else if h.tok == PURGING {
                 (Plan { phase: Phase::Tomb, ver: h.ver, indexed: h.indexed, hw: h.cut_hw, ..p }, Next::PutIncTomb { inc })
             } else if p.req.token < h.tok {
@@ -483,12 +488,12 @@ pub open spec fn apply(s: Store, n: Next) -> (Store, Obs) {
             },
             None => (s, Obs::Moved),
         },
-        Next::Done | Next::AlreadyGone | Next::Stale | Next::Failed => (s, Obs::Ok),
+        Next::Done | Next::AlreadyGone | Next::AnothersHead | Next::Stale | Next::Failed => (s, Obs::Ok),
     }
 }
 
 pub open spec fn terminal(n: Next) -> bool {
-    n is Done || n is AlreadyGone || n is Stale || n is Failed
+    n is Done || n is AlreadyGone || n is AnothersHead || n is Stale || n is Failed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -887,13 +892,13 @@ pub proof fn thm_a_stalled_purge_cannot_touch_the_next_incarnation(w: World, e: 
     }
 }
 
-/// An admission for another incarnation (or none) is `AlreadyGone` and writes nothing.
+/// An admission for another incarnation is `AnothersHead` and writes nothing.
 pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(p: Plan, h: HeadRead, s: Store, inc: u128, ver: u64)
     requires
         p.phase == Phase::Admit,
         h.inc != p.req.inc,
     ensures
-        step_spec(p, Obs::Head(Some(h))).1 == Next::AlreadyGone,
+        step_spec(p, Obs::Head(Some(h))).1 == Next::AnothersHead,
         s.head is Some && s.head->0.inc != inc ==> apply(s, Next::Claim { inc, ver }).0.head == s.head && apply(
             s,
             Next::DeleteHead { inc, ver },
@@ -958,9 +963,11 @@ pub struct Accepted {
     seal: (),
 }
 
-/// Whether the plan asks for `next` only once the head has accepted the purge: everything past the claim or the fast delete.
-pub open spec fn accepts_spec(next: Next) -> bool {
+/// Whether the local files go: the plan asks for `next` only once the head has accepted the purge (everything past the claim or the fast
+/// delete), and over another incarnation's head only when the files are the purged incarnation's (`ours`), never the successor's.
+pub open spec fn accepts_spec(next: Next, ours: bool) -> bool {
     match next {
+        Next::AnothersHead => ours || cfg!(feature = "mut_discard_anothers_files"),
         Next::PutIncTomb { .. } | Next::DeleteIx { .. } | Next::DeleteIxRange { .. } | Next::DeleteSo { .. } | Next::ReadImage
         | Next::DeleteImageIf { .. } | Next::Done | Next::AlreadyGone => true,
         Next::Claim { .. } | Next::DeleteHead { .. } => cfg!(feature = "mut_discard_before_accept"),
@@ -968,11 +975,12 @@ pub open spec fn accepts_spec(next: Next) -> bool {
     }
 }
 
-pub fn accepted(next: &Next) -> (r: Option<Accepted>)
+pub fn accepted(next: &Next, ours: bool) -> (r: Option<Accepted>)
     ensures
-        r is Some <==> accepts_spec(*next),
+        r is Some <==> accepts_spec(*next, ours),
 {
     let yes = match next {
+        Next::AnothersHead => ours || cfg!(feature = "mut_discard_anothers_files"),
         Next::PutIncTomb { .. } | Next::DeleteIx { .. } | Next::DeleteIxRange { .. } | Next::DeleteSo { .. } | Next::ReadImage
         | Next::DeleteImageIf { .. } | Next::Done | Next::AlreadyGone => true,
         Next::Claim { .. } | Next::DeleteHead { .. } => cfg!(feature = "mut_discard_before_accept"),
@@ -982,9 +990,9 @@ pub fn accepted(next: &Next) -> (r: Option<Accepted>)
 }
 
 /// What the head has to have said, for each phase that comes before the acceptance.
-pub open spec fn head_accepted(p: Plan, o: Obs) -> bool {
+pub open spec fn head_accepted(p: Plan, o: Obs, ours: bool) -> bool {
     match p.phase {
-        Phase::Admit => o matches Obs::Head(h) && (h matches Some(r) ==> r.inc != p.req.inc || r.tok == PURGING),
+        Phase::Admit => o matches Obs::Head(h) && (h matches Some(r) ==> if r.inc != p.req.inc { ours } else { r.tok == PURGING }),
         Phase::Claim => o is Applied,
         _ => o is Ok,
     }
@@ -992,11 +1000,40 @@ pub open spec fn head_accepted(p: Plan, o: Obs) -> bool {
 
 /// Both directions: nothing is accepted that the head did not accept (safety), and everything it did accept is (the refusal's liveness partner: a
 /// landed claim or delete, an absent head, a `Purging` one, all let the discard run).
-pub proof fn thm_local_files_go_only_after_the_head_accepted(p: Plan, o: Obs)
+pub proof fn thm_local_files_go_only_after_the_head_accepted(p: Plan, o: Obs, ours: bool)
     requires
         p.phase == Phase::Admit || p.phase == Phase::Claim || p.phase == Phase::DeleteFast,
     ensures
-        accepts_spec(step_spec(p, o).1) <==> head_accepted(p, o),
+        accepts_spec(step_spec(p, o).1, ours) <==> head_accepted(p, o, ours),
+{
+}
+
+pub open spec fn reaches_spec(found: Option<u128>, asked: Option<u128>) -> bool {
+    cfg!(feature = "mut_purge_reaches_any_inc") || (found matches Some(f) ==> (asked matches Some(a) ==> f == a))
+}
+
+/// Whether a purge of the incarnation `asked` (`None`: the caller named none) may act on what was `found` under the name.
+pub fn purge_reaches(found: Option<u128>, asked: Option<u128>) -> (r: bool)
+    ensures
+        r == reaches_spec(found, asked),
+{
+    if cfg!(feature = "mut_purge_reaches_any_inc") {
+        return true;
+    }
+    match (found, asked) {
+        (Some(f), Some(a)) => f == a,
+        _ => true,
+    }
+}
+
+/// A purge of one incarnation reaches nothing of another; nothing else is refused.
+pub proof fn thm_a_purge_reaches_no_other_incarnation(found: u128, asked: u128)
+    requires
+        !cfg!(feature = "mut_purge_reaches_any_inc"),
+    ensures
+        reaches_spec(Some(found), Some(asked)) <==> found == asked,
+        reaches_spec(None, Some(asked)),
+        reaches_spec(Some(found), None),
 {
 }
 
@@ -1179,6 +1216,7 @@ pub proof fn lemma_an_admitted_head_makes_progress(req: Req, h: HeadRead, held: 
         admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::Failed,
         admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::Stale,
         admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::AlreadyGone,
+        admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::AnothersHead,
 {
 }
 
