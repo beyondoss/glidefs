@@ -636,7 +636,7 @@ impl WriteCache<Active> {
             }
             Err(crate::head::Decided::Head(crate::head::Error::Fenced { stored })) => {
                 warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
-                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                self.latch_fenced_by_newer_owner();
                 Ok(())
             }
             Err(e) => Err(e),
@@ -833,7 +833,7 @@ impl WriteCache<Active> {
             }
             // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
             return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
-                CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0 }
+                CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0, newer_owner: self.newer_owner_seen() }
             } else {
                 CacheError::NoHead
             });
@@ -940,7 +940,7 @@ impl WriteCache<Active> {
             crate::block::content_store::ContentStoreError::ManifestFenced { generation, lease_revision } => {
                 let held = *self.inner.current_generation.lock();
                 let held_lease = *self.inner.current_lease_revision.lock();
-                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                self.latch_fenced_by_newer_owner();
                 warn!(
                     export = %self.inner.export_name,
                     held,
@@ -949,7 +949,7 @@ impl WriteCache<Active> {
                     superseded_by_lease = lease_revision,
                     "manifest sync FENCED: volume taken by a newer token"
                 );
-                CacheError::Fenced { held, held_lease, superseded_by: generation, superseded_by_lease: lease_revision }
+                CacheError::Fenced { held, held_lease, superseded_by: generation, superseded_by_lease: lease_revision, newer_owner: true }
             }
             // Another writer's version stands, the manifest was purged, the backend names no version, or every rebase was refused: this writer's
             // writes can never commit (`manifest_publish::on_conflict`: Conflict, Gone; `publish_mode`: Refuse; `Failure::Raced`). Each ends the

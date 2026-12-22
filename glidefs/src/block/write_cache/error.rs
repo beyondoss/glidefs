@@ -164,8 +164,11 @@ pub enum CacheError {
     /// must stop the flush loop and tear the export down (the guest's writes
     /// since the last successful sync are dropped, which is correct: this node
     /// was partitioned and those writes were never durably committed).
+    ///
+    /// `newer_owner`: a newer token was seen. A write path latched for another reason refuses with this error too, with it unset: the API
+    /// then never says `superseded` (`manifest_publish::says_superseded`).
     #[error("fenced: volume taken by generation {superseded_by} lease {superseded_by_lease} (this writer holds generation {held} lease {held_lease})")]
-    Fenced { held: u64, held_lease: u64, superseded_by: u64, superseded_by_lease: u64 },
+    Fenced { held: u64, held_lease: u64, superseded_by: u64, superseded_by_lease: u64, newer_owner: bool },
 }
 
 impl CacheError {
