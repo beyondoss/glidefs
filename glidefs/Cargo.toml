@@ -417,6 +417,8 @@ mut_f12_today = ["glidefs-kernels/mut_f12_today"]
 mut_f14_today = ["glidefs-kernels/mut_f14_today"]
 mut_f15_today = ["glidefs-kernels/mut_f15_today"]
 mut_f16_today = ["glidefs-kernels/mut_f16_today"]
+# A FLUSH after a failed checkpoint leaves the kept rotated file unsynced: `test_flush_syncs_the_rotated_file_a_failed_checkpoint_kept` red.
+mut_rotated_closed_while_kept = ["glidefs-kernels/mut_rotated_closed_while_kept"]
 mut_f17_today = ["glidefs-kernels/mut_f17_today"]
 mut_f18_today = ["glidefs-kernels/mut_f18_today"]
 mut_f19_today = ["glidefs-kernels/mut_f19_today"]
