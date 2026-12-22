@@ -6375,11 +6375,12 @@ fn zeros(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)
 }
 
-/// Seed 1276: an unflushed write, a crash that recovery reads as "never happened", then a write to a neighbouring page of the same block.
+/// Seed 1276: an unflushed write, a power loss that recovery reads as "never happened", then a write to a neighbouring page of the same block.
 #[test]
 fn an_unflushed_write_recovery_dropped_never_comes_back() {
     let dir = TempDir::new().unwrap();
     open_slot(dir.path()).write(PAGE, &[0xAB; 4 * PAGE as usize]).unwrap();
+    power_cycle(&slot_config(dir.path()));
     let cache = open_slot(dir.path());
     assert!(cache.block_state(0).is_not_present(), "no durable record covers the write");
     cache.write(0, &[0x11; PAGE as usize]).unwrap();
