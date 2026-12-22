@@ -805,7 +805,7 @@ async fn a_rollback_gets_a_volume_out_of_the_refusal_a_torn_record_after_a_faile
 
     let boot_record = n0.dir.path().join("vol.boot");
     let mut record = std::fs::read(&boot_record).unwrap();
-    record.truncate(36);
+    record.truncate(40); // the first slot: the boot opened in, sealed
     record.extend_from_within(..); // a sync failed in the boot the cache was opened in
     std::fs::write(&boot_record, record).unwrap();
     let wal = std::fs::OpenOptions::new().append(true).open(n0.dir.path().join("vol.wal")).unwrap();
