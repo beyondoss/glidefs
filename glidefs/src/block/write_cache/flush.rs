@@ -795,7 +795,7 @@ impl WriteCache<Active> {
             }
             // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
             return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
-                CacheError::Fenced { held: *self.inner.current_generation.lock(), superseded_by: 0 }
+                CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0 }
             } else {
                 CacheError::NoHead
             });
@@ -911,7 +911,7 @@ impl WriteCache<Active> {
                     superseded_by_lease = lease_revision,
                     "manifest sync FENCED: volume taken by a newer token"
                 );
-                CacheError::Fenced { held, superseded_by: generation }
+                CacheError::Fenced { held, held_lease, superseded_by: generation, superseded_by_lease: lease_revision }
             }
             // Another writer's version stands, the manifest was purged, the backend names no version, or every rebase was refused: this writer's
             // writes can never commit (`manifest_publish::on_conflict`: Conflict, Gone; `publish_mode`: Refuse; `Failure::Raced`). Each ends the

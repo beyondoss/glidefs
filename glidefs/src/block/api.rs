@@ -30,8 +30,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-/// Stable body prefix of the 409 a drain answers when a newer fence token owns
-/// the volume. Callers match this prefix, never the free-form remainder.
+/// Stable body prefix of the 409 a drain, snapshot or close-owner answers when a newer fence token owns
+/// the volume, or it was purged. Callers match this prefix, never the free-form remainder.
 pub const SUPERSEDED_PREFIX: &str = "superseded:";
 
 /// Stable body prefix of the 404 `PUT /api/exports/{name}` answers when the manifest or the source it needs is not in the store:
@@ -474,6 +474,20 @@ fn source_error(e: RouterError) -> Response<BoxBody> {
     match e {
         RouterError::SourceNotFound(s) => error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}")),
         e @ (RouterError::BaseNotByImage(_) | RouterError::InvalidFromRef(_)) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// The answer for a drain, snapshot or close-owner that failed. A writer whose publish is abandoned (`Ending::Abandon`: a newer token owns the
+/// volume, or its manifest was purged) can never succeed here, so it is the stable `409 superseded:` its caller releases the export on; anything
+/// else may pass and is a 500.
+fn cut_error(name: &str, e: RouterError) -> Response<BoxBody> {
+    use glidefs_kernels::manifest_publish::Ending;
+    match e {
+        RouterError::Cache(e) if e.publish_ending() == Some(Ending::Abandon) => error_response(
+            StatusCode::CONFLICT,
+            &format!("{SUPERSEDED_PREFIX} volume '{name}' is owned by a newer fence token or was purged ({e})"),
+        ),
         e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -1453,17 +1467,7 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}'", name),
                 ),
-                // A newer fence token owns the volume: this export has nothing
-                // left to drain and must not write. Stable typed signal (body
-                // prefix `superseded:`) for callers that release the export
-                // without data movement; the volume's S3 state is untouched.
-                Err(RouterError::Cache(e @ CacheError::Fenced { .. })) => error_response(
-                    StatusCode::CONFLICT,
-                    &format!(
-                        "{SUPERSEDED_PREFIX} volume '{name}' is owned by a newer fence token ({e})"
-                    ),
-                ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => cut_error(name, e),
             }
         }
 
@@ -1514,7 +1518,7 @@ where
                     &format!("Invalid export name '{}'", name),
                 ),
                 Err(RouterError::Cache(e @ CacheError::OwnerClosed(_))) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => cut_error(name, e),
             }
         }
 
@@ -1531,7 +1535,7 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}' or owner '{}'", name, owner),
                 ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => cut_error(name, e),
             }
         }
 
@@ -2133,6 +2137,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_local_file_remove_failures_total Exports whose local cache, WAL or metadata file could not be removed by a failed-create unwind or a handoff forget: the file stays until the name is purged (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_local_file_remove_failures_total counter");
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
+                let _ = writeln!(output, "# HELP glidefs_store_requests_given_up_total Object store requests not answered within the bound for their size");
+                let _ = writeln!(output, "# TYPE glidefs_store_requests_given_up_total counter");
+                let _ = writeln!(output, "glidefs_store_requests_given_up_total {}", crate::block::bounded_store::given_up());
                 let _ = writeln!(output, "# HELP glidefs_superseded_dropped_blocks_total Unpublished blocks dropped with exports another node's attach superseded: they could never be published");
                 let _ = writeln!(output, "# TYPE glidefs_superseded_dropped_blocks_total counter");
                 let _ = writeln!(output, "glidefs_superseded_dropped_blocks_total {}", router.superseded_dropped_blocks());
@@ -3035,6 +3042,44 @@ mod tests {
         assert_eq!(owner_after, owner_before);
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
+    }
+
+    /// A superseded writer's snapshot and close-owner, and the drain of a volume purged under its writer, are permanent: each answers the
+    /// stable `409 superseded:`, never a 500 that reads as a failure that may pass. The message names the lease, not only the generation.
+    #[tokio::test]
+    async fn a_cut_that_can_never_succeed_answers_409_superseded() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        for vol in ["vol1", "gone"] {
+            let resp = request(&node_a, Method::PUT, &format!("/api/exports/{vol}"), Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            node_a.get_handler(vol).await.unwrap().write(0, &[0xEE; 4096], false).await.unwrap();
+        }
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
+        let q = attach_q(&node_b, "vol1", "vol1").await.replace("holder=1:1", "holder=2:1");
+        let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert!(resp.status().is_success(), "node B attaches: {}", resp.status());
+        // The head of `gone` is removed, as a purge elsewhere leaves it.
+        let heads: Vec<_> = futures::TryStreamExt::try_collect(shared.list(None)).await.unwrap();
+        for m in heads.iter().filter(|m: &&object_store::ObjectMeta| m.location.as_ref().contains("/h/") && m.location.as_ref().ends_with("/gone")) {
+            shared.delete(&m.location).await.unwrap();
+        }
+
+        let superseded = |resp: Response<BoxBody>| async move {
+            let status = resp.status();
+            let body = body_json(resp).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let error = body["error"].as_str().unwrap().to_string();
+            assert!(error.starts_with(SUPERSEDED_PREFIX), "{error}");
+            error
+        };
+        let why = superseded(request(&node_a, Method::POST, "/api/exports/vol1/snapshot", None).await).await;
+        assert!(why.contains("generation 6 lease 0"), "{why}");
+        superseded(request(&node_a, Method::POST, "/api/exports/gone/drain", None).await).await;
+        superseded(request(&node_a, Method::POST, "/api/exports/gone/snapshot", None).await).await;
     }
 
     /// T7.2 (L6): a CLEAN superseded export owes nothing, so its drain commits nothing and cannot learn it was fenced: 200, twice, writing nothing
