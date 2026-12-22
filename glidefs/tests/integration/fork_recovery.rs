@@ -77,7 +77,7 @@ fn cfg(name: &str, pool: Option<&str>, source: Option<&str>) -> ExportConfig {
     }
 }
 
-/// Power-loss copy: the cache dir exactly as the dead process left it.
+/// Crash copy: the cache dir exactly as the dead process left it.
 fn crash_copy(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();

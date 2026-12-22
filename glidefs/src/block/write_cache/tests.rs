@@ -360,11 +360,58 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
         cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
         cache.inner.wal.sync(&cache.inner.local_sync).unwrap(); // a later WAL sync makes its record durable; no marker covers it
     }
+    power_cycle(&config);
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert!(cache.block_state(0).is_dirty(), "the flushed write is replayed");
     assert!(!cache.block_state(1).is_dirty(), "a record whose data no durable marker covers marks nothing");
     assert_eq!(cache.dirty_block_count(), 1);
+}
+
+/// The next open is another boot's, as after a power loss: the `.boot` record names one that is not running.
+fn power_cycle(config: &WriteCacheConfig) {
+    std::fs::write(config.boot_path(), [b'0'; 72]).unwrap();
+}
+
+/// Red under `mut_restart_is_power_loss`: a restart in the same boot replays every record, and the next FLUSH covers them.
+#[tokio::test]
+async fn test_a_restart_in_the_same_boot_replays_every_record() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty(), "the page cache holds the unflushed write");
+    cache.flush().unwrap();
+    drop(cache);
+    power_cycle(&config);
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    assert_eq!(cache.inner.dirty_block_count.load(std::sync::atomic::Ordering::Acquire), 1, "the rewrite and the FLUSH made it durable");
+}
+
+/// Red under `mut_restart_forgets_failed_sync` and `mut_latched_open_rewrites_wal`.
+#[tokio::test]
+async fn test_a_restart_after_a_failed_sync_claims_nothing() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+        cache.flush().unwrap_err();
+    }
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        assert!(cache.local_sync_failed(), "the restart remembers the failure");
+        assert!(cache.block_state(0).is_dirty());
+        cache.flush().unwrap_err();
+    }
+    power_cycle(&config);
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    assert!(!cache.local_sync_failed());
+    assert!(!cache.block_state(0).is_dirty(), "no marker was appended over the record");
 }
 
 /// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).

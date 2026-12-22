@@ -305,6 +305,7 @@ mut_json_deleted_is_conflict	y	kernels	-
 mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_keymap_insert_drops	y	kernels	-
+mut_latched_open_rewrites_wal	y	kernels+glidefs:test_a_restart_after_a_failed_sync_claims_nothing	-
 mut_layer_blob_unfenced	-	glidefs:bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry	-
 mut_layer_marker_kept_on_error_today	-	glidefs:test_a_failed_bless_releases_its_layer_markers	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
@@ -469,7 +470,9 @@ mut_resize_raises_token	y	kernels	head_kernel
 mut_resolve_ungated	-	glidefs:a_resolve_on_a_restored_table_is_refused_with_no_write	-
 mut_restage_everything	y	glidefs:a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names	-
 mut_restage_skips_syncing	y	glidefs:a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot	-
+mut_restart_forgets_failed_sync	y	kernels+glidefs:test_a_restart_after_a_failed_sync_claims_nothing	-
 mut_restart_forgets_token	-	glidefs:test_a_restarted_writer_recovers_its_token_and_flushes	-
+mut_restart_is_power_loss	y	kernels+glidefs:test_a_restart_in_the_same_boot_replays_every_record	-
 mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
 mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
 mut_retired_dir_never_removed	y	kernels	-
