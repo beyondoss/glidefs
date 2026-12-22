@@ -47,7 +47,7 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
 
 impl World {
     /// Nodes that are up, one cloud between them and a caller that knows of no volume. Once per simulation.
-    fn start(seed: u64, nodes: NodeId) -> (World, Cloud) {
+    fn start(seed: u64, nodes: NodeId) -> (World, Arc<Cloud>) {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
