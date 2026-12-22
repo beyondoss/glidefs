@@ -615,7 +615,7 @@ impl V2Harness {
         let heads = content_store.heads().unwrap();
         let blank = volume_manifest.read().serialize().unwrap();
         match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
-            crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
+            crate::head::Created::Created(handle, _) => cache.set_head(Arc::new(handle)).await,
             _ => panic!("the harness volume already has a head"),
         }
         Self {
@@ -3966,7 +3966,7 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     let heads = content_store.heads().unwrap();
     let blank = volume_manifest.read().serialize().unwrap();
     match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
-        crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
+        crate::head::Created::Created(handle, _) => cache.set_head(Arc::new(handle)).await,
         _ => panic!("fresh volume"),
     }
     toggle.fail.store(true, Ordering::Relaxed);

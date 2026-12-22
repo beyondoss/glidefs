@@ -937,7 +937,7 @@ async fn create_or_attach_volume(
             if let Err(e) = register_result {
                 warn!(export = %name, error = %e, "device registration failed");
             }
-            attach.finish();
+            attach.kept();
             let _ = transport;
 
             tracing::info!(
@@ -987,9 +987,8 @@ fn going_live_response(name: &str) -> Response<BoxBody> {
     )
 }
 
-/// Unwind a failed attach (`unwind_failed_create`): a volume this create made (no definition before it: `defined` false) also loses the store
-/// state the create wrote, decided by `attach_kernel::unwind_purge`; a re-attach of a defined volume only leaves the map. A failed purge is
-/// counted and its durable intent stays for the sweep.
+/// Unwind a failed attach (`unwind_failed_create`): a head this create wrote is also deleted (`attach_kernel::unwind_purge`); a re-attach, and a
+/// create that adopted a head, only leave the map. A failed purge is counted and its durable intent stays for the sweep.
 async fn unwind_unsaved(router: &ExportRouter, hold: &AttachHold, transport: &str, attempt: Option<&UnsavedAttempt>) {
     if let Err(e) = router.unwind_failed_create(hold, transport, attempt).await {
         error!(export = %hold.name(), error = %e, "unwind of a failed create left its store state to the sweep");
@@ -1006,8 +1005,7 @@ struct AttachGuard {
     hold: Option<AttachHold>,
     transport: String,
     needs_device: bool,
-    /// The attempt, when the volume was new (no definition before this create): its unwind deletes what the create wrote, and its intent is
-    /// already durable, so a drop whose spawned unwind never runs leaves an intent the sweep decides.
+    /// The attempt, when this request is a create: its unwind deletes the head only if this create wrote it.
     attempt: Option<UnsavedAttempt>,
     registered: bool,
     saved: bool,
@@ -1037,6 +1035,14 @@ impl AttachGuard {
         }
     }
 
+    /// The export stays and is served.
+    fn kept(&mut self) {
+        self.finish();
+        if let Some(hold) = &self.hold {
+            self.router.end_owed_unwinds(hold.name());
+        }
+    }
+
     /// The attach ended on its own path (success, or it has unwound the export itself): nothing for the drop to do.
     fn finish(&mut self) {
         self.finished = true;
@@ -1057,6 +1063,7 @@ impl Drop for AttachGuard {
             return;
         }
         if attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering) == attach_kernel::Fate::Keep {
+            self.kept();
             return;
         }
         let Some(hold) = self.hold.take() else { return };
@@ -4147,6 +4154,11 @@ mod tests {
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
         /// GETs of any volume head (`.../h/{4 hex}/{name}`) served: a conditional purge reads the head once.
         head_gets: std::sync::atomic::AtomicU32,
+        /// The next this-many create-only PUTs of `vol1`'s head LAND and answer an error (the reply is lost).
+        lose_create_reply: std::sync::atomic::AtomicU32,
+        /// The next this-many create-only PUTs of `vol1`'s head fail without landing, and the read that would settle each fails too.
+        fail_create_puts: std::sync::atomic::AtomicU32,
+        fail_head_get: std::sync::atomic::AtomicBool,
         /// While set, no PUT answers (each signals `put_stalled` first).
         stall_puts: std::sync::atomic::AtomicBool,
         put_stalled: tokio::sync::Notify,
@@ -4162,6 +4174,9 @@ mod tests {
                 live_stalled: tokio::sync::Notify::new(),
                 fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
                 head_gets: std::sync::atomic::AtomicU32::new(0),
+                lose_create_reply: std::sync::atomic::AtomicU32::new(0),
+                fail_create_puts: std::sync::atomic::AtomicU32::new(0),
+                fail_head_get: std::sync::atomic::AtomicBool::new(false),
                 stall_puts: std::sync::atomic::AtomicBool::new(false),
                 put_stalled: tokio::sync::Notify::new(),
             }
@@ -4225,6 +4240,18 @@ mod tests {
                     source: Box::new(std::io::Error::other("503 SlowDown: the head was not made live")),
                 });
             }
+            if location.as_ref().ends_with(&crate::head::key_of("vol1")) && matches!(opts.mode, object_store::PutMode::Create) {
+                let take = |n: &std::sync::atomic::AtomicU32| n.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                let lost = |what: &'static str| object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::other(what)) };
+                if take(&self.fail_create_puts) {
+                    self.fail_head_get.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(lost("503: the create-only PUT did not land"));
+                }
+                if take(&self.lose_create_reply) {
+                    self.inner.put_opts(location, payload, opts).await?;
+                    return Err(lost("the create-only PUT landed and its reply was lost"));
+                }
+            }
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -4243,6 +4270,9 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             if !options.head && location.as_ref().contains("/h/") {
                 self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if location.as_ref().ends_with(&crate::head::key_of("vol1")) && self.fail_head_get.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::other("503: the head was not read")) });
             }
             self.inner.get_opts(location, options).await
         }
@@ -6156,6 +6186,250 @@ mod tests {
         let mut after = keys(&store).await;
         after.sort();
         assert_eq!(after, before, "the Creating head is gone");
+    }
+
+    /// The config the `PUT` handler builds for a create of `vol1` (the head records it: a repeated create adopts only the same one).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn ublk_config(router: &Arc<ExportRouter>, from: Option<&str>) -> (crate::config::ExportConfig, crate::block::registry::ResolvedSource) {
+        let from_ref = FromRef::parse(from).unwrap();
+        let src = router.resolve_source(&from_ref, None).await.unwrap();
+        let mut config = blank_config();
+        config.s3_prefix = src.pool.clone();
+        config.transport = Some("ublk".to_string());
+        config.source = from_ref.as_source();
+        (config, src)
+    }
+
+    /// The first create of `vol1` over ublk, step by step as the `PUT` handler runs it (no kernel device is needed), with a flushed write,
+    /// then a drain and a detach: the volume answered 201, holds acknowledged data and is attached nowhere.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn made_written_and_detached(router: &Arc<ExportRouter>, from: Option<&str>) {
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        let (config, src) = ublk_config(router, from).await;
+        let pool = config.s3_prefix.clone().unwrap_or_else(|| "vol1".to_string());
+        let hold = router.hold_attach("vol1").unwrap();
+        let a = router.begin_unsaved("vol1", &pool, 1, 1);
+        let intake = crate::block::router::Intake { base: src.base, head: None, grant: None };
+        let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
+        router.stamp_writer("vol1", &a);
+        assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+        if let Some(p) = pending {
+            p.handle().live().await.unwrap();
+        }
+        drop(hold);
+        let handler = router.get_handler("vol1").await.unwrap();
+        handler.write(0, &[0x5A; 4096], false).await.unwrap();
+        handler.flush().unwrap();
+        drop(handler); // a detach waits for every holder of the cache
+        let resp = request(router, Method::POST, "/api/exports/vol1/drain", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+        let resp = request(router, Method::DELETE, "/api/exports/vol1", None).await;
+        assert!(resp.status().is_success(), "detach: {} {}", resp.status(), body_json(resp).await);
+        assert!(router.get_export_info("vol1").await.is_none());
+    }
+
+    /// How the repeated create ends after it adopted the head.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Dies {
+        /// Its device is refused.
+        Register,
+        /// Its future is dropped while the device is registering.
+        ClientGone,
+    }
+
+    /// A repeated create of `vol1` waits at its device's registration; `snapshot` publishes the manifest there (any commit does), then it dies.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn repeat_the_create(router: &Arc<ExportRouter>, from: Option<&str>, snapshot: bool, dies: Dies) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let fault = router.ublk_server_mutex().lock().await.register_fault();
+        fault.mode.store(1, SeqCst);
+        let body = match from {
+            Some(f) => format!(r#"{{"size_gb": 0.01, "transport": "ublk", "generation": 1, "lease_revision": 1, "from": "{f}"}}"#),
+            None => r#"{"size_gb": 0.01, "transport": "ublk", "generation": 1, "lease_revision": 1}"#.to_string(),
+        };
+        let from_ref = FromRef::parse(from).unwrap();
+        let put_req: CreateVolumeRequest = serde_json::from_str(&body).unwrap();
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        let mut create = Box::pin(create_or_attach_volume(router, "vol1", &put_req, &from_ref, None, Intent::Create, None, None, who));
+        let registering = async {
+            while router.ublk_server_mutex().try_lock().map(|u| u.pending_count() != 1).unwrap_or(true) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            r = &mut create => panic!("the create answered {} before its device", r.status()),
+            _ = registering => {}
+        }
+        if snapshot {
+            let resp = request(router, Method::POST, "/api/exports/vol1/snapshot", None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        match dies {
+            Dies::Register => {
+                fault.gate.add_permits(1);
+                let resp = create.await;
+                assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            Dies::ClientGone => {
+                drop(create);
+                fault.gate.add_permits(1);
+                for _ in 0..500 {
+                    if router.hold_attach("vol1").is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
+        assert!(router.get_export_info("vol1").await.is_none(), "the export left the map");
+    }
+
+    async fn head_of_vol1(router: &Arc<ExportRouter>, pool: &str) -> Option<u128> {
+        router.head_incarnation("vol1", pool).await.unwrap()
+    }
+
+    /// Every source a create takes, every way the repeated create can end. The volume was answered 201, holds acknowledged data and was
+    /// detached: a later create of it that adopts its head and fails must leave that head.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ublk_reserve_a_repeated_create_that_fails_never_deletes_the_head_it_adopted() {
+        let mut lost = Vec::new();
+        for source in ["blank", "snapshot", "image"] {
+            for (snapshot, dies) in [(false, Dies::Register), (true, Dies::Register), (true, Dies::ClientGone)] {
+                let temp = TempDir::new().unwrap();
+                let router = create_test_router_with_store(&temp, Arc::new(PutFailingStore::new())).await;
+                let from = match source {
+                    "blank" => None,
+                    _ => {
+                        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+                        assert_eq!(resp.status(), StatusCode::CREATED);
+                        let snap = body_json(request(&router, Method::POST, "/api/exports/base/snapshot", None).await).await;
+                        if source == "image" {
+                            let seq = snap["sequence"].as_u64().unwrap();
+                            let resp = request(&router, Method::POST, "/api/exports/base/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            Some("image:ubuntu".to_string())
+                        } else {
+                            Some(format!("snapshot:{}", snap["snapshot_id"].as_str().unwrap()))
+                        }
+                    }
+                };
+                let pool = if source == "blank" { "vol1" } else { "base" };
+                made_written_and_detached(&router, from.as_deref()).await;
+                let inc = head_of_vol1(&router, pool).await.expect("the volume's head");
+                repeat_the_create(&router, from.as_deref(), snapshot, dies).await;
+                if head_of_vol1(&router, pool).await != Some(inc) {
+                    lost.push(format!("{source} snapshot={snapshot} client_gone={}", dies == Dies::ClientGone));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "the head of a detached volume with acknowledged data was deleted: {lost:?}");
+    }
+
+    /// A create on another node does not adopt the head: another holder's volume is `name_exists`, and the head is untouched.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test]
+    async fn ublk_reserve_a_create_on_another_node_is_refused_and_touches_nothing() {
+        let (temp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        made_written_and_detached(&router, None).await;
+        let before = head_of_vol1(&router, "vol1").await;
+        let b = create_test_router_with_store(&other, store.clone()).await;
+        let resp = request(&b, Method::PUT, "/api/exports/vol1?holder=2:1&class=instance", Some(r#"{"size_gb": 0.01, "transport": "ublk", "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(head_of_vol1(&b, "vol1").await, before);
+    }
+
+    /// The liveness side: the create that wrote the head, and only fails, still deletes it, its head write's reply lost or not.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ublk_reserve_the_create_that_wrote_the_head_deletes_it_when_it_fails() {
+        for reply_lost in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let store = Arc::new(PutFailingStore::new());
+            let router = create_test_router_with_store(&temp, store.clone()).await;
+            store.lose_create_reply.store(u32::from(reply_lost), std::sync::atomic::Ordering::SeqCst);
+            repeat_the_create(&router, None, true, Dies::Register).await;
+            assert_eq!(head_of_vol1(&router, "vol1").await, None, "reply_lost={reply_lost}: the failed create left its head");
+        }
+    }
+
+    /// A create's unwind that could not delete its head is owed. A later create that adopts the head and is answered 201 ends that debt: the
+    /// sweep must not delete the volume it now is, attached or detached again.
+    #[tokio::test]
+    async fn an_owed_unwind_is_settled_by_the_create_that_adopts_its_head() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        // A create over NBD, step by step as the handler runs it, whose unwind cannot delete the head.
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1);
+        {
+            let hold = router.hold_attach("vol1").unwrap();
+            router.create_export_deferred(blank_config(), false, None, None, Default::default(), Some(&a), Some(who), &hold).await.unwrap();
+            router.stamp_writer("vol1", &a);
+            assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+            router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
+            assert_eq!(request(&router, Method::POST, "/api/exports/vol1/drain", None).await.status(), StatusCode::OK);
+            store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
+            router.unwind_failed_create(&hold, "nbd", Some(&a)).await.expect_err("the delete outage fails the unwind");
+        }
+        assert_eq!(router.owed_cleanups(), 1);
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        let adopted = resp.status();
+        let inc = head_of_vol1(&router, "vol1").await;
+        assert_eq!(adopted, StatusCode::CREATED);
+        // A write the volume acknowledged and has not published, then the daemon dies: the sweep of its successor runs before the volume is back.
+        let handler = router.get_handler("vol1").await.unwrap();
+        handler.write(4096, &[0x77; 4096], false).await.unwrap();
+        handler.flush().unwrap();
+        drop((handler, router));
+        let restarted = create_test_router_with_store(&temp, store.clone()).await;
+        restarted.settle_owed().await;
+        assert_eq!(head_of_vol1(&restarted, "vol1").await, inc, "the sweep deleted a volume answered 201, with acknowledged writes in its cache");
+    }
+
+    /// A create that adopted an existing head deletes nothing when it fails, even once it has published that head's manifest under its own
+    /// nonce (a snapshot taken while its device was registering does). Red under `mut_unwind_deletes_adopted`.
+    #[tokio::test]
+    async fn an_unwind_of_a_create_that_adopted_the_head_deletes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store).await;
+        attempt_through_seize(&router).await;
+        router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/drain", None).await.status(), StatusCode::OK);
+        assert!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status().is_success());
+        let inc = head_of_vol1(&router, "vol1").await.expect("the volume's head");
+        let again = attempt_through_seize(&router).await;
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await.status(), StatusCode::OK);
+        router.unwind_failed_create(&router.hold_attach("vol1").unwrap(), "nbd", Some(&again)).await.unwrap();
+        assert_eq!(head_of_vol1(&router, "vol1").await, Some(inc), "the head of a volume with acknowledged data was deleted");
+    }
+
+    /// Two nodes fork one snapshot into one name. The second's create-only PUT is not answered and did not land, nor is the read that would
+    /// settle it: the `Creating` head its rollback then reads holds the first's bytes, not its own, so it is left, and the first goes live on it.
+    /// Red under `mut_rollback_deletes_other`.
+    #[tokio::test]
+    async fn an_unanswered_fork_never_deletes_the_child_another_create_wrote() {
+        let (temp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let from = Some((router.export_inc("base").unwrap(), snap.sequence));
+        let mut config = blank_config();
+        config.s3_prefix = Some("base".to_string());
+        let b = create_test_router_with_store(&other, store.clone()).await;
+        let hold = router.hold_attach("vol1").unwrap();
+        let pending = router.create_export_deferred(config.clone(), false, Some("base"), from, Default::default(), None, None, &hold).await.unwrap().expect("deferred");
+        store.fail_create_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        let hold_b = b.hold_attach("vol1").unwrap();
+        assert!(b.create_export_deferred(config, false, Some("base"), from, Default::default(), None, None, &hold_b).await.is_err());
+        pending.handle().live().await.expect("the first create's child stands");
     }
 
     /// DESIGN-v5.2 T5.6, the measurement: `BENCH_N` (default 30) forks from one blessed base against a store that holds every GET, HEAD and PUT

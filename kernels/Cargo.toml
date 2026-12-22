@@ -118,6 +118,7 @@ mut_n4_today = []
 mut_resize_drops_the_token = []
 mut_reopen_discards_unsynced = []
 mut_unwind_keeps_manifest = []
+mut_unwind_deletes_adopted = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.
 # `list_snapshots_owned` lists every owner's markers: router `test_owned_snapshot_is_listed_by_owner_and_idempotent`.
