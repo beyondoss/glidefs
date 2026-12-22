@@ -844,8 +844,8 @@ pub async fn run_bless_oci_erofs(
 /// Bless an OCI image as **content-addressed layers** (layers survive).
 ///
 /// Each layer is converted independently to a deterministic, overlay-preserving
-/// ext4 and stored once under a global `layers/{digest}` namespace; the image is
-/// recorded as an ordered list of layer digests under `images/{name}`. Two
+/// ext4 and stored once under a global `layers/{id}` namespace (`layer_store::layer_id`); the image is
+/// recorded as an ordered list of layer ids under `images/{name}`. Two
 /// images that share a layer share its storage — the dedup that flattening into
 /// one merged ext4 cannot achieve.
 pub async fn run_bless_oci_layered(
@@ -896,7 +896,7 @@ pub async fn run_bless_oci_layered(
         .map_err(|e| anyhow::anyhow!("failed to resolve image: {e}"))?;
 
     // --- Store each layer once (content-addressed) ---
-    let mut layer_digests = Vec::with_capacity(resolved.layers().len());
+    let mut layer_ids = Vec::with_capacity(resolved.layers().len());
     let mut layer_sizes = Vec::with_capacity(resolved.layers().len());
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
@@ -923,7 +923,7 @@ pub async fn run_bless_oci_layered(
             reused += 1;
         }
         total_stored += stored.stored_bytes;
-        layer_digests.push(layer.digest.clone());
+        layer_ids.push(stored.id);
         layer_sizes.push(layer.size as u64);
     }
 
@@ -931,7 +931,7 @@ pub async fn run_bless_oci_layered(
     let descriptor = ImageDescriptor {
         image_ref: image_ref.clone(),
         config_digest: resolved.manifest().config.digest.clone(),
-        layers: layer_digests,
+        layers: layer_ids,
         layer_sizes,
     };
     put_image_descriptor(&object_store, &db_path, &name, &descriptor)

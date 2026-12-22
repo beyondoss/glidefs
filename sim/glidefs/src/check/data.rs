@@ -524,7 +524,7 @@ impl Data {
     /// writer's base"): another Ok of the name is of the same content.
     fn published(&mut self, step: StepId, base: u8, copy: Rc<Cut>) -> Result<(), Violation> {
         match self.bases.get(&base) {
-            Some(held) if !held.same(&copy) => {
+            Some(held) if !held.may_equal(&copy) => {
                 let text = format!("step {step}: base-{base} was answered published again, with other content than before");
                 Err(broken("copies", "base_replaced", text))
             }

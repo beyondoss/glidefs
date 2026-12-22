@@ -46,11 +46,12 @@ impl Cut {
         Rc::new(Cut { answered: now, of: None, pages: pages.map(|p| (p, cell())).collect(), rot: BTreeSet::new(), origin: None })
     }
 
-    /// Whether two copies hold the same pages.
-    pub fn same(&self, other: &Cut) -> bool {
+    /// Whether two copies may hold the same pages. A page whose value the history leaves open (a write that raced the cut) is held against
+    /// neither (seed 97973).
+    pub fn may_equal(&self, other: &Cut) -> bool {
         let zero = BTreeSet::from([Page::Zero]);
         let at = |c: &Cut, page| c.cell(page).map_or_else(|| zero.clone(), |c| c.borrow().values.clone());
-        self.named().union(&other.named()).all(|&page| at(self, page) == at(other, page))
+        self.named().union(&other.named()).all(|&page| !at(self, page).is_disjoint(&at(other, page)))
     }
 
     fn named(&self) -> BTreeSet<u32> {

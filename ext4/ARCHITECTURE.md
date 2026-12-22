@@ -268,7 +268,9 @@ Same input → byte-identical output. Achieved by:
 
 ### OCI Layer Merge (Two-Phase)
 
-**The merge rule** (OCI image spec). An entry of layer *i* at path *p* is written if and only if no higher layer has its own entry at *p*, and no layer above *i* deletes *p* or an ancestor of *p*, makes an ancestor of *p* opaque, or replaces an ancestor of *p* by a non-directory. A marker in layer *L* therefore hides what is **below** *L* only: entries of *L* and of higher layers stay, in any tar order, so a path deleted and created again is there. Names are compared on path components (`secrets2` is not under `secrets`), in one spelling: the writers' `clean_path` (`./a`, `/a` and `a/` are `a`). A marker at the root applies to the whole image. A `.wh.` that names no entry (empty, `.`, `..`) fails the conversion.
+**The merge rule** (OCI image spec). An entry of layer *i* at path *p* is written if and only if no higher layer has its own entry at *p*, and no layer above *i* deletes *p* or an ancestor of *p*, makes an ancestor of *p* opaque, or replaces an ancestor of *p* by a non-directory. A marker in layer *L* therefore hides what is **below** *L* only: entries of *L* and of higher layers stay, in any tar order, so a path deleted and created again is there. Names are compared on path components (`secrets2` is not under `secrets`), in one spelling: the writers' `clean_path` (`./a`, `/a` and `a/` are `a`). A layer's markers are applied after its entries, so its hardlink finds a lower target that the same layer deletes, whichever comes first in the tar. A marker at the root applies to the whole image. A `.wh.` that names no entry (empty, `.`, `..`) fails the conversion.
+
+**Implied directories.** An entry at `d/f` makes `d` a directory at its layer, with or without a `d/` entry, and it stays one if a higher layer deletes `f`. A lower symlink or file at `d` is replaced, not followed: this is what overlayfs shows when each layer is unpacked into its own upper directory, as Docker's `overlay2` (`ApplyDiff`: "Overlay doesn't need the parent id to apply the diff") and containerd's overlayfs snapshotter (`diff/apply/apply_linux.go`, apply into `upperdir`) do. Their non-overlay paths (`native`, `vfs`, user namespaces) instead follow the symlink inside the root (`fs.RootPath`); we do not. No symlink is followed by either writer, so nothing lands outside the image's root.
 
 **Hardlinks** name the content their target had at that layer. If a higher layer deletes or replaces the target's name but not the link's, the content is written at the first surviving link's path and the other links point there. A link whose target does not exist at its layer fails the conversion.
 
@@ -440,6 +442,7 @@ Three tiers verify correctness from different angles:
 |------------|---------------|
 | `erofs_merge_is_byte_deterministic` | Same layers + UUID → byte-identical image |
 | `erofs_merge_fsck` | `fsck.erofs` clean on a representative multi-layer OCI merge |
+| `erofs_merge_reads_back` | `fsck.erofs --extract` returns the merged tree (implied directories over a symlink and a file, a hardlink behind its target's whiteout); fails without erofs-utils |
 | `erofs_merge_kernel_mount` | Real kernel mount (`EROFS_MOUNT_TEST=1`): override/whiteout/opaque/symlink/hardlink all correct |
 | `erofs_alignment_recovers_dedup_under_churn` | 0/4 → 4/4 blocks dedup when 37 extra files are added (proves the grid-alignment claim) |
 | `erofs_priority_order_places_priority_file_first` | Priority file (created last) lands before non-priority file (created first); fsck-clean |

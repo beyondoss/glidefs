@@ -1692,6 +1692,30 @@ fn a_base_answered_published_is_never_answered_with_other_content() {
     twice(2).illegal("base_replaced");
 }
 
+/// Seed 97973: the write raced the first snapshot, so both snapshots may hold it, and the second promote found its own content there.
+#[test]
+fn a_base_promoted_twice_may_hold_what_raced_the_first_snapshot() {
+    let twice = |raced: bool| {
+        let mut h = H::new();
+        let s = h.open(0);
+        if !raced {
+            h.answer(s, Answer::Ok);
+        }
+        h.snapshot();
+        if raced {
+            h.answer(s, Answer::Ok);
+        } else {
+            h.write(0);
+        }
+        h.snapshot();
+        h.ctl(0, 0, Control::Promote { nth: 0, base: 7 }, 1);
+        h.ctl(0, 0, Control::Promote { nth: 1, base: 7 }, 1);
+        h
+    };
+    twice(true).legal();
+    twice(false).illegal("base_replaced");
+}
+
 #[test]
 fn a_bless_that_was_refused_or_killed_promises_nothing() {
     for answer in [None, Some(Answer::Refused { status: 500, code: "x".into() }), Some(Answer::TimedOut)] {
