@@ -346,6 +346,7 @@ mut_n10_ignores_replay_seq	claimed	kernels	GATES-1
 mut_n10_keeps_copy_on_fetch_error	-	kernels+models:h2_a_failed_manifest_read_is_never_adopted	-
 mut_n3_install_before_cas	claimed	kernels	GATES-1
 mut_n4_today	-	glidefs:test_no_operation_runs_inside_a_resize	-
+mut_resize_drops_the_token	-	glidefs:a_token_attached_volume_is_resized	-
 mut_n9_flush_ungated	claimed	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
