@@ -152,6 +152,8 @@ mut_expired_cut_writes = []
 mut_store_config_unchecked = []
 
 # A block not present locally is read from the local file:.
+# mut_delta_any_longer_list_is_appended: see kernels/src/chunk_delta.rs
+mut_delta_any_longer_list_is_appended = []
 mut_absent_block_reads_local = []
 # A block the pack index names, not in the clean cache, reads as zeros.
 mut_named_block_reads_zero = []
@@ -276,6 +278,7 @@ mut_damaged_record_accepted = []
 mut_damaged_slot_unwritten = []
 mut_wal_fragment_is_a_record = []
 mut_wal_resume_needs_intact = []
+mut_wal_resume_any_writer = []
 mut_old_record_is_unwritten = []
 mut_damaged_dir_dropped_under_mark = []
 # A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
@@ -558,6 +561,12 @@ mut_nbd_tuning_set_drops_scheduler = []
 mut_run_file_always_removed = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
+# `ublk_ctrl_kernel`: a parked device whose run file cannot be read is deleted: Verus red on `scan_verdict`; `kernels/tests/device_kernels.rs`.
+mut_scan_reclaims_unnamed = []
+# `ublk_ctrl_kernel`: a second device is added beside a parked one that cannot be read: Verus red on `add_verdict`; the same test file.
+mut_add_replaces_unnamed = []
+# `ublk_ctrl_kernel`: a failed recovery deletes the parked device as a failed add does: Verus red on `after_failed_build`; the same test file.
+mut_failed_recover_deletes = []
 # The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
 mut_scan_skips_dead = []
 # The startup scan deletes the parked device of a withheld export: Verus red on `ublk_ctrl_kernel::scan_verdict`.
@@ -1084,4 +1093,5 @@ trybuild = "1"
 verify = true
 
 [lints.rust]
+unused_must_use = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

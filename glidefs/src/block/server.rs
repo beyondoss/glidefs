@@ -49,9 +49,8 @@ impl Drop for CancelOnDrop {
 /// stays framed (the client demuxes on `cookie`) and optionally fires the
 /// connection's `CancellationToken` to tear the session down.
 ///
-/// For mutating handlers (write/trim/write_zeroes/flush) prefer
-/// `run_mutating_request` — it additionally marks the export degraded so
-/// peer connections (multi-conn clients) can't observe the poisoned state.
+/// A mutating op passes `cancel_on_panic`; the handler itself marks the export degraded (`BlockHandler::entered`), so peer connections
+/// cannot observe what the panic left.
 async fn run_request<F>(
     name: &'static str,
     cookie: u64,
@@ -81,47 +80,6 @@ async fn run_request<F>(
             if cancel_on_panic {
                 shutdown.cancel();
             }
-        }
-    }
-}
-
-/// Run a per-NBD-request handler future for a *mutating* op (write/trim/
-/// write_zeroes). Same panic-to-EIO + cancel-connection contract as
-/// `run_request`, with one extra step: on panic, the export is marked
-/// **degraded** via `BlockHandler::mark_degraded`. While the mark is set,
-/// every subsequent op against the handler returns EIO immediately —
-/// including ops from peer connections that share the export — so no one
-/// can observe the poisoned `WriteCache` state. Daemon restart clears the
-/// mark via WAL replay + S3 recovery.
-async fn run_mutating_request<F>(
-    name: &'static str,
-    cookie: u64,
-    response_tx: mpsc::Sender<Response>,
-    shutdown: CancellationToken,
-    handler: Arc<BlockHandler>,
-    f: F,
-) where
-    F: Future<Output = Response> + Send + 'static,
-{
-    match AssertUnwindSafe(f).catch_unwind().await {
-        Ok(resp) => {
-            let _ = response_tx.send(resp).await;
-        }
-        Err(payload) => {
-            task::record_panic();
-            let msg = task::panic_message(payload.as_ref());
-            error!(cookie, task = name, "NBD mutating handler panicked: {}", msg);
-            // Bound the cross-connection blast radius: peer conns on this
-            // export will see EIO from this point, until daemon restart.
-            handler.mark_degraded(name);
-            let _ = response_tx
-                .send(Response::Simple {
-                    cookie,
-                    error: NBD_EIO,
-                    data: Bytes::new(),
-                })
-                .await;
-            shutdown.cancel();
         }
     }
 }
@@ -1005,18 +963,16 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     let offset = request.offset;
                     let cookie = request.cookie;
                     // Mutating handler — write_cache::write_inner is NOT
-                    // rollback-safe. run_mutating_request marks the
-                    // export degraded on panic so peer connections see
-                    // EIO too (not just this one's client).
+                    // rollback-safe: a panic closes the connection, and the
+                    // handler marks the export degraded.
                     let sd = shutdown.clone();
-                    let mark_handler = Arc::clone(&h);
 
-                    tasks.spawn(run_mutating_request(
+                    tasks.spawn(run_request(
                         "nbd-write",
                         cookie,
                         tx,
                         sd,
-                        mark_handler,
+                        true,
                         async move {
                             let result = match write_data {
                                 Ok(data) => h.write(offset, &data, fua).await,
@@ -1060,7 +1016,6 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                             task::record_panic();
                             let msg = task::panic_message(payload.as_ref());
                             error!(cookie, "NBD flush handler panicked: {}", msg);
-                            handler.mark_degraded("nbd-flush");
                             shutdown.cancel();
                             Response::Simple { cookie, error: NBD_EIO, data: Bytes::new() }
                         }
@@ -1075,14 +1030,13 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     let cookie = request.cookie;
                     // Mutating handler (zero_range sets-present-before-fallocate).
                     let sd = shutdown.clone();
-                    let mark_handler = Arc::clone(&h);
 
-                    tasks.spawn(run_mutating_request(
+                    tasks.spawn(run_request(
                         "nbd-trim",
                         cookie,
                         tx,
                         sd,
-                        mark_handler,
+                        true,
                         async move {
                             let result = h.trim(offset, length, fua).await;
                             match result {
@@ -1100,14 +1054,13 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     let cookie = request.cookie;
                     // Mutating handler (same code path as Trim).
                     let sd = shutdown.clone();
-                    let mark_handler = Arc::clone(&h);
 
-                    tasks.spawn(run_mutating_request(
+                    tasks.spawn(run_request(
                         "nbd-write-zeroes",
                         cookie,
                         tx,
                         sd,
-                        mark_handler,
+                        true,
                         async move {
                             let result = h.write_zeroes(offset, length, fua).await;
                             match result {

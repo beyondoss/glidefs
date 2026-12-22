@@ -72,8 +72,20 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 * **Node** (`world/node.rs`): one `Proc` running the production `ExportRouter` behind the production request handler (`block::api`), and one disk that
   outlives it. Guest I/O (`world/guest.rs`) goes to `BlockHandler`, as the NBD server's does, or along ublk's zero-copy path into the cache file. That path's
   `dispatch` needs a queue only a ublk worker can make, so its arms are walked again in `guest.rs`, naming the line of each: a change to an arm is made in both.
+  Across a handoff the kernel keeps what a guest asked and was not answered and gives it to the successor (`UBLK_F_USER_RECOVERY_REISSUE`,
+  `block/ublk/device.rs`), so such a request is sent again, once the successor serves, until a daemon answers or dies other than by handing off.
 * **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
-  orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug.
+  orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug. Honest is not tidy, and each of these is a plan's step:
+  * The network keeps a request (`Hold`): its caller stops waiting (instd's client gives up, `command_timeout_secs`), and it may arrive much later (`Deliver`).
+  * A request arrives a second time, or after later requests of its volume (`Deliver`): instd sends a create, detach or purge again when it did not record the answer. It may go out beside the caller's next request, so that two are
+    in flight at once.
+  * A node loses its cache's disk and keeps instd's state, and with it the name it gives GlideFS (`holder=`), in half of the lost disks.
+  * instd dies for good, or the row is deleted (`GiveUp`): an unfinished create, cut, detach or purge is never asked again.
+  * A failed detach is asked again later, by the next detach or a restarted instd's recovery (`compute/instd/src/volume/recovery.rs`).
+
+  A late or repeated request is judged by the API contract (`../ARCHITECTURE.md`, "Management API"): a stale token is refused, a purge of a name that is
+  not there is Ok, an attach never creates, a cut under a closed tag cuts nothing. Left out, as neither instd nor a network does it: a request changed on
+  the way, one sent to another node, one never sent.
 * **Operator** (`world/bless.rs`): `glidefs bless --image` and `glidefs gc --abandon-bless`, run on the collector's machine and link, each in a `Proc` of
   its own, so a kill, a stall or a link fault of that machine hits them. Two blesses may run at once, of one name too. An image is a few KiB of stamped
   pages, some shared between images. An abandon keeps to what `gc --help` allows: it is skipped while a collector or a bless of the base runs, and neither
@@ -91,6 +103,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 | Data | `check/data.rs` | A read returns the newest write, or one racing it. A process that dies while its machine runs on (kill, `SIGTERM`, handoff) loses nothing answered Ok; a write it left unanswered is there or not, and stays so once read or flushed over. Kept is not durable: after a power loss each page holds its last flushed write or a later one, and once read it is settled. If the disk was lost, or the volume moves, it holds what was published, after the loss is accepted (`cache_lost`). Excused, each as `../ARCHITECTURE.md` ("A restart is not a power loss", "WAL") has it: an open that may find no usable `.boot` record (two failed syncs, a flipped `.boot`, failing reads) or a flipped WAL record may lose what was not flushed; one flipped WAL record that no later one witnesses, read by the open after a power loss, may also lose what was flushed and not yet published (`world/tail.rs` reads the witness off the file, not through GlideFS's replay); a process killed after a failed sync that no guest was told of may claim nothing of its earlier writes by a later flush |
 | Local rot | `check/data.rs` | GlideFS does not check the local copy of a data block when it reads it (the drive's error correction covers it, as for ext4). So a page may read as its value with flipped bits where a data file was hit (`Rotted`): on that disk, and once it may have uploaded it, wherever the volume and its copies are read. A flipped bit anywhere else is refused or has no effect |
 | Ownership | `check/ownership.rs` | Once a newer owner has attached, nothing an older owner does afterwards is ever read or published |
+| Owners | `check/owners.rs` | After a snapshot owner tag's close is answered Ok, the tag's listing only shrinks, and no cut sent afterwards gets a sequence it does not list |
 | Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes. A retried fork may adopt the child its first attempt stored, so the window starts at the first send |
 | Published bases | `check/data.rs` | A bless or promote answered Ok fixes what the name holds: its forks read that content, and no later Ok of the name is for other content (`base_replaced`; `../ARCHITECTURE.md`, "A bless never replaces another writer's base"). A bless refused, killed or unanswered promises nothing. What it left in the store is the Storage rule's: gone once abandoned |
 | Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always (one documented leftover: the index entry of a snapshot whose delete was never answered Ok). Everything else is gone after settle, but a pack its volume's writer may still name (the slot rule, `../ARCHITECTURE.md`). Judged by `glidefs::fsck`, which shares no code with GC |

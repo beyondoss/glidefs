@@ -219,7 +219,7 @@ impl Gen {
         match kind {
             Kind::Kill => Fault::Kill { node, down_ms },
             Kind::PowerLoss => Fault::PowerLoss { node, down_ms },
-            Kind::LoseDisk => Fault::LoseDisk { node, down_ms },
+            Kind::LoseDisk => Fault::LoseDisk { node, down_ms, keeps_holder: self.below(2) == 0 },
             Kind::Stall => Fault::Stall { node, for_ms: stall_ms },
             Kind::Handoff => Fault::Handoff { node },
             Kind::Stop => Fault::Stop { node },
@@ -333,8 +333,19 @@ impl Gen {
             _ => self.node(),
         };
         let replaces = matches!((op, self.vols[v].home), (Control::Takeover { to, .. }, Home::On(n)) if n != to);
+        // The network keeps one of the requests this makes, instd dies before it has finished, or one of an earlier call's arrives again.
+        if self.on(17) && self.chance(10) {
+            let nth = self.below(3) as u8;
+            self.emit(Act::Control(vol, Control::Hold { nth }));
+        }
         self.emit(Act::Control(vol, op));
         self.trouble(node, self.profile.fault * 2);
+        if self.on(19) && self.chance(5) {
+            self.emit(Act::Control(vol, Control::GiveUp));
+        }
+        if self.on(18) && self.chance(10) {
+            self.deliver(vol);
+        }
         if replaces {
             self.vols[v].replaced = true;
             if self.on(15) && self.chance(60) {
@@ -350,8 +361,19 @@ impl Gen {
             Control::Snapshot => g.snapshots += 1,
             Control::Promote { base, .. } => self.bases = self.bases.max(base + 1),
             Control::Resize { grow_pages } => g.grown += grow_pages,
-            Control::Drain | Control::DeleteSnapshot { .. } | Control::RollbackLate => {}
+            Control::Drain
+            | Control::DeleteSnapshot { .. }
+            | Control::RollbackLate
+            | Control::GiveUp
+            | Control::Hold { .. }
+            | Control::Deliver { .. } => {}
         }
+    }
+
+    fn deliver(&mut self, vol: Vol) {
+        let back = self.below(8) as u8;
+        let with_next = self.below(2) == 0;
+        self.emit(Act::Control(vol, Control::Deliver { back, with_next }));
     }
 
     /// What the replaced holder's guest and instd do, several at once, while the new holder is at work.
@@ -397,6 +419,10 @@ impl Gen {
         let vol = self.below(self.vols.len()) as Vol;
         let g = self.vols[usize::from(vol)];
         let snap = (g.snapshots > 0).then(|| self.rng.below(usize::from(g.snapshots)) as u8);
+        // What the network kept, or an answered request once more, after whatever the volume has done since.
+        if self.on(18) && self.chance(8) {
+            return self.deliver(vol);
+        }
         match g.home {
             Home::Abandoned => {}
             Home::Absent => self.make(vol),
@@ -405,6 +431,8 @@ impl Gen {
                 match (self.below(10), snap) {
                     (0, _) if self.on(5) => self.call(vol, Control::Purge),
                     (1, Some(nth)) if self.on(6) => self.call(vol, Control::DeleteSnapshot { nth }),
+                    // The detach again: it does something only if the last one failed.
+                    (2, _) if self.on(20) => self.call(vol, Control::Detach),
                     _ => self.call(vol, Control::Attach { on }),
                 }
             }
@@ -692,6 +720,7 @@ impl Gen {
                 self.vols[usize::from(other)].home = Home::Abandoned;
                 let (at, down_ms) = (self.now + self.below(100), 10 + self.below(1000));
                 self.at(at, Act::Chaos(Fault::Kill { node, down_ms }));
+                self.emit(Act::Control(other, Control::GiveUp));
                 self.now += 5000;
                 self.gc_at(self.now, 0);
                 let later = self.now + CREATING_REAP_MS;
@@ -757,7 +786,7 @@ fn profile(rng: &mut Rng) -> Profile {
         gc: if rng.below(10) < 6 { 2 + rng.below(8) } else { 0 },
         bless: 0,
         // Each act on in two stories of three.
-        acts: (0..17).filter(|_| rng.below(3) != 0).fold(0, |m, b| m | 1 << b),
+        acts: (0..21).filter(|_| rng.below(3) != 0).fold(0, |m, b| m | 1 << b),
         hot,
     }
 }
@@ -878,6 +907,9 @@ mod tests {
                 Control::Resize { .. } => "resize",
                 Control::Purge => "purge",
                 Control::RollbackLate => "late rollback",
+                Control::GiveUp => "give up",
+                Control::Hold { .. } => "hold",
+                Control::Deliver { .. } => "deliver",
             },
             Act::Stale(_, Stale::Io(_)) => "stale io",
             Act::Stale(_, Stale::Drain) => "stale drain",
@@ -1004,7 +1036,7 @@ mod tests {
             "detach", "drain", "takeover accepting loss", "takeover refusing loss", "snapshot", "delete snapshot", "promote", "resize", "purge", "gc",
             "kill", "power loss", "lose disk", "stall", "handoff", "disk full", "failed syncs", "clock skew", "link down", "link errors",
             "lost replies", "slow link", "damaged replies", "stop", "failed reads", "flipped bits", "stale io", "stale drain", "stale snapshot",
-            "stale detach", "gc with no grace", "bless", "killed bless", "abandon a bless",
+            "stale detach", "gc with no grace", "bless", "killed bless", "abandon a bless", "give up", "hold", "deliver",
         ];
         let drawn = [
             "s3 heads", "dynamodb heads", "zero copy", "handler", "small flush threshold", "default flush threshold", "write of noise",

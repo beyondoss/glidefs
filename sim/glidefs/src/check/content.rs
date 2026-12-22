@@ -188,10 +188,12 @@ impl World {
         }
     }
 
-    fn kill(&mut self, now: Time, unrecorded: bool) {
+    fn kill(&mut self, now: Time, unrecorded: bool, carried: &BTreeSet<StepId>) {
         self.killed = Some(now);
         for c in self.clusters.iter_mut().filter(|c| c.place == Place::Write && c.died == NEVER) {
-            if c.ok == NEVER {
+            if c.ok == NEVER && c.step.is_some_and(|s| carried.contains(&s)) {
+                // Still on its way.
+            } else if c.ok == NEVER {
                 (c.died, c.done, c.s, c.happened) = (now, c.done.min(now), c.sent, false);
             } else if unrecorded && !c.durable {
                 c.unclaimed = true;
@@ -300,9 +302,10 @@ impl Content {
         self.0.iter_mut().for_each(|w| w.cover(before, false, Some(step)));
     }
 
-    /// The process holding the disk died and the machine runs on. `unrecorded`: a sync failed in it that it may not have recorded.
-    pub fn kill(&mut self, now: Time, unrecorded: bool) {
-        self.0.iter_mut().for_each(|w| w.kill(now, unrecorded));
+    /// The process holding the disk died and the machine runs on. `unrecorded`: a sync failed in it that it may not have recorded. The writes of
+    /// the `carried` steps go on at its successor.
+    pub fn kill(&mut self, now: Time, unrecorded: bool, carried: &BTreeSet<StepId>) {
+        self.0.iter_mut().for_each(|w| w.kill(now, unrecorded, carried));
     }
 
     /// The machine lost power, or the daemon restarted as after that. `torn`: by power loss.

@@ -95,6 +95,14 @@ fn a_lost_disk_takes_the_volume_with_it() {
     assert_eq!(answer(&h, 4), None, "the new machine knows no volume, so there is no device to read");
 }
 
+/// Only the cache's disk is gone: the node asks under the name the head still holds, over an empty cache, and is refused.
+#[test]
+fn a_node_that_kept_its_name_over_a_lost_cache_is_refused() {
+    let lose = json!({"LoseDisk": {"node": 0, "down_ms": 500, "keeps_holder": true}});
+    let (h, _) = history("kept-name", 1, &[create(), write(10_000), chaos(20_000, lose), read(30_000)]);
+    assert!(format!("{h:?}").contains("cache_lost"), "{h:?}");
+}
+
 #[test]
 fn a_stalled_node_answers_when_it_goes_on() {
     let stall = json!({"Stall": {"node": 0, "for_ms": 30_000}});
@@ -335,6 +343,25 @@ fn writes_go_on_through_a_handoff() {
             }
         }
         assert!(acknowledged > WRITES / 2, "seed {seed}: {acknowledged} writes acknowledged: {h:?}");
+    }
+}
+
+/// The kernel holds what a guest asked and was not answered, and gives it to the successor (`UBLK_F_USER_RECOVERY_REISSUE`): a guest writing
+/// through a handoff is told of no failure.
+#[test]
+fn a_request_in_flight_over_a_handoff_is_answered_by_the_successor() {
+    for seed in 1..=8 {
+        let mut steps = vec![create()];
+        for k in 0..400u32 {
+            steps.push(
+                json!([if k == 0 { 10_000 } else { 5 }, {"Guest": [0, {"Write": {"page": 32 * k, "pages": PAGES, "fua": false, "fill": "Own"}}]}]),
+            );
+        }
+        steps.push(chaos(11_000, handoff()));
+        let h = history("handoff-reissue", seed, &steps).0;
+        assert_eq!(boots(&h), vec![1, 2], "seed {seed}: {h:?}");
+        let lost = (2..402u64).filter(|&w| answer(&h, w).is_none_or(|a| a.0 != "Ok")).count();
+        assert_eq!(lost, 0, "seed {seed}: {h:?}");
     }
 }
 

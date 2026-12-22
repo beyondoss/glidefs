@@ -107,6 +107,10 @@ impl World {
     }
 
     fn guest(&self, node: &Node, step: StepId, vol: Vol, io: Io) {
+        // Between a handoff's two daemons the device holds what its guest sends.
+        if node.succeeding() {
+            node.wait_up(DEADLINE);
+        }
         let Some(on) = node.boot().filter(|_| guest::offered(node.guest_path(), io)) else { return self.history.push(What::Skipped { step }) };
         // No hooked call between the boot read above and the call, so the event names the boot that gets it.
         self.history.push(What::Io { step, vol, on, io });
@@ -138,6 +142,7 @@ impl World {
             n.wait_up(BOOT_DEADLINE);
         }
         std::thread::sleep(RECOVERY);
+        self.control.network_heals();
         let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
         let step = bless::clean_up(self, step);
         gc::until_quiet(self, 0);
