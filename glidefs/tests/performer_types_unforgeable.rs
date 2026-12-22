@@ -5,6 +5,7 @@
 use static_assertions::assert_not_impl_any;
 
 assert_not_impl_any!(glidefs_kernels::gc_pass::Gauge: Clone, Copy);
+assert_not_impl_any!(glidefs_kernels::handoff_phase::WritesEnded: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::durability::RecoverPlan: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::socket_path::PathAct: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::device_map_kernel::SetAside: Clone, Copy);

@@ -38,24 +38,33 @@ use tokio::sync::{Notify, RwLock, watch};
 use tokio::task::JoinHandle;
 use serde::Deserialize;
 use tracing::{debug, error, info, trace, warn};
+use crate::handoff::gate::WriteGate;
+use glidefs_kernels::handoff_phase::WritesEnded;
 
-/// The export's handler is closed: every session that held it has ended, so nothing can write (`cache_loss::may_clear_mark`'s `quiesced`). The type is
-/// built only by [`quiesce`](quiesce::quiesce), which closes the handler, and the clear's decision ([`clear_go`], [`clear_go_failed_create`]) takes one: the gate is
-/// enforced by the type, not by where a call sits in a fn.
-mod quiesce {
-    use crate::block::handler::BlockHandler;
-    use std::sync::Arc;
-    pub struct Quiesced(());
-    /// Close the handler (idempotent) and say so. `None` is a retry of a teardown whose first attempt closed it (`close_export(.., None, ..)` runs only for a cache
-    /// that attempt kept).
-    pub fn quiesce(handler: Option<Arc<BlockHandler>>) -> Quiesced {
-        if let Some(h) = handler {
-            h.close();
+/// How long a teardown waits for the writes admitted before it closed the gate. Past it the teardown still drains, and keeps the writer mark.
+/// Under the 30 s default shutdown timeout, so a stop with a write that never ends still drains what it can.
+const END_WRITES_WAIT: Duration = Duration::from_secs(10);
+
+/// Close `gate` for good and wait, at most [`END_WRITES_WAIT`], for the writes admitted before to complete. A write that arrives later is held
+/// unanswered: a ublk request is reissued to the next daemon (`UBLK_F_USER_RECOVERY_REISSUE`), an NBD session ends with the handler.
+/// `None`: a write is still running, so nothing may claim the store has everything.
+async fn end_writes(gate: &WriteGate, cache: &WriteCache<Active>) -> Option<WritesEnded> {
+    gate.close();
+    let deadline = tokio::time::Instant::now() + END_WRITES_WAIT;
+    loop {
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        let zc_busy = cache.inner().zc_busy();
+        #[cfg(not(all(target_os = "linux", feature = "ublk")))]
+        let zc_busy = { let _ = cache; false };
+        if let Some(ended) = gate.writes_ended(zc_busy) {
+            return Some(ended);
         }
-        Quiesced(())
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
-use quiesce::{Quiesced, quiesce};
 
 /// What a teardown does with the blocks the store lacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,16 +76,6 @@ enum CloseFor {
     /// A close that opens again (a resize): they stay in the cache's files, so no drain, and the cache is consumed only over a saved block map
     /// (`export_lifecycle::reopen_close`).
     Reopen,
-}
-
-/// The detach teardown's decision to clear the writer mark (`cache_loss::clear_go`), asked only with proof the export is quiesced.
-fn clear_go(_q: &Quiesced, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> Option<glidefs_kernels::cache_loss::ClearGo> {
-    glidefs_kernels::cache_loss::clear_go(true, remaining, skip_drain, fenced_out, drained, manifest_ahead)
-}
-
-/// A failed create's decision to clear the writer mark (`cache_loss::clear_go_failed_create`), asked only with proof the export is quiesced.
-fn clear_go_failed_create(_q: &Quiesced, drained: bool, fenced_out: bool, manifest_ahead: bool) -> Option<glidefs_kernels::cache_loss::ClearGo> {
-    glidefs_kernels::cache_loss::clear_go_failed_create(true, drained, fenced_out, manifest_ahead)
 }
 
 /// Per-transport device-map filenames in `cache_dir`. Each maps
@@ -550,6 +549,8 @@ struct Stranded {
     pack_index_cache: Arc<PackIndexCache>,
     volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
     metrics: Arc<ExportMetrics>,
+    /// The handler's write gate: each attempt closes it and asks again that its writes ended, the handler being gone after the first.
+    gate: Arc<WriteGate>,
 }
 
 /// A name whose export left the router's map but whose cache is not closed (`detach_handoff::Loc::{Closing, Stranded}`).
@@ -6100,8 +6101,10 @@ impl ExportRouter {
         let _ = transport;
 
         // `create_export` may have just replayed a WAL of acked, unflushed writes into this cache, and the teardown below skips the drain: a cache
-        // that owes the store a block keeps its files (`export_lifecycle::unwind_removes_local_files`, theorem D). Read before the teardown
-        // consumes the state, after the device is gone so no write can land in between.
+        // that owes the store a block keeps its files (`export_lifecycle::unwind_removes_local_files`, theorem D). The write gate is closed first,
+        // so what is read here cannot change (a device that failed to go away still delivers writes).
+        state.handler.close();
+        let ended = end_writes(&state.handler.write_gate(), &state.cache).await;
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
         let drained = glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing);
         // The head stays (this is a retry's to find) and may hold this writer's mark, whose id lives in the local files: the clear is attempted
@@ -6110,10 +6113,9 @@ impl ExportRouter {
         // seize that landed and was never installed, it clears nothing.
         let mut removes = false;
         if drained {
-            let quiesced = quiesce(Some(state.handler.clone()));
             let fenced_out = state.cache.is_fenced();
             let ahead = state.cache.manifest_ahead(&state.volume_manifest);
-            if let Some(go) = clear_go_failed_create(&quiesced, drained, fenced_out, ahead)
+            if let Some(go) = ended.as_ref().and_then(|e| glidefs_kernels::cache_loss::clear_go_failed_create(e, drained, fenced_out, ahead))
                 && let Err(e) = state.cache.clear_writer_mark(go).await
             {
                 self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
@@ -7075,6 +7077,8 @@ impl ExportRouter {
             ..
         } = state;
 
+        let gate = handler.write_gate();
+
         // 0. Abort the boot-prefetch task (if running) to release Arc clones.
         if let Some(handle) = prefetch_handle {
             handle.abort();
@@ -7129,21 +7133,24 @@ impl ExportRouter {
             }
         }
 
-        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, close_for, pre_drained, retain).await
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics, gate }, close_for, pre_drained, retain).await
     }
 
     /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
     /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
     async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, close_for: CloseFor, pre_drained: bool, retain: bool) -> Teardown {
-        let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
+        let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics, gate } = parts;
         // A writer superseded by a newer token left the volume to it, mark included: it clears nothing.
         let mut fenced_out = false;
         let skip_drain = close_for != CloseFor::Detach;
+        // Before the drain the mark's clear rests on: no write is acknowledged from here, so what the drain stores is everything (a ublk queue
+        // still delivers to this handler during a stop). `None` (a write still runs): drain what can be, keep the mark.
+        let ended = if skip_drain { None } else { end_writes(&gate, &cache).await };
         let remaining = if skip_drain {
             // Purge, or a resize's close: nothing is drained. A purge discards the dirty blocks; a resize keeps them on disk for its open.
             info!("Skipping drain for '{}' (purge, or a close to open again)", name);
             0
-        } else if pre_drained && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()) && !cache.manifest_ahead(&volume_manifest) {
+        } else if pre_drained && ended.is_some() && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()) && !cache.manifest_ahead(&volume_manifest) {
             // A detach drains once (T7.2): `remove_export` drained and synced before the device went, and nothing is dirty, syncing or unpublished
             // since (`detach_kernel::drained`), so a second drain would only re-publish what is stored. A write that did land in between is dirty
             // and takes the drain below.
@@ -7168,7 +7175,11 @@ impl ExportRouter {
             } else {
                 true
             };
-            let remaining = crate::block::detach::remaining_after_drain(end, cache.dirty_block_count(), cache.syncing_block_count(), final_sync_ok);
+            let mut remaining = crate::block::detach::remaining_after_drain(end, cache.dirty_block_count(), cache.syncing_block_count(), final_sync_ok);
+            if ended.is_none() && !fenced_out {
+                error!("Export '{}' still has a write running {}s after its gate closed: the writer mark stays", name, END_WRITES_WAIT.as_secs());
+                remaining = remaining.max(1);
+            }
             if remaining > 0 {
                 warn!("Teardown drain for '{}' incomplete, {} blocks owed", name, remaining);
             }
@@ -7176,22 +7187,24 @@ impl ExportRouter {
             remaining
         };
 
-        // 4. Close the handler (every session that holds it ends) and drop ours (releases its Arc clone): `quiesce` below, before the clear is decided.
+        // 4. Close the handler: every session that holds it ends.
+        if let Some(h) = handler {
+            h.close();
+        }
 
-        // Bug 22: the export drained clean and nothing can write now, so the head's writer mark goes and a later fresh attach proceeds
-        // (`cache_loss`). A block dirty again (a write that landed after the drain) keeps the mark: the directory still holds it and replays it. A clear
-        // the store refuses is owed like a failed final sync: the detach is not reported and the retry clears again.
-        // The handler is closed here (or was by the attempt this one retries): nothing can write. `quiesce` is the only way to a `Quiesced`, which the clear's
-        // decision takes, so a clear is never decided before the handler is closed (`cache_loss::may_clear_mark` requires it; bug 29).
-        let quiesced = quiesce(handler);
-        let remaining = if let Some(go) = clear_go(
-            &quiesced,
-            remaining,
-            skip_drain,
-            fenced_out,
-            glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()),
-            cache.manifest_ahead(&volume_manifest),
-        ) {
+        // Bug 22: the export drained clean and nothing can write, so the head's writer mark goes and a later fresh attach proceeds
+        // (`cache_loss`). A clear the store refuses is owed like a failed final sync: the detach is not reported and the retry clears again.
+        // The clear's decision takes the `WritesEnded` of the write gate, so a mark is never cleared under a gate that could admit a write.
+        let remaining = if let Some(go) = ended.as_ref().and_then(|ended| {
+            glidefs_kernels::cache_loss::clear_go(
+                ended,
+                remaining,
+                skip_drain,
+                fenced_out,
+                glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()),
+                cache.manifest_ahead(&volume_manifest),
+            )
+        }) {
             // Before the mark goes: a drained cache whose local sync failed leaves no state behind for a later open to replay over the store.
             let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state().map_err(CacheError::Io) } else { Ok(()) };
             let cleared = match discarded {
@@ -7214,7 +7227,7 @@ impl ExportRouter {
         if !attempt {
             let refs_left = (Arc::strong_count(&cache) as u64).saturating_sub(1);
             warn!("Export '{}' keeps its cache: {} blocks owed, the detach is retried against it", name, remaining);
-            return Self::teardown_outcome(remaining, attempt, false, refs_left, retain, Some(cache), content_store, pack_index_cache, volume_manifest, metrics);
+            return Self::teardown_outcome(remaining, attempt, false, refs_left, retain, Some(cache), gate, content_store, pack_index_cache, volume_manifest, metrics);
         }
 
         // 5. Wait for the last other reference to the cache to drop, unwrap the Arc and transition through Draining state. A holder that outlives
@@ -7235,7 +7248,7 @@ impl ExportRouter {
                         glidefs_kernels::export_lifecycle::Reopen::Keep => {
                             let owed = (owned.dirty_block_count() + owned.syncing_block_count()).max(1);
                             warn!("Export '{}' keeps its cache: it cannot be opened again from its files, {} blocks are drained first", name, owed);
-                            return Self::teardown_outcome(owed, false, false, 0, retain, Some(Arc::new(owned)), content_store, pack_index_cache, volume_manifest, metrics);
+                            return Self::teardown_outcome(owed, false, false, 0, retain, Some(Arc::new(owned)), gate, content_store, pack_index_cache, volume_manifest, metrics);
                         }
                     }
                 }
@@ -7263,7 +7276,7 @@ impl ExportRouter {
             }
         };
 
-        Self::teardown_outcome(remaining, attempt, metadata_saved, refs_left, retain, kept, content_store, pack_index_cache, volume_manifest, metrics)
+        Self::teardown_outcome(remaining, attempt, metadata_saved, refs_left, retain, kept, gate, content_store, pack_index_cache, volume_manifest, metrics)
     }
 
     /// What a teardown owes and keeps (`detach_handoff::teardown_end`).
@@ -7275,6 +7288,7 @@ impl ExportRouter {
         refs_left: u64,
         retain: bool,
         kept: Option<Arc<WriteCache<Active>>>,
+        gate: Arc<WriteGate>,
         content_store: Arc<ContentStore>,
         pack_index_cache: Arc<PackIndexCache>,
         volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
@@ -7282,7 +7296,7 @@ impl ExportRouter {
     ) -> Teardown {
         let end = glidefs_kernels::detach_handoff::teardown_end(remaining, attempted, metadata_saved, refs_left, retain);
         let strand = match (end.loc, kept) {
-            (glidefs_kernels::detach_handoff::Loc::Stranded, Some(cache)) => Some(Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }),
+            (glidefs_kernels::detach_handoff::Loc::Stranded, Some(cache)) => Some(Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics, gate }),
             _ => None,
         };
         Teardown { owed: end.owed, strand }
@@ -7921,7 +7935,8 @@ mod tests {
                             break;
                         }
                         acked.store(n, Ordering::SeqCst);
-                        tokio::task::yield_now().await;
+                        // A gap between writes, so the detach's drain before the device goes can find the export clean.
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
             });

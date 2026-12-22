@@ -39,6 +39,8 @@ pub enum Phase {
     Frozen,
     /// Frozen and nothing in flight: the successor may replay.
     Cut,
+    /// The export is being torn down (a stop, a detach, a failed create): no write is admitted ever again. Nothing leaves this phase.
+    Closed,
 }
 
 /// One handler's gate.
@@ -146,6 +148,8 @@ pub open spec fn cut_spec(g: Gate) -> Option<Gate> {
         // Idempotent: a retried `freeze_all` finds the gate cut.
         Phase::Cut => Some(g),
         Phase::Serving => None,
+        // A handoff's cut of a handler a teardown closed: answered once its writes completed, and the gate stays closed.
+        Phase::Closed => if g.inflight == 0 { Some(g) } else { None },
     }
 }
 
@@ -156,6 +160,7 @@ pub open spec fn cut_spec(g: Gate) -> Option<Gate> {
         Phase::Frozen => Some(Gate { phase: Phase::Cut, inflight: g.inflight }),
         Phase::Cut => Some(g),
         Phase::Serving => None,
+        Phase::Closed => if g.inflight == 0 { Some(g) } else { None },
     }
 }
 
@@ -183,6 +188,7 @@ pub fn cut(g: Gate) -> (r: Option<Gate>)
         },
         Phase::Cut => Some(g),
         Phase::Serving => None,
+        Phase::Closed => if g.inflight == 0 { Some(g) } else { None },
     }
 }
 
@@ -192,6 +198,7 @@ pub open spec fn unfreeze_spec(g: Gate, successor_quiet: bool) -> Gate {
         Phase::Serving => g,
         Phase::Frozen => Gate { phase: Phase::Serving, inflight: g.inflight },
         Phase::Cut => if successor_quiet { Gate { phase: Phase::Serving, inflight: g.inflight } } else { g },
+        Phase::Closed => if cfg!(feature = "mut_closed_gate_reopens") { Gate { phase: Phase::Serving, inflight: g.inflight } } else { g },
     }
 }
 
@@ -201,6 +208,7 @@ pub open spec fn unfreeze_spec(g: Gate, successor_quiet: bool) -> Gate {
     match g.phase {
         Phase::Serving => g,
         Phase::Frozen | Phase::Cut => Gate { phase: Phase::Serving, inflight: g.inflight },
+        Phase::Closed => g,
     }
 }
 
@@ -220,6 +228,137 @@ pub fn unfreeze(g: Gate, successor_quiet: bool) -> (r: Gate)
                 g
             }
         },
+        // `mut_closed_gate_reopens`: an aborted handoff reopens a gate a teardown closed.
+        Phase::Closed => if cfg!(feature = "mut_closed_gate_reopens") { Gate { phase: Phase::Serving, inflight: g.inflight } } else { g },
+    }
+}
+
+/// A teardown closes the gate for good, from any phase; the writes already admitted stay counted until they complete.
+#[cfg(not(feature = "mut_teardown_leaves_gate_open"))]
+pub open spec fn close_spec(g: Gate) -> Gate {
+    Gate { phase: Phase::Closed, inflight: g.inflight }
+}
+
+/// Mutation: today's teardown, which leaves the write gate as it was.
+#[cfg(feature = "mut_teardown_leaves_gate_open")]
+pub open spec fn close_spec(g: Gate) -> Gate {
+    g
+}
+
+pub fn close(g: Gate) -> (r: Gate)
+    ensures
+        r == close_spec(g),
+{
+    if cfg!(feature = "mut_teardown_leaves_gate_open") {
+        g
+    } else {
+        Gate { phase: Phase::Closed, inflight: g.inflight }
+    }
+}
+
+/// The proof that an export acknowledges no further write: its gate is closed and nothing admitted before is still running. Built only by
+/// [`writes_ended`]. Clearing a head's writer mark takes one (`cache_loss::clear_go`), so no mark is cleared under a gate that could admit a write.
+#[derive(Debug)]
+pub struct WritesEnded {
+    #[allow(dead_code)] // the private field is what seals the type
+    sealed: (),
+}
+
+#[cfg(not(feature = "mut_writes_ended_ignores_inflight"))]
+pub open spec fn writes_ended_spec(g: Gate, zc_busy: bool) -> bool {
+    g.phase is Closed && g.inflight == 0 && !zc_busy
+}
+
+/// Mutation: a closed gate counts as ended with writes still running.
+#[cfg(feature = "mut_writes_ended_ignores_inflight")]
+pub open spec fn writes_ended_spec(g: Gate, zc_busy: bool) -> bool {
+    g.phase is Closed
+}
+
+/// `zc_busy` is whether a zero-copy write holds the data file's rotation gate, as for [`cut`].
+pub fn writes_ended(g: Gate, zc_busy: bool) -> (r: Option<WritesEnded>)
+    ensures
+        r is Some <==> writes_ended_spec(g, zc_busy),
+{
+    if matches!(g.phase, Phase::Closed) && ((g.inflight == 0 && !zc_busy) || cfg!(feature = "mut_writes_ended_ignores_inflight")) {
+        Some(WritesEnded { sealed: () })
+    } else {
+        None
+    }
+}
+
+/// Everything that is ever done to one handler's gate.
+pub enum GateOp {
+    Enter,
+    Exit,
+    Freeze,
+    Cut,
+    Unfreeze { successor_quiet: bool },
+    Hold,
+    Release { committed: bool },
+    Close,
+}
+
+pub open spec fn gate_step(g: Gate, op: GateOp) -> Gate {
+    match op {
+        GateOp::Enter => match enter_spec(g) { Some(n) => n, None => g },
+        GateOp::Exit => exit_spec(g),
+        GateOp::Freeze => freeze_spec(g),
+        GateOp::Cut => match cut_spec(g) { Some(n) => n, None => g },
+        GateOp::Unfreeze { successor_quiet } => unfreeze_spec(g, successor_quiet),
+        GateOp::Hold => succ_hold_spec(g),
+        GateOp::Release { committed } => succ_release_spec(g, committed),
+        GateOp::Close => close_spec(g),
+    }
+}
+
+pub open spec fn run_ops(g: Gate, ops: Seq<GateOp>) -> Gate
+    decreases ops.len(),
+{
+    if ops.len() == 0 { g } else { run_ops(gate_step(g, ops[0]), ops.skip(1)) }
+}
+
+/// Safety: once a teardown closed the gate and the writes admitted before have ended, no sequence of gate operations (an aborted handoff's
+/// unfreeze and a successor's release included) admits a write again, and nothing is ever in flight.
+pub proof fn thm_no_write_is_admitted_after_the_writes_ended(g: Gate, ops: Seq<GateOp>)
+    requires
+        writes_ended_spec(g, false),
+    ensures
+        writes_ended_spec(run_ops(g, ops), false),
+        enter_spec(run_ops(g, ops)) is None,
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        thm_no_write_is_admitted_after_the_writes_ended(gate_step(g, ops[0]), ops.skip(1));
+    }
+}
+
+/// A teardown's close admits no write from then on, whatever was in flight.
+pub proof fn thm_a_teardown_closes_the_gate(g: Gate)
+    ensures
+        close_spec(g).phase is Closed,
+        enter_spec(close_spec(g)) is None,
+        close_spec(g).inflight == g.inflight,
+{
+}
+
+/// Liveness partner of [`writes_ended`]: under the axiom that every admitted write completes (`exits` of them, one per write in flight), a
+/// closed gate reaches the proof.
+pub proof fn lemma_a_closed_gate_whose_writes_complete_ends(g: Gate, exits: Seq<GateOp>)
+    requires
+        g.phase is Closed,
+        exits.len() == g.inflight,
+        forall|i: int| 0 <= i < exits.len() ==> (#[trigger] exits[i]) is Exit,
+    ensures
+        writes_ended_spec(run_ops(g, exits), false),
+    decreases exits.len(),
+{
+    if exits.len() > 0 {
+        assert(exits[0] is Exit);
+        assert forall|i: int| 0 <= i < exits.skip(1).len() implies (#[trigger] exits.skip(1)[i]) is Exit by {
+            assert(exits.skip(1)[i] == exits[i + 1]);
+        }
+        lemma_a_closed_gate_whose_writes_complete_ends(gate_step(g, exits[0]), exits.skip(1));
     }
 }
 
