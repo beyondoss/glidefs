@@ -128,6 +128,8 @@ What fires: the ERROR log line, the non-zero exit (the unit goes `failed`, `syst
 
 Messages travel over an `AF_UNIX SOCK_SEQPACKET` socket at `/run/glidefs/handoff.sock`. SEQPACKET preserves message boundaries (no framing needed), delivers in-order, and supports ancillary `SCM_RIGHTS` data in the same call. Each message is bincode-serialized and fits in a 64 KiB receive buffer (handles ~1,000 exports at ~60 bytes/export + overhead).
 
+**The export list arrives whole, at any size.** A node may hold `max_exports` (20,000) volumes and a datagram holds a few hundred of them. `HELLO_ACK` states how many there are and `Exports` messages follow until that many arrived; the successor adopts nothing before (`handoff_list_kernel::list_step`). `recv` cuts a datagram bigger than its buffer and says so only in `msg_flags`, so every receive goes through `fdpass::recv_msg`, where `MSG_TRUNC` or `MSG_CTRUNC` is an error (`handoff_list_kernel::datagram_whole`). Both happen while the predecessor is still warming the successor, before the freeze. Protocol version 5: a version 4 peer, either side, gets `Abort(VersionMismatch)` in answer to HELLO, so the first deploy of this release is a restart.
+
 A separate byte-level control socket at `/run/glidefs/handoff.ctl.sock` accepts single-byte commands from `glidefs handoff` CLI and `POST /admin/handoff`: `H` (handoff), `D` (dry-run). Responses: `A` (accepted), `B` (busy), `U` (unsupported). This separates triggering from the handoff protocol itself.
 
 After `A` the daemon keeps the connection open until the handoff has an outcome, then sends `K` (ok: handoff succeeded, or dry run passed) or `F` followed by the reason up to EOF (aborted, revived, or failed). `glidefs handoff` waits for it (`--timeout-secs`, default 300) and exits non-zero on `F`, on a timeout, or on EOF with no verdict (a daemon older than the CLI sends none). `POST /admin/handoff` reads only the `A` and hangs up; the handoff runs regardless. A real handoff that succeeds sends `K` just before the predecessor exits.
@@ -332,7 +334,7 @@ Between S's WARMING-time `WriteCache::open` and P's `PredsDead`, P continues app
 
 **What the handoff protocol checks (aborts if invalid):**
 
-- Protocol version must be exactly `PROTOCOL_VERSION = 4` (both directions)
+- Protocol version must be exactly `PROTOCOL_VERSION = 5` (both directions)
 - Negotiated capabilities must include at least one common strategy
 - Successor's warmed router must contain every export named in `ExportSnapshot`
 - A contended WAL slot must belong to the passive successor’s direct parent
@@ -360,7 +362,7 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | `strategy/crh.rs` | `CrhStrategy` — the only active implementation. Predecessor: `take_ublk_server()`. Successor: `recover_handoff_devices()` with 64-wide parallelism. |
 | `strategy/piod.rs` | Placeholder for future `PiodStrategy` (kernel 6.16+, `UBLK_F_PER_IO_DAEMON`). Not implemented. |
 | `listener_registry.rs` | `ListenerRegistry` (predecessor side: `register`/`snapshot`). `InheritedFds` (successor side: `from_kinds_and_fds`/`take`). Used for SCM_RIGHTS listener inheritance. |
-| `fdpass.rs` | `sendmsg_with_fds` and `recvmsg_with_fds`. Wraps `sendmsg(2)`/`recvmsg(2)` to attach/extract `SCM_RIGHTS` ancillary data. Max 64 fds per call. |
+| `fdpass.rs` | `sendmsg_with_fds` and `recvmsg_with_fds`. Wraps `sendmsg(2)`/`recvmsg(2)` to attach/extract `SCM_RIGHTS` ancillary data. Max 64 fds per call. Also `send_msg`/`recv_msg`, the only send and receive of the handoff socket, and `send_exports`/`recv_exports`. |
 | `metrics.rs` | Atomic counters per outcome kind. Stall histogram (cumulative, Prometheus conventions). `render_prometheus()` for future HTTP exposure. |
 | `fault.rs` | Test fault injection (`--features test-fault-injection`). Reads `GLIDEFS_INJECT_FAILURE` env var; panics the process at named injection points to simulate crashes. |
 
@@ -373,7 +375,7 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | `HandoffTimeouts.cutover_wait` | 30 s | Max time S waits for CUTOVER after READY, and for PREDS_DEAD after CUTOVER. |
 | `HandoffTimeouts.alive_wait` | 60 s | Max time P waits for ALIVE after PREDS_DEAD before triggering revival. Set generously to absorb slow device recovery at high cardinality. |
 | `HandoffTimeouts.commit_wait` | 30 s | Max time S waits for COMMIT after sending ALIVE; on expiry S exits with its gates held and P (which never got to send COMMIT) revives. |
-| `RECV_BUF_BYTES` | 64 KiB | Receive buffer per message. Limits effective max exports to ~1,000 (60 bytes/export). Hardcoded. |
+| `fdpass::DATAGRAM_BYTES` | 64 KiB | Receive buffer: no message is larger. The export list is split into `Exports` messages of 32 KiB, so it does not bound the node's exports. |
 | Handoff socket path | `/run/glidefs/handoff.sock` | `AF_UNIX SOCK_SEQPACKET` socket for the two-process protocol. Configurable via CLI `--handoff-socket`. |
 | CTL socket path | `/run/glidefs/handoff.ctl.sock` | Byte-command socket for triggering handoff without SIGHUP. |
 

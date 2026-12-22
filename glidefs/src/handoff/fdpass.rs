@@ -17,7 +17,72 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::io::FromRawFd;
+use tokio::io::Interest;
 use tokio::net::UnixDatagram;
+
+use crate::handoff::protocol::{ExportSnapshot, HandoffMessage};
+use glidefs_kernels::handoff_list_kernel::{List, datagram_whole, list_step};
+
+/// The receive buffer: no message may be larger.
+pub const DATAGRAM_BYTES: usize = 64 * 1024;
+
+/// What one `Exports` message carries, by serialized size. Well under [`DATAGRAM_BYTES`] and the socket's send buffer.
+const CHUNK_BYTES: u64 = 32 * 1024;
+
+fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// Send one message, with `fds` as its ancillary data.
+pub async fn send_msg(socket: &UnixDatagram, msg: &HandoffMessage, fds: &[RawFd]) -> io::Result<()> {
+    let bytes = bincode::serialize(msg).map_err(invalid)?;
+    socket.async_io(Interest::WRITABLE, || sendmsg_with_fds(socket, &bytes, fds)).await?;
+    Ok(())
+}
+
+/// Receive one message and its fds: the only receive of the handoff socket. A datagram the kernel cut is an error.
+pub async fn recv_msg(socket: &UnixDatagram) -> io::Result<(HandoffMessage, Vec<OwnedFd>)> {
+    let mut buf = vec![0u8; DATAGRAM_BYTES];
+    let (n, fds) = socket.async_io(Interest::READABLE, || recvmsg_with_fds(socket, &mut buf)).await?;
+    let msg = bincode::deserialize(&buf[..n]).map_err(invalid)?;
+    Ok((msg, fds))
+}
+
+/// Send the export list `HELLO_ACK` announced, in as many messages as it needs.
+pub async fn send_exports(socket: &UnixDatagram, exports: &[ExportSnapshot]) -> io::Result<()> {
+    let mut chunk = Vec::new();
+    let mut bytes = 0;
+    for export in exports {
+        let size = bincode::serialized_size(export).map_err(invalid)?;
+        if bytes + size > CHUNK_BYTES && !chunk.is_empty() {
+            send_msg(socket, &HandoffMessage::Exports(std::mem::take(&mut chunk)), &[]).await?;
+            bytes = 0;
+        }
+        bytes += size;
+        chunk.push(export.clone());
+    }
+    if !chunk.is_empty() {
+        send_msg(socket, &HandoffMessage::Exports(chunk), &[]).await?;
+    }
+    Ok(())
+}
+
+/// Receive the `announced` exports. Anything but the whole list is an error.
+pub async fn recv_exports(socket: &UnixDatagram, announced: u64) -> io::Result<Vec<ExportSnapshot>> {
+    let mut exports = Vec::new();
+    loop {
+        match list_step(announced, exports.len() as u64) {
+            List::Complete => return Ok(exports),
+            List::Over => return Err(invalid(format!("{} exports arrived, {announced} announced", exports.len()))),
+            List::More => match recv_msg(socket).await?.0 {
+                HandoffMessage::Exports(chunk) if !chunk.is_empty() => exports.extend(chunk),
+                other => {
+                    return Err(invalid(format!("expected exports ({} of {announced} arrived), got {other:?}", exports.len())));
+                }
+            },
+        }
+    }
+}
 
 /// Maximum fds we ever pass in one cmsg. Linux's hard cap is 253 per
 /// SCM_RIGHTS message; we stay well below to keep buffers cheap.
@@ -166,6 +231,15 @@ pub fn recvmsg_with_fds(
         }
     }
 
+    // The fds are owned above first, so an error closes them.
+    let (data_cut, control_cut) = (msghdr.msg_flags & libc::MSG_TRUNC != 0, msghdr.msg_flags & libc::MSG_CTRUNC != 0);
+    if !datagram_whole(data_cut, control_cut) {
+        return Err(invalid(format!(
+            "a handoff message was cut on receive (data {data_cut}, fds {control_cut}; buffer {} bytes)",
+            buf.len()
+        )));
+    }
+
     Ok((received as usize, fds))
 }
 
@@ -173,6 +247,55 @@ pub fn recvmsg_with_fds(
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    fn seqpacket_pair() -> (UnixDatagram, UnixDatagram) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors socketpair writes.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        // SAFETY: each descriptor is new and owned by nothing else.
+        let wrap = |fd| UnixDatagram::from_std(unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(fd) }).unwrap();
+        (wrap(fds[0]), wrap(fds[1]))
+    }
+
+    fn snapshot(i: u64) -> ExportSnapshot {
+        ExportSnapshot {
+            name: format!("sandbox-volume-{i:08}-0123456789abcdef"),
+            pool: "sandbox-pool".into(),
+            size_bytes: 10 << 30,
+            readonly: false,
+            last_wal_seq: i,
+            ublk_dev_id: Some(i as i32),
+            generation: 7,
+            lease_revision: 3,
+        }
+    }
+
+    /// The default `max_exports`, over the socket type the handoff uses, with the reader running behind the writer.
+    #[tokio::test]
+    async fn a_list_of_a_full_node_arrives_whole() {
+        let (a, b) = seqpacket_pair();
+        let sent: Vec<_> = (0..20_000).map(snapshot).collect();
+        let (wrote, got) = tokio::join!(send_exports(&a, &sent), recv_exports(&b, sent.len() as u64));
+        wrote.unwrap();
+        assert_eq!(format!("{:?}", got.unwrap()), format!("{sent:?}"));
+    }
+
+    #[tokio::test]
+    async fn a_datagram_bigger_than_the_buffer_is_an_error() {
+        let (a, b) = seqpacket_pair();
+        send_msg(&a, &HandoffMessage::StrategyMsg { strategy: "x".into(), payload: vec![0; DATAGRAM_BYTES] }, &[]).await.unwrap();
+        let err = recv_msg(&b).await.expect_err("a cut datagram");
+        assert!(err.to_string().contains("cut on receive"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_list_cut_short_by_the_sender_is_an_error() {
+        let (a, b) = seqpacket_pair();
+        send_exports(&a, &[snapshot(0)]).await.unwrap();
+        drop(a);
+        assert!(recv_exports(&b, 2).await.is_err());
+    }
 
     #[tokio::test]
     async fn fd_round_trip() {
