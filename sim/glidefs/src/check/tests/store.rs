@@ -42,6 +42,8 @@ enum Bug {
     StaleSnapshotOk,
     /// A replaced holder's drain is refused, after it published what it had (#141, a late cut).
     LatePublish,
+    /// A killed daemon loses the newest write of a page, answered or not (the open taken for one after a power loss).
+    KillLoses,
 }
 
 /// One page: the values a crash could leave (oldest first, the newest is what reads see) and those the store could hold. Each with its number.
@@ -360,10 +362,11 @@ impl Store {
     }
 
     fn crash(&mut self, node: NodeId) {
-        let torn = self.chance(2);
+        // A kill leaves the machine and its page cache: nothing moves.
+        let killed = self.chance(2);
         self.abandon(node);
         self.forget_stale(node);
-        self.h.down(node, if torn { DiskLeft::SyncedAtLeast } else { DiskLeft::Whole });
+        self.h.down(node, if killed { DiskLeft::Whole } else { DiskLeft::SyncedAtLeast });
         let bug = self.bug;
         for v in self.vols.values_mut() {
             if v.stale.as_ref().is_some_and(|s| s.0 == node) {
@@ -373,6 +376,12 @@ impl Store {
                 continue;
             }
             for c in &mut v.pages {
+                if killed {
+                    if bug == Bug::KillLoses && c.disk.len() > 1 {
+                        c.disk.pop();
+                    }
+                    continue;
+                }
                 c.fork_of_crash = c.disk.iter().map(|x| x.1).collect();
                 let keep = self.rng.below(c.disk.len());
                 c.disk.truncate(keep + 1);
@@ -381,7 +390,7 @@ impl Store {
                 {
                     c.disk = vec![(0, old)];
                 }
-                if torn && c.disk.len() > 1 && self.rng.below(8) == 0 {
+                if c.disk.len() > 1 && self.rng.below(8) == 0 {
                     // The newest write, which no flush covered, reached the disk in part.
                     c.disk.last_mut().expect("never empty").1 = Page::Garbage;
                 }
@@ -600,8 +609,9 @@ fn a_correct_store_always_passes() {
 #[test]
 fn every_broken_store_is_caught() {
     use Bug::*;
-    let bugs: [(Bug, &[&str]); 16] = [
+    let bugs: [(Bug, &[&str]); 17] = [
         (DropsFlushed, &["lost_flushed_write"]),
+        (KillLoses, &["lost_acked_write"]),
         (StaleRead, &["stale_read"]),
         (Garbage, &["garbage"]),
         (Foreign, &["future_or_foreign_write", "stale_read"]),
