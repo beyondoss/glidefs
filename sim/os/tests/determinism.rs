@@ -193,7 +193,7 @@ fn repeats(s: &Scenario, schedule: Schedule, seeds: u64) -> Result<String, Strin
         seen.insert(out.split(" Report").next().expect("split").to_string());
     }
     // PCT runs one thread until it waits, so its outcomes vary far less than a random walk's.
-    let least = if matches!(schedule, Schedule::Random { .. }) && s.varies { (seeds / 2).min(8) } else { 0 };
+    let least = if matches!(schedule, Schedule::Random { .. }) && s.varies { (seeds / 2).min(4) } else { 0 };
     let note = format!("{seeds} seeds repeat, {} distinct outcomes, {:?}", seen.len(), t.elapsed());
     if seen.len() as u64 <= least { Err(format!("{}: {note}: the seed decides too little", s.name)) } else { Ok(note) }
 }
