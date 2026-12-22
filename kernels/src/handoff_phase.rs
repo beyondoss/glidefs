@@ -529,6 +529,8 @@ pub open spec fn commit_delivered(evs: Seq<Release>) -> bool {
 
 /// A wait that ended never raises the rank, never changes the count in flight, and one with a COMMIT leaves the gate admitting.
 proof fn lemma_a_release_never_raises_the_rank(g: Gate, r: Release)
+    requires
+        !(g.phase is Closed),
     ensures
         gate_rank(succ_release_spec(g, r.committed)) <= gate_rank(g),
         succ_release_spec(g, r.committed).inflight == g.inflight,
@@ -558,6 +560,7 @@ proof fn lemma_a_admitting_gate_stays(g: Gate, evs: Seq<Release>)
 pub proof fn lemma_a_fair_commit_opens_the_held_gate(g: Gate, evs: Seq<Release>)
     requires
         g.inflight < u64::MAX,
+        !(g.phase is Closed),
         commit_delivered(evs),
     ensures
         enter_spec(run_gate(g, evs)) is Some,
@@ -701,6 +704,8 @@ pub open spec fn inv(w: World) -> bool {
     &&& w.succ_served ==> w.committed
     &&& w.committed ==> w.gate.phase is Cut && w.fgate.phase is Cut
     &&& w.committed ==> !w.p_resumed
+    // A teardown's close is no handoff event: an export being torn down has left the handoff.
+    &&& !(w.gate.phase is Closed) && !(w.fgate.phase is Closed) && !(w.sgate.phase is Closed)
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant()
@@ -952,6 +957,8 @@ pub proof fn lemma_a_frozen_gate_reaches_cut(g: Gate)
 /// Liveness partner of the refusal in `unfreeze` on a cut gate: once the successor is gone, the gate serves again. Fairness axiom: a successor
 /// that died is eventually reaped.
 pub proof fn lemma_a_quiet_successor_lets_the_cut_gate_serve(g: Gate)
+    requires
+        !(g.phase is Closed),
     ensures
         unfreeze_spec(g, true).phase is Serving,
         g.phase is Frozen ==> unfreeze_spec(g, false).phase is Serving,
