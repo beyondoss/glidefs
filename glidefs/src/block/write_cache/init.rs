@@ -480,6 +480,8 @@ impl WriteCache<Initializing> {
             flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
             flush_group_cv: parking_lot::Condvar::new(),
             #[cfg(test)]
+            meta_write_fails: AtomicBool::new(false),
+            #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
             #[cfg(feature = "test-utils")]
@@ -742,6 +744,8 @@ impl WriteCache<Initializing> {
             rotation_dir_sync_failures: AtomicU64::new(0),
             flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
             flush_group_cv: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            meta_write_fails: AtomicBool::new(false),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
