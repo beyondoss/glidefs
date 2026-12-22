@@ -379,7 +379,7 @@ async fn dir_and_head_agree(dir: &TempDir, state: &Arc<dyn ObjectStore>) -> Chec
         None => return Ok(()),
     };
     let local = match std::fs::read(dir.path().join(format!("{VOL}.attach"))) {
-        Ok(b) => Local::Attached(u128::from_le_bytes(b.as_slice().try_into().map_err(|_| "the attach file is not 16 bytes".to_string())?)),
+        Ok(b) => Local::Attached(u128::from_le_bytes(b.get(..16).filter(|p| b == glidefs::block::local_record::seal(p)).and_then(|p| p.try_into().ok()).ok_or_else(|| "the attach file does not check".to_string())?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Local::Absent,
         Err(e) => return Err(e.to_string()),
     };
@@ -414,7 +414,7 @@ async fn replay(op: Op) -> usize {
             let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
             // The fork's child is born with its writer's mark (bug 26) and its id was persisted before that CAS, in either directory state.
             if let Some(r) = heads_at_k.heads().unwrap().read("child").await.unwrap().filter(|r| r.head().mark != 0) {
-                std::fs::write(dir_b.path().join("child.attach"), r.head().mark.to_le_bytes()).unwrap();
+                std::fs::write(dir_b.path().join("child.attach"), glidefs::block::local_record::seal(&r.head().mark.to_le_bytes())).unwrap();
             }
             if dir_state == Dir::Ahead {
                 // Red control (a harness break): `G4_SKIP_AHEAD_PREFIX=<k>` skips that prefix silently, as the old `continue` did; the count check below must go red.
@@ -429,11 +429,11 @@ async fn replay(op: Op) -> usize {
                 // (`WriteCache::install_held_token`): the directory holds it. Without it the directory is one another writer has passed.
                 let tok = heads_at_k.heads().unwrap().read(VOL).await.unwrap().expect("a marked head").head().tok;
                 let held = [((tok >> 64) as u64).to_le_bytes(), (tok as u64).to_le_bytes()].concat();
-                std::fs::write(dir_b.path().join(format!("{VOL}.token")), held).unwrap();
-                std::fs::write(dir_b.path().join(format!("{VOL}.attach")), ahead_id(k).to_le_bytes()).unwrap();
+                std::fs::write(dir_b.path().join(format!("{VOL}.token")), glidefs::block::local_record::seal(&held)).unwrap();
+                std::fs::write(dir_b.path().join(format!("{VOL}.attach")), glidefs::block::local_record::seal(&ahead_id(k).to_le_bytes())).unwrap();
                 ahead += 1;
             } else if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
-                std::fs::write(dir_b.path().join(format!("{VOL}.attach")), r.head().mark.to_le_bytes()).unwrap();
+                std::fs::write(dir_b.path().join(format!("{VOL}.attach")), glidefs::block::local_record::seal(&r.head().mark.to_le_bytes())).unwrap();
             }
             checked += 1;
             let b = Arc::new(node(&dir_b, Arc::clone(&state)).await);

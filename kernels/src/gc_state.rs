@@ -70,12 +70,17 @@ pub fn mark_age(of_this_object: bool, marked_ms: u64, now_ms: u64, grace_ms: u64
     (ours, ours && now_ms >= marked_ms && now_ms - marked_ms >= grace_ms)
 }
 
-/// Whether a run covered everything: every pool it found was judged to the end, the database-wide sweeps ran to the end, and it was not stopped.
-pub fn run_complete(found: usize, judged: usize, sweeps_done: bool, stopped: bool) -> (complete: bool)
-    ensures complete <==> judged == found && sweeps_done && !stopped,
+/// What a run may say of itself. `covered`: every pool it found was judged to the end, the database-wide sweeps ran to the end and it was not
+/// stopped. `complete`: covered, and `--max-deletes` left nothing. `ok` (exit 0): covered and nothing failed; the delete limit alone is not a failure.
+pub fn run_verdict(found: usize, judged: usize, sweeps_done: bool, stopped: bool, limit_reached: bool, no_faults: bool) -> (r: (bool, bool))
+    ensures
+        r.0 <==> judged == found && sweeps_done && !stopped && !limit_reached,
+        r.1 <==> judged == found && sweeps_done && !stopped && no_faults,
 {
     // Mutation `mut_gc_coverage_unchecked`: a pool that was not judged does not count against the run.
-    (judged == found || cfg!(feature = "mut_gc_coverage_unchecked")) && sweeps_done && !stopped
+    let covered = (judged == found || cfg!(feature = "mut_gc_coverage_unchecked")) && sweeps_done && !stopped;
+    // Mutation `mut_gc_limit_unreported`: a run that left deletes over calls itself complete.
+    (covered && (!limit_reached || cfg!(feature = "mut_gc_limit_unreported")), covered && no_faults)
 }
 
 } // verus!

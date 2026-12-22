@@ -242,7 +242,7 @@ pub fn info(s: Site) -> SiteInfo {
     match s {
         GcListChunks => s!("collector: LIST chunks/ (packs and markers, one listing), pages", GC, "let mut stream = content_store.object_store().list(Some(&chunks_prefix));"),
         GcScanAfter => s!("collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests)", GC, "while let Some(class) = scan_after(prev) {"),
-        GcListHeads => s!("collector: LIST the heads (the head register), the first class of a scan", GC, "let names = match heads.names().await {"),
+        GcListHeads => s!("collector: LIST the heads (the head register), the first class of a scan", GC, "let names = match names_of(&heads, known).await {"),
         GcGetHead => s!("collector: GET one listed head (a Creating child head is a root)", GC, "heads.read(&name).await.map_err(|e| anyhow::anyhow!(\"failed to read head {name}: {e}\"))?"),
         GcListSnapshots => s!("collector: LIST snapshots/, pages", GC, ".list(Some(&snap_prefix))"),
         GcGetSnapshot => s!("collector: GET one listed snapshot (16 wide, any order)", GC, "failed to fetch snapshot manifest {}"),
@@ -374,7 +374,7 @@ pub fn info(s: Site) -> SiteInfo {
         WpRetireSync => s!("flush cycle: copies from the flushing file are made durable before it goes", "glidefs/src/block/write_cache/flush.rs", "match crate::task::spawn_blocking_named(\"sync-data\", move || inner.sync_data()).await {"),
         WpUnlink => s!("flush cycle: the flushing file is unlinked (a directory change)", "glidefs/src/block/write_cache/flush.rs", "match tokio::fs::remove_file(self.inner.config.flushing_path()).await {"),
         WpFloor => s!("recovery: the WAL sequence from which replay starts (durability::replay_floor)", "glidefs/src/block/write_cache/init.rs", "let wal_min_seq = glidefs_kernels::durability::replay_floor("),
-        WpReplay => s!("recovery: the WAL is replayed after a power loss; every record is judged and only those below a durable marker mark their block", "glidefs/src/block/write_cache/init.rs", "let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly) {"),
+        WpReplay => s!("recovery: the WAL is replayed after a power loss; every record is judged and only those below a durable marker mark their block", "glidefs/src/block/write_cache/init.rs", "let replay = Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly, whole)?;"),
         WpRecordVerdict => s!("recovery: one WAL record's verdict, torn or corrupt (durability::wal_record_verdict)", "glidefs/src/block/wal.rs", "let judged = wal_record_verdict("),
         WpReplayAction => s!("recovery: whether a replayed record marks its block (durability::replay_action)", "glidefs/src/block/wal.rs", "match replay_action(false, rec.entry.sequence, out.trusted_below, power_loss) {"),
         WpRecoverPlan => s!("recovery: the plan (durability::recover_plan): refuse a corrupt WAL, copy back and sync before the unlink", "glidefs/src/block/write_cache/init.rs", "let plan = match glidefs_kernels::durability::recover_plan("),

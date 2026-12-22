@@ -158,7 +158,7 @@ async fn a_pool_with_an_unreadable_root_makes_the_run_incomplete() {
     let stats = run(&s3, HOUR, &CancellationToken::new()).await;
     assert_eq!((stats.pools_found, stats.pools_judged), (2, 1));
     assert_eq!(stats.pools_unjudged, ["db/exports/b"]);
-    assert!(!stats.complete());
+    assert!(!stats.verdict().0);
     exit_verdict(&stats).unwrap_err();
     assert!(stored(&s3, &pool_key("db", "db/exports/a")).await.is_some());
 }
@@ -198,7 +198,7 @@ async fn a_stopped_run_is_not_complete() {
     let stop = CancellationToken::new();
     stop.cancel();
     let stats = run(&s3, Duration::ZERO, &stop).await;
-    assert!(stats.stopped && !stats.complete());
+    assert!(stats.stopped && !stats.verdict().0);
     assert_eq!(stats.packs_deleted, 0);
     exit_verdict(&stats).unwrap_err();
 }
@@ -233,6 +233,43 @@ async fn a_tiny_delete_budget_reaches_every_pool() {
     panic!("30 runs left a pool untouched: {left:?}");
 }
 
+/// Whatever was tried and did not happen fails the run; what a healthy run keeps does not.
+#[test]
+fn a_skip_that_will_not_heal_by_waiting_fails_the_run() {
+    macro_rules! one {
+        ($field:ident) => {
+            GcStats { $field: 1, ..GcStats::default() }
+        };
+    }
+    for stats in [
+        one!(deletes_not_sent),
+        one!(pass_deletes_failed),
+        one!(pack_deletes_failed),
+        one!(blob_deletes_failed),
+        one!(claims_kept),
+        one!(claims_failed),
+        one!(claims_undeleted),
+        one!(stale_claims_undeleted),
+        one!(markers_unreadable),
+        one!(markers_undeleted),
+        one!(markers_unknown_holder),
+        one!(index_unreadable),
+        one!(index_deletes_failed),
+        one!(creating_heads_failed),
+        one!(base_claims_failed),
+        one!(chunks_record_undeleted),
+        one!(leases_unreaped),
+        one!(roots_incomplete),
+    ] {
+        exit_verdict(&stats).unwrap_err();
+    }
+    for stats in [one!(markers_held_unpublished), one!(leases_waiting), one!(pass_snapshots_waiting), one!(empty_head_listings), one!(state_superseded), one!(budget_denied)] {
+        exit_verdict(&stats).unwrap();
+    }
+    // A pass counts a key the delete budget refused among its failed deletes.
+    exit_verdict(&GcStats { pass_deletes_failed: 2, pass_budget_denied: 2, ..GcStats::default() }).unwrap();
+}
+
 /// The line the scheduled job's alarms read: its message, its field names, their order and their values, as text.
 #[test]
 fn the_summary_line_is_what_the_alarms_match() {
@@ -255,17 +292,26 @@ fn the_summary_line_is_what_the_alarms_match() {
         String::from_utf8(out.0.lock().unwrap().clone()).unwrap().trim().to_string()
     };
     let mut stats = GcStats { discovered: true, pools_found: 3, pools_judged: 3, packs_deleted: 2, bytes_deleted: 200, budget_denied: 5, ..GcStats::default() };
+    // The delete limit: the run exits 0 and does not call itself complete.
+    exit_verdict(&stats).unwrap();
     assert_eq!(
         line(&stats, false),
-        "INFO glidefs::cli::gc: gc_run_summary ok=true complete=true stopped=false dry_run=false pools_found=3 pools_judged=3 pools_missed=0 \
+        "INFO glidefs::cli::gc: gc_run_summary ok=true complete=false limit_reached=true stopped=false dry_run=false pools_found=3 pools_judged=3 pools_missed=0 \
          packs_deleted=2 bytes_deleted=200 deletes_left_over=5 failures=0 state_superseded=0 seconds=7"
     );
+    stats.budget_denied = 0;
+    assert_eq!(
+        line(&stats, false),
+        "INFO glidefs::cli::gc: gc_run_summary ok=true complete=true limit_reached=false stopped=false dry_run=false pools_found=3 pools_judged=3 pools_missed=0 \
+         packs_deleted=2 bytes_deleted=200 deletes_left_over=0 failures=0 state_superseded=0 seconds=7"
+    );
+    stats.budget_denied = 5;
     // A stopped run: not complete, and what its own stop refused is not the delete limit's.
     stats.stopped = true;
     stats.pools_judged = 1;
     assert_eq!(
         line(&stats, true),
-        "INFO glidefs::cli::gc: gc_run_summary ok=true complete=false stopped=true dry_run=true pools_found=3 pools_judged=1 pools_missed=2 \
+        "INFO glidefs::cli::gc: gc_run_summary ok=true complete=false limit_reached=false stopped=true dry_run=true pools_found=3 pools_judged=1 pools_missed=2 \
          packs_deleted=2 bytes_deleted=200 deletes_left_over=0 failures=0 state_superseded=0 seconds=7"
     );
 }

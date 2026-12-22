@@ -29,6 +29,7 @@ use object_store::{PutMode, PutOptions, PutPayload};
 use tracing::{error, info, warn};
 
 use super::GcStats;
+use super::register::{HOLD_EVERY, PoolRegister};
 use crate::block::content_store::ContentStore;
 use crate::block::pack_ref::PackRef;
 use crate::block::volume_manifest::VolumeManifest;
@@ -76,6 +77,7 @@ pub(super) async fn collect(
     dry_run: bool,
     pool_drained: bool,
     stats: &mut GcStats,
+    meter: Option<&PoolRegister>,
 ) {
     let base = cs.base_path().to_string();
     let heads = match cs.heads() {
@@ -99,10 +101,22 @@ pub(super) async fn collect(
     // A DynamoDB pool: the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
     let ddb = cs.meta().is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
     for n in 1..=PASSES_PER_RUN {
-        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default(), sizes: Default::default() };
+        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default(), sizes: Default::default(), meter };
         let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets, ddb).await;
         // Only what this pass listed can be answered from the memo in the next.
         memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
+        if let Some(meter) = meter
+            && n < PASSES_PER_RUN
+        {
+            // The next pass holds its listing and the names the memo keeps of this one's roots.
+            let names: usize = memo.lock().unwrap().values().map(|(_, d)| dec_names(d)).sum();
+            let keys = io.listed.lock().unwrap().len() + names;
+            if let Err(e) = meter.hold(keys).await {
+                error!(prefix = %base, error = %e, "the pool's keys could not be charged to the run: no further pass");
+                stats.pass_no_verdict += 1;
+                return;
+            }
+        }
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
         stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
         stats.bytes_deleted += io.counts.bytes_deleted.load(Ordering::Relaxed);
@@ -170,6 +184,15 @@ pub(super) struct Io<'a> {
     pub listed: Mutex<HashMap<Vec<u8>, Option<String>>>,
     /// The size each `p/` and `m/` key's LIST showed in this pass.
     pub sizes: Mutex<HashMap<Vec<u8>, u64>>,
+    /// The run's count of the keys its pools hold.
+    pub meter: Option<&'a PoolRegister>,
+}
+
+fn dec_names(d: &Dec) -> usize {
+    match d {
+        Dec::Snap { names } | Dec::Base { names } => names.len(),
+        _ => 0,
+    }
 }
 
 fn path(key: &[u8]) -> Option<ObjectPath> {
@@ -236,6 +259,11 @@ impl Io<'_> {
         let h = format!("{}/h/", self.base).into_bytes();
         let s = format!("{}/s/", self.base).into_bytes();
         let keys = if prefix == h {
+            // `p/` and `m/` are listed by now, and held while this listing is waited for.
+            if let Err(e) = self.charge().await {
+                warn!(error = %e, "the pass's keys could not be charged to the run");
+                return err(prefix);
+            }
             match self.heads.names().await {
                 Ok(names) => names
                     .iter()
@@ -273,6 +301,12 @@ impl Io<'_> {
                             self.sizes.lock().unwrap().insert(key.clone(), m.size);
                         }
                         out.push(Listed { key, size: m.size });
+                        if out.len() % HOLD_EVERY == 0
+                            && let Err(e) = self.charge().await
+                        {
+                            warn!(error = %e, "the pass's keys could not be charged to the run");
+                            return err(prefix);
+                        }
                     }
                     Err(e) => {
                         warn!(prefix = %p, error = %e, "a listing failed");
@@ -286,6 +320,13 @@ impl Io<'_> {
             out
         };
         Obs::Page { prefix, keys, next: None }
+    }
+
+    /// Charge the run's budget with the keys this pass holds; past it, wait. An error: the run takes no more turns.
+    async fn charge(&self) -> crate::metastore::Result<()> {
+        let Some(meter) = self.meter else { return Ok(()) };
+        let keys = self.listed.lock().unwrap().len();
+        meter.hold(keys).await
     }
 
     /// Does the pool still hold an old-layout snapshot object?

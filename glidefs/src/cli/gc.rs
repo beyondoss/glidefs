@@ -31,6 +31,7 @@ use crate::config::Settings;
 use crate::parse_object_store::parse_url_opts;
 
 mod pass;
+mod register;
 mod state;
 
 // ---------------------------------------------------------------------------
@@ -260,6 +261,10 @@ struct GcStats {
     base_claims_failed: usize,
     /// Prefixes the total-wipe guard refused (no head, yet packs or snapshots): nothing in them was judged or deleted, and the run exits non-zero.
     total_wipe_refused: usize,
+    /// Head listings the run's pools waited on that failed (`register`): those pools kept everything.
+    head_listings_failed: usize,
+    /// Root scans whose head listing held no head.
+    empty_head_listings: usize,
     // The v5.1 `p/` pass (`gc_pass::Gc`, `gc/pass.rs`): passes that ended with a verdict, passes that did not (nothing deleted by them), and what the
     // last pass of each pool found and removed.
     passes_done: usize,
@@ -279,6 +284,8 @@ struct GcStats {
     pass_pending_unnamed_bytes: u64,
     /// Keys of a licensed delete the run's `--max-deletes` budget refused (left for the next run).
     pass_budget_denied: usize,
+    /// `oci/` blobs decided dead whose DELETE failed: they stay, retried next run.
+    blob_deletes_failed: usize,
     /// Scans of a pool's roots that did not finish (a root that cannot be read, a pass record that did not stand): everything they guard was kept.
     roots_incomplete: usize,
     /// Bytes of the packs and spills deleted.
@@ -298,99 +305,303 @@ struct GcStats {
 
 impl GcStats {
     fn merge(&mut self, other: GcStats) {
-        self.prefixes_scanned += other.prefixes_scanned;
-        self.manifests_scanned += other.manifests_scanned;
-        self.creating_heads_reaped += other.creating_heads_reaped;
-        self.creating_heads_failed += other.creating_heads_failed;
-        self.base_claims_reaped += other.base_claims_reaped;
-        self.base_claims_failed += other.base_claims_failed;
-        self.claims_failed += other.claims_failed;
-        self.total_wipe_refused += other.total_wipe_refused;
-        self.manifest_errors += other.manifest_errors;
-        self.markers_held_unpublished += other.markers_held_unpublished;
-        self.markers_unknown_holder += other.markers_unknown_holder;
-        self.markers_unreadable += other.markers_unreadable;
-        self.markers_undeleted += other.markers_undeleted;
-        self.base_claims_failed += other.base_claims_failed;
-        self.leases_taken += other.leases_taken;
-        self.leases_reaped += other.leases_reaped;
-        self.leases_waiting += other.leases_waiting;
-        self.claims_expired += other.claims_expired;
-        self.chunks_record_not_begun += other.chunks_record_not_begun;
-        self.chunks_record_lost += other.chunks_record_lost;
-        self.chunks_record_undeleted += other.chunks_record_undeleted;
-        self.leases_unreaped += other.leases_unreaped;
-        self.prefix_failures += other.prefix_failures;
-        self.corrupt_leases += other.corrupt_leases;
-        self.claims_undeleted += other.claims_undeleted;
-        self.pack_deletes_failed += other.pack_deletes_failed;
-        self.claims_kept += other.claims_kept;
-        self.stale_claims_removed += other.stale_claims_removed;
-        self.stale_claims_undeleted += other.stale_claims_undeleted;
-        self.deletes_not_sent += other.deletes_not_sent;
-        self.budget_denied += other.budget_denied;
-        self.token_collisions += other.token_collisions;
-        self.live_packs += other.live_packs;
-        self.known_packs += other.known_packs;
-        self.dead_found += other.dead_found;
-        self.eligible_for_deletion += other.eligible_for_deletion;
-        self.packs_deleted += other.packs_deleted;
-        self.snapshots_checked += other.snapshots_checked;
-        self.live_layers += other.live_layers;
-        self.dead_layers_found += other.dead_layers_found;
-        self.eligible_layers += other.eligible_layers;
-        self.layers_deleted += other.layers_deleted;
-        self.live_oci_blobs += other.live_oci_blobs;
-        self.oci_blobs_dead_found += other.oci_blobs_dead_found;
-        self.oci_blobs_deleted += other.oci_blobs_deleted;
-        self.index_entries_checked += other.index_entries_checked;
-        self.index_orphans_found += other.index_orphans_found;
-        self.index_orphans_deleted += other.index_orphans_deleted;
-        self.index_unreadable += other.index_unreadable;
-        self.index_deletes_failed += other.index_deletes_failed;
-        self.passes_done += other.passes_done;
-        self.pass_no_verdict += other.pass_no_verdict;
-        self.pass_own_record_lost += other.pass_own_record_lost;
-        self.pass_legacy_snapshots_refused += other.pass_legacy_snapshots_refused;
-        self.pass_candidates += other.pass_candidates;
-        self.pass_heads += other.pass_heads;
-        self.pass_packs_deleted += other.pass_packs_deleted;
-        self.pass_snapshots_removed += other.pass_snapshots_removed;
-        self.pass_tombs_removed += other.pass_tombs_removed;
-        self.pass_deletes_failed += other.pass_deletes_failed;
-        self.pass_snapshots_waiting += other.pass_snapshots_waiting;
-        self.pass_pending_unnamed += other.pass_pending_unnamed;
-        self.pass_pending_unnamed_bytes = self.pass_pending_unnamed_bytes.saturating_add(other.pass_pending_unnamed_bytes);
-        self.pass_budget_denied += other.pass_budget_denied;
-        self.roots_incomplete += other.roots_incomplete;
-        self.bytes_deleted += other.bytes_deleted;
-        self.state_failures += other.state_failures;
-        self.state_superseded += other.state_superseded;
-        self.sweeps_unfinished += other.sweeps_unfinished;
+        // The pattern names every count: a new one does not compile until it is merged. The coverage fields are set by `gc_orchestrate` alone.
+        let GcStats {
+            prefixes_scanned,
+            manifests_scanned,
+            manifest_errors,
+            markers_held_unpublished,
+            markers_unknown_holder,
+            markers_unreadable,
+            markers_undeleted,
+            claims_failed,
+            leases_taken,
+            leases_reaped,
+            leases_waiting,
+            claims_expired,
+            chunks_record_not_begun,
+            chunks_record_lost,
+            chunks_record_undeleted,
+            leases_unreaped,
+            prefix_failures,
+            corrupt_leases,
+            claims_undeleted,
+            pack_deletes_failed,
+            claims_kept,
+            stale_claims_removed,
+            stale_claims_undeleted,
+            deletes_not_sent,
+            token_collisions,
+            budget_denied,
+            live_packs,
+            known_packs,
+            dead_found,
+            eligible_for_deletion,
+            packs_deleted,
+            snapshots_checked,
+            live_layers,
+            dead_layers_found,
+            eligible_layers,
+            layers_deleted,
+            live_oci_blobs,
+            oci_blobs_dead_found,
+            oci_blobs_deleted,
+            index_entries_checked,
+            index_orphans_found,
+            index_orphans_deleted,
+            index_unreadable,
+            index_deletes_failed,
+            creating_heads_reaped,
+            creating_heads_failed,
+            base_claims_reaped,
+            base_claims_failed,
+            total_wipe_refused,
+            head_listings_failed,
+            empty_head_listings,
+            passes_done,
+            pass_no_verdict,
+            pass_own_record_lost,
+            pass_legacy_snapshots_refused,
+            pass_candidates,
+            pass_heads,
+            pass_packs_deleted,
+            pass_snapshots_removed,
+            pass_tombs_removed,
+            pass_deletes_failed,
+            pass_snapshots_waiting,
+            pass_pending_unnamed,
+            pass_pending_unnamed_bytes,
+            pass_budget_denied,
+            blob_deletes_failed,
+            roots_incomplete,
+            bytes_deleted,
+            state_failures,
+            state_superseded,
+            discovered: _,
+            pools_found: _,
+            pools_judged: _,
+            pools_unjudged: _,
+            sweeps_unfinished,
+            stopped: _,
+        } = other;
+        self.prefixes_scanned += prefixes_scanned;
+        self.manifests_scanned += manifests_scanned;
+        self.manifest_errors += manifest_errors;
+        self.markers_held_unpublished += markers_held_unpublished;
+        self.markers_unknown_holder += markers_unknown_holder;
+        self.markers_unreadable += markers_unreadable;
+        self.markers_undeleted += markers_undeleted;
+        self.claims_failed += claims_failed;
+        self.leases_taken += leases_taken;
+        self.leases_reaped += leases_reaped;
+        self.leases_waiting += leases_waiting;
+        self.claims_expired += claims_expired;
+        self.chunks_record_not_begun += chunks_record_not_begun;
+        self.chunks_record_lost += chunks_record_lost;
+        self.chunks_record_undeleted += chunks_record_undeleted;
+        self.leases_unreaped += leases_unreaped;
+        self.prefix_failures += prefix_failures;
+        self.corrupt_leases += corrupt_leases;
+        self.claims_undeleted += claims_undeleted;
+        self.pack_deletes_failed += pack_deletes_failed;
+        self.claims_kept += claims_kept;
+        self.stale_claims_removed += stale_claims_removed;
+        self.stale_claims_undeleted += stale_claims_undeleted;
+        self.deletes_not_sent += deletes_not_sent;
+        self.token_collisions += token_collisions;
+        self.budget_denied += budget_denied;
+        self.live_packs += live_packs;
+        self.known_packs += known_packs;
+        self.dead_found += dead_found;
+        self.eligible_for_deletion += eligible_for_deletion;
+        self.packs_deleted += packs_deleted;
+        self.snapshots_checked += snapshots_checked;
+        self.live_layers += live_layers;
+        self.dead_layers_found += dead_layers_found;
+        self.eligible_layers += eligible_layers;
+        self.layers_deleted += layers_deleted;
+        self.live_oci_blobs += live_oci_blobs;
+        self.oci_blobs_dead_found += oci_blobs_dead_found;
+        self.oci_blobs_deleted += oci_blobs_deleted;
+        self.index_entries_checked += index_entries_checked;
+        self.index_orphans_found += index_orphans_found;
+        self.index_orphans_deleted += index_orphans_deleted;
+        self.index_unreadable += index_unreadable;
+        self.index_deletes_failed += index_deletes_failed;
+        self.creating_heads_reaped += creating_heads_reaped;
+        self.creating_heads_failed += creating_heads_failed;
+        self.base_claims_reaped += base_claims_reaped;
+        self.base_claims_failed += base_claims_failed;
+        self.total_wipe_refused += total_wipe_refused;
+        self.head_listings_failed += head_listings_failed;
+        self.empty_head_listings += empty_head_listings;
+        self.passes_done += passes_done;
+        self.pass_no_verdict += pass_no_verdict;
+        self.pass_own_record_lost += pass_own_record_lost;
+        self.pass_legacy_snapshots_refused += pass_legacy_snapshots_refused;
+        self.pass_candidates += pass_candidates;
+        self.pass_heads += pass_heads;
+        self.pass_packs_deleted += pass_packs_deleted;
+        self.pass_snapshots_removed += pass_snapshots_removed;
+        self.pass_tombs_removed += pass_tombs_removed;
+        self.pass_deletes_failed += pass_deletes_failed;
+        self.pass_snapshots_waiting += pass_snapshots_waiting;
+        self.pass_pending_unnamed += pass_pending_unnamed;
+        self.pass_pending_unnamed_bytes = self.pass_pending_unnamed_bytes.saturating_add(pass_pending_unnamed_bytes);
+        self.pass_budget_denied += pass_budget_denied;
+        self.blob_deletes_failed += blob_deletes_failed;
+        self.roots_incomplete += roots_incomplete;
+        self.bytes_deleted += bytes_deleted;
+        self.state_failures += state_failures;
+        self.state_superseded += state_superseded;
+        self.sweeps_unfinished += sweeps_unfinished;
     }
 
-    fn complete(&self) -> bool {
-        glidefs_kernels::gc_state::run_complete(self.pools_found, self.pools_judged, self.sweeps_unfinished == 0, self.stopped)
+    /// The one place that sorts a run's counts: what left something unjudged, and what else was tried and did not happen. Every other count is a
+    /// safe outcome of a healthy run (kept because a publish is under way, waiting out a margin, left by `--max-deletes`) or part of one listed here.
+    /// The pattern names every field: a new one does not compile until it is sorted.
+    fn faults(&self) -> Faults {
+        let GcStats {
+            prefixes_scanned: _,
+            manifests_scanned: _,
+            manifest_errors,
+            markers_held_unpublished: _,
+            markers_unknown_holder,
+            markers_unreadable,
+            markers_undeleted,
+            claims_failed,
+            leases_taken: _,
+            leases_reaped: _,
+            leases_waiting: _,
+            claims_expired,
+            chunks_record_not_begun,
+            chunks_record_lost,
+            chunks_record_undeleted,
+            leases_unreaped,
+            prefix_failures,
+            corrupt_leases: _,
+            claims_undeleted,
+            pack_deletes_failed,
+            claims_kept,
+            stale_claims_removed: _,
+            stale_claims_undeleted,
+            deletes_not_sent,
+            token_collisions: _,
+            budget_denied: _,
+            live_packs: _,
+            known_packs: _,
+            dead_found: _,
+            eligible_for_deletion: _,
+            packs_deleted: _,
+            snapshots_checked: _,
+            live_layers: _,
+            dead_layers_found: _,
+            eligible_layers: _,
+            layers_deleted: _,
+            live_oci_blobs: _,
+            oci_blobs_dead_found: _,
+            oci_blobs_deleted: _,
+            index_entries_checked: _,
+            index_orphans_found: _,
+            index_orphans_deleted: _,
+            index_unreadable,
+            index_deletes_failed,
+            creating_heads_reaped: _,
+            creating_heads_failed,
+            base_claims_reaped: _,
+            base_claims_failed,
+            total_wipe_refused,
+            head_listings_failed,
+            empty_head_listings: _,
+            passes_done: _,
+            pass_no_verdict,
+            pass_own_record_lost: _,
+            pass_legacy_snapshots_refused,
+            pass_candidates: _,
+            pass_heads: _,
+            pass_packs_deleted: _,
+            pass_snapshots_removed: _,
+            pass_tombs_removed: _,
+            pass_deletes_failed,
+            pass_snapshots_waiting: _,
+            pass_pending_unnamed: _,
+            pass_pending_unnamed_bytes: _,
+            pass_budget_denied,
+            blob_deletes_failed,
+            roots_incomplete,
+            bytes_deleted: _,
+            state_failures,
+            state_superseded: _,
+            discovered: _,
+            pools_found: _,
+            pools_judged: _,
+            pools_unjudged: _,
+            sweeps_unfinished: _,
+            stopped: _,
+        } = self;
+        let present = |counts: &[(&'static str, usize)]| counts.iter().copied().filter(|(_, n)| *n > 0).collect();
+        Faults {
+            unjudged: present(&[
+                ("total_wipe_refused", *total_wipe_refused),
+                ("head_listings_failed", *head_listings_failed),
+                ("manifest_errors", *manifest_errors),
+                ("claims_expired", *claims_expired),
+                ("chunks_record_not_begun", *chunks_record_not_begun),
+                ("chunks_record_lost", *chunks_record_lost),
+                ("pass_no_verdict", *pass_no_verdict),
+                ("roots_incomplete", *roots_incomplete),
+            ]),
+            failed: present(&[
+                ("prefix_failures", *prefix_failures),
+                ("markers_unknown_holder", *markers_unknown_holder),
+                ("markers_unreadable", *markers_unreadable),
+                ("markers_undeleted", *markers_undeleted),
+                ("claims_failed", *claims_failed),
+                ("claims_undeleted", *claims_undeleted),
+                ("claims_kept", *claims_kept),
+                ("pack_deletes_failed", *pack_deletes_failed),
+                ("blob_deletes_failed", *blob_deletes_failed),
+                ("deletes_not_sent", *deletes_not_sent),
+                ("stale_claims_undeleted", *stale_claims_undeleted),
+                ("chunks_record_undeleted", *chunks_record_undeleted),
+                ("leases_unreaped", *leases_unreaped),
+                ("creating_heads_failed", *creating_heads_failed),
+                ("base_claims_failed", *base_claims_failed),
+                ("index_unreadable", *index_unreadable),
+                ("index_deletes_failed", *index_deletes_failed),
+                ("pass_legacy_snapshots_refused", *pass_legacy_snapshots_refused),
+                // A key the delete budget refused is counted among a pass's failed deletes too: the limit is not a failure.
+                ("pass_deletes_failed", pass_deletes_failed.saturating_sub(*pass_budget_denied)),
+                ("state_failures", *state_failures),
+            ]),
+        }
     }
 
-    /// Things that were tried and did not happen.
-    fn failures(&self) -> usize {
-        self.prefix_failures
-            + self.total_wipe_refused
-            + self.pass_no_verdict
-            + self.roots_incomplete
-            + self.state_failures
-            + self.pack_deletes_failed
-            + self.pass_deletes_failed.saturating_sub(self.pass_budget_denied)
-            + self.claims_failed
-            + self.claims_undeleted
-            + self.stale_claims_undeleted
-            + self.markers_unreadable
-            + self.markers_undeleted
-            + self.creating_heads_failed
-            + self.base_claims_failed
-            + self.index_deletes_failed
+    /// `(complete, ok)`: whether every dead object the run may delete was looked at, and whether it may exit 0 (`gc_state::run_verdict`).
+    fn verdict(&self) -> (bool, bool) {
+        let faults = self.faults();
+        glidefs_kernels::gc_state::run_verdict(
+            self.pools_found,
+            self.pools_judged,
+            self.sweeps_unfinished == 0,
+            self.stopped,
+            self.limit_reached(),
+            faults.unjudged.is_empty() && faults.failed.is_empty(),
+        )
     }
+
+    /// Whether `--max-deletes` left something. A stopped run takes the budget away itself: what that refused is not the limit's.
+    fn limit_reached(&self) -> bool {
+        !self.stopped && self.budget_denied + self.pass_budget_denied > 0
+    }
+}
+
+/// Counts of a run that are not zero, by name (`GcStats::faults`).
+struct Faults {
+    /// Something a root or a step guards was not judged: a pool with one of these is not covered.
+    unjudged: Vec<(&'static str, usize)>,
+    /// Tried and did not happen.
+    failed: Vec<(&'static str, usize)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -464,7 +675,8 @@ fn summarise(stats: &GcStats, ok: bool, dry_run: bool, took: Duration) {
     info!(
         ok,
         // A run that failed before it discovered the pools covered nothing.
-        complete = stats.discovered && stats.complete(),
+        complete = stats.discovered && stats.verdict().0,
+        limit_reached = stats.limit_reached(),
         stopped = stats.stopped,
         dry_run,
         pools_found = stats.pools_found,
@@ -472,9 +684,8 @@ fn summarise(stats: &GcStats, ok: bool, dry_run: bool, took: Duration) {
         pools_missed = stats.pools_found - stats.pools_judged,
         packs_deleted = stats.packs_deleted + stats.pass_packs_deleted,
         bytes_deleted = stats.bytes_deleted,
-        // What `--max-deletes` left. A stopped run takes the budget away itself: what that refused is not the limit's.
-        deletes_left_over = if stats.stopped { 0 } else { stats.budget_denied + stats.pass_budget_denied },
-        failures = stats.failures(),
+        deletes_left_over = if stats.limit_reached() { stats.budget_denied + stats.pass_budget_denied } else { 0 },
+        failures = { let f = stats.faults(); f.unjudged.iter().chain(&f.failed).map(|(_, n)| n).sum::<usize>() },
         state_superseded = stats.state_superseded,
         seconds = took.as_secs(),
         "gc_run_summary"
@@ -585,6 +796,7 @@ async fn run(
     println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
     println!("Dead bless claims:       {} reaped, {} failed", stats.base_claims_reaped, stats.base_claims_failed);
     println!("Total-wipe refusals:     {}", stats.total_wipe_refused);
+    println!("Head listings failed:    {}", stats.head_listings_failed);
     println!("p/ passes with a verdict: {}", stats.passes_done);
     println!("p/ passes with none:     {} (own record lost: {}, old-layout snapshots in the pool: {})", stats.pass_no_verdict, stats.pass_own_record_lost, stats.pass_legacy_snapshots_refused);
     println!("p/ candidates listed:    {}", stats.pass_candidates);
@@ -636,34 +848,31 @@ async fn run(
     Ok(())
 }
 
-/// The run's exit status, from its report: any failed prefix, refused pool, pass without a verdict or otherwise unfinished part is the run's error
-/// (non-zero exit), as is a state object that could not be kept, after every other prefix has collected and saved its state.
+/// The run's exit status, from its report (`GcStats::verdict`): anything that left something unjudged or did not happen is the run's error
+/// (non-zero exit), after every other prefix has collected and saved its state. Reaching `--max-deletes` alone is not.
 fn exit_verdict(stats: &GcStats) -> Result<()> {
+    if stats.verdict().1 {
+        return Ok(());
+    }
+    if !stats.pools_unjudged.is_empty() {
+        error!(pools = ?stats.pools_unjudged, "these pools were not judged to the end");
+    }
+    let faults = stats.faults();
+    let mut why: Vec<String> = faults.unjudged.iter().chain(&faults.failed).map(|(name, n)| format!("{name}: {n}")).collect();
     if stats.prefix_failures > 0 {
-        anyhow::bail!("{} prefix(es) were not collected ({} with a corrupt `gc.lease`: delete the lease object once no collector runs; see ARCHITECTURE.md, \"A corrupt lease\"); the other prefixes were collected and their state saved", stats.prefix_failures, stats.corrupt_leases);
+        why.push(format!("{} prefix(es) were not collected ({} with a corrupt `gc.lease`: delete the lease object once no collector runs; see ARCHITECTURE.md, \"A corrupt lease\"); the other prefixes were collected and their state saved", stats.prefix_failures, stats.corrupt_leases));
     }
     if stats.total_wipe_refused > 0 {
-        anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
+        why.push(format!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused));
     }
-    if stats.pass_no_verdict > 0 {
-        anyhow::bail!("{} p/ pass(es) had no verdict (a read or listing failed, the own record was lost, or the pool holds old-layout snapshots): nothing was deleted by them", stats.pass_no_verdict);
-    }
-    if !stats.complete() {
-        if !stats.pools_unjudged.is_empty() {
-            error!(pools = ?stats.pools_unjudged, "these pools were not judged to the end");
-        }
-        anyhow::bail!(
-            "the run is not complete: {} of {} pools judged, {} database-wide sweep(s) unfinished, stopped: {}",
-            stats.pools_judged,
-            stats.pools_found,
-            stats.sweeps_unfinished,
-            stats.stopped
-        );
-    }
-    if stats.state_failures > 0 {
-        anyhow::bail!("{} state object(s) could not be read, saved or removed (logged above)", stats.state_failures);
-    }
-    Ok(())
+    anyhow::bail!(
+        "the run failed: {} of {} pools judged, {} database-wide sweep(s) unfinished, stopped: {}; {}",
+        stats.pools_judged,
+        stats.pools_found,
+        stats.sweeps_unfinished,
+        stats.stopped,
+        why.join("; ")
+    );
 }
 
 /// The run's pending-unnamed gauge (DESIGN-v5.1 s4.6: "computed by every GC pass"): packs and spills no root names that the pass did not delete, and their
@@ -763,19 +972,19 @@ async fn gc_orchestrate(
     collector: &pass::Collector,
     stop: &CancellationToken,
 ) -> Result<GcStats> {
-    let mut pools = tokio::select! {
+    let (mut prefixes, heads) = tokio::select! {
         pools = discover_pools(&**object_store, metastore, db_path) => pools?,
         () = stop.cancelled() => return Ok(GcStats { stopped: true, ..GcStats::default() }),
     };
-    info!(count = pools.len(), "discovered pools");
+    info!(count = prefixes.len(), "discovered pools");
     // A run that reaches its delete or time limit leaves the pools it has not come to: each run starts elsewhere, so no pool is always last.
-    pools.shuffle(&mut rand::thread_rng());
+    prefixes.shuffle(&mut rand::thread_rng());
 
     let budget = Arc::new(AtomicUsize::new(max_deletes));
-    let mut stats = GcStats { discovered: true, pools_found: pools.len(), ..GcStats::default() };
-    collect_pools(&pools, object_store, db_path, grace_period, &budget, dry_run, metastore, pool_drained, cond_delete, collector, stop, &mut stats).await;
+    let mut stats = GcStats { discovered: true, pools_found: prefixes.len(), ..GcStats::default() };
+    collect_pools(&prefixes, heads.as_ref(), object_store, db_path, grace_period, &budget, dry_run, metastore, pool_drained, cond_delete, collector, stop, &mut stats).await;
     if !dry_run && !stop.is_cancelled() {
-        state::remove_gone_pools(object_store, cond_delete, db_path, &pools, &mut stats).await;
+        state::remove_gone_pools(object_store, cond_delete, db_path, &prefixes, &mut stats).await;
     }
 
     // A refused pool stops every phase of the run that could delete for it: the db-wide layer and snapshot-index sweeps wait for the operator.
@@ -817,7 +1026,8 @@ async fn gc_orchestrate(
 /// state, is collected and saves its state.
 #[allow(clippy::too_many_arguments)]
 async fn collect_pools(
-    pools: &[String],
+    prefixes: &[String],
+    heads: Option<&register::HeadKeys>,
     object_store: &Arc<dyn object_store::ObjectStore>,
     db_path: &str,
     grace_period: Duration,
@@ -830,38 +1040,61 @@ async fn collect_pools(
     stop: &CancellationToken,
     stats: &mut GcStats,
 ) {
-    let mut running = futures::stream::iter(pools.iter())
+    // Every pool joins the run's register before any of them works (`register`: the listing a delete rests on waits for all of them).
+    let register = metastore.map(|m| register::Register::new(Arc::clone(m)));
+    let joined: Vec<_> = prefixes
+        .iter()
         .map(|prefix| {
+            let pool = prefix.rsplit_once("/exports/").map(|(_, pool)| pool);
+            let meta = register.as_ref().zip(pool).map(|(r, pool)| r.join(pool));
+            // What the first listing read of this pool; `None` (no metadata store: a test stand-in) is listed when read.
+            let known = heads.zip(pool).map(|(h, pool)| h.get(pool).map_or_else(Vec::new, |keys| head_names(keys)));
+            (prefix, pool, meta, known)
+        })
+        .collect();
+    // With a register, its budget and turns bound the run; a test stand-in without one is bounded here.
+    let in_flight = if register.is_some() { joined.len().max(1) } else { register::CONCURRENT_POOLS };
+    let mut running = futures::stream::iter(joined)
+        .map(|(prefix, pool, meta, known)| {
             let store = Arc::clone(object_store);
             let budget = Arc::clone(budget);
-            let meta = metastore.cloned();
-            let drained = prefix.rsplit_once("/exports/").is_some_and(|(_, pool)| pool_drained.iter().any(|d| d == pool));
+            let drained = pool.is_some_and(|pool| pool_drained.iter().any(|d| d == pool));
             let cond_delete = Arc::clone(cond_delete);
             async move {
+                // A pool not started when the run is told to stop is not started.
+                let turn = match &meta {
+                    Some(meta) => tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return (prefix, None),
+                        turn = meta.take_turn() => turn,
+                    },
+                    None => Ok(()),
+                };
                 if stop.is_cancelled() {
                     return (prefix, None);
                 }
                 let mut stats = GcStats::default();
-                let content_store = ContentStore::new(Arc::clone(&store), prefix, Arc::clone(&cond_delete)).with_metastore(meta);
-                let mut held = state::load(&store, state::pool_key(db_path, prefix), &mut stats).await;
-                let result = match reconcile_prefix(&content_store, &held.state, grace_period, &budget, dry_run, drained, collector, stop).await {
-                    Ok((delta, pool_stats)) => {
-                        held.state.apply_delta(delta);
-                        stats.merge(pool_stats);
-                        state::save(&store, &cond_delete, held, dry_run, &mut stats).await;
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
+                let run = async {
+                    turn?;
+                    let store_meta = meta.clone().map(|m| m as Arc<dyn crate::metastore::MetaStore>);
+                    let content_store = ContentStore::new(Arc::clone(&store), prefix, Arc::clone(&cond_delete)).with_metastore(store_meta);
+                    let mut held = state::load(&store, state::pool_key(db_path, prefix), &mut stats).await;
+                    let (delta, pool_stats) =
+                        Box::pin(reconcile_prefix(&content_store, &held.state, grace_period, &budget, dry_run, drained, collector, stop, known.as_deref(), meta.as_deref())).await?;
+                    held.state.apply_delta(delta);
+                    stats.merge(pool_stats);
+                    state::save(&store, &cond_delete, held, dry_run, &mut stats).await;
+                    anyhow::Ok(())
                 };
+                let result = run.await;
                 (prefix, Some((result, stats)))
             }
         })
-        .buffer_unordered(16);
-
+        .buffer_unordered(in_flight);
     // One prefix's failure (a corrupt lease, a store error) fails THAT prefix: it is counted and logged at error, the run exits non-zero, and every
     // other prefix is collected and saves its own state (`reconcile_prefix` reads and judges nothing of another).
     let mut deadline = None;
-    let mut unjudged: BTreeSet<&String> = pools.iter().collect();
+    let mut unjudged: BTreeSet<&String> = prefixes.iter().collect();
     loop {
         let next = tokio::select! {
             biased;
@@ -879,7 +1112,7 @@ async fn collect_pools(
         };
         let Some((prefix, ran)) = next else { break };
         let Some((result, pool_stats)) = ran else { continue };
-        if result.is_ok() && pool_stats.total_wipe_refused == 0 && pool_stats.pass_no_verdict == 0 && pool_stats.roots_incomplete == 0 {
+        if !stop.is_cancelled() && result.is_ok() && pool_stats.faults().unjudged.is_empty() {
             stats.pools_judged += 1;
             unjudged.remove(prefix);
         }
@@ -901,6 +1134,7 @@ async fn collect_pools(
         }
     }
     stats.pools_unjudged = unjudged.into_iter().cloned().collect();
+    stats.head_listings_failed = register.map_or(0, |r| r.failed_listings());
 }
 
 /// How many index entries are read (a GET of the entry, a HEAD of its manifest) at once: the sweep's rate bound, beside the shared delete budget.
@@ -1102,7 +1336,7 @@ fn lease_window_open(expires_ms: u64, stats: &mut GcStats, kind: &str, what: &st
         return true;
     }
     stats.claims_expired += 1;
-    warn!(kind, what, "claim or delete skipped: the collector lease would expire first");
+    error!(kind, what, "claim or delete skipped: the collector lease would expire first");
     false
 }
 
@@ -1196,7 +1430,7 @@ async fn reconcile_layers(
                 }
             };
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
-            let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
+            let blocking = blocks(object_store.list(Some(&markers_prefix)).next().await, &mut stats);
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
             // The delete starts only inside the lease too: a claim made late is released, the layer stays for the next pass.
             let go = Reclaim::layer(digest.clone(), own_claim, blocking, live_now, false, true).filter(|_| lease_window_open(expires_ms, &mut stats, "layer", &digest));
@@ -1407,23 +1641,36 @@ async fn discover_s3_prefixes(
 }
 
 /// The pool prefixes a run visits (`gc_liveness::pool_visited`): those the object store lists ([`discover_s3_prefixes`]) and those the metadata
-/// store holds a head for. Either listing failing is the run's error: a short answer would leave a pool unvisited while the run reported success.
+/// store holds a head for, with the head keys that listing read. The heads are listed after the objects, so a pool the objects show has its head
+/// in the listing unless it was purged. Either listing failing is the run's error: a short answer would leave a pool unvisited while the run
+/// reported success.
 async fn discover_pools(
     object_store: &dyn object_store::ObjectStore,
     metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
     db_path: &str,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Option<register::HeadKeys>)> {
     let listed: BTreeSet<String> = discover_s3_prefixes(object_store, db_path).await?.into_iter().collect();
-    let mut registered = BTreeSet::new();
-    if let Some(metastore) = metastore {
-        let db = db_path.trim_end_matches('/');
-        for key in metastore.list("exports").await.context("the heads could not be listed to find the pools that hold one")? {
-            if let Some((pool, _)) = super::orphan::head_of_key(&key) {
-                registered.insert(format!("{db}/exports/{pool}"));
-            }
-        }
-    }
-    Ok(listed.union(&registered).filter(|p| gc_liveness::pool_visited(listed.contains(*p), registered.contains(*p))).cloned().collect())
+    let heads = match metastore {
+        Some(m) => Some(register::list_heads(&**m).await.context("the heads could not be listed to find the pools that hold one")?),
+        None => None,
+    };
+    let db = db_path.trim_end_matches('/');
+    let registered: BTreeSet<String> = heads.iter().flat_map(|h| h.keys()).map(|pool| format!("{db}/exports/{pool}")).collect();
+    let pools = listed.union(&registered).filter(|p| gc_liveness::pool_visited(listed.contains(*p), registered.contains(*p))).cloned().collect();
+    Ok((pools, heads))
+}
+
+/// The volume names of a listing's head keys.
+fn head_names(keys: &[String]) -> Vec<String> {
+    keys.iter().filter_map(|k| k.rsplit_once('/').map(|(_, name)| name.to_string())).collect()
+}
+
+/// `known`, the names an earlier listing of this run read, or else the register listed now.
+async fn names_of<'a>(heads: &crate::head::HeadRegister, known: Option<&'a [String]>) -> Result<std::borrow::Cow<'a, [String]>, crate::head::Error> {
+    Ok(match known {
+        Some(names) => names.into(),
+        None => heads.names().await?.into(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,13 +1904,13 @@ pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, ke
 /// cannot be read is no verdict either (counted as a refusal). `pool_drained` is the operator's `PoolDrained{pool}` (`--pool-drained`), honoured
 /// only when the register listing is empty (s9.2: "which the step accepts only when h/ is empty in this pass's own listing"): the guard releases
 /// by itself at the pool's first head.
-async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool) -> Option<GcStats> {
+async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, known: Option<&[String]>) -> Option<GcStats> {
     let base = content_store.base_path();
     // What the guard reads: the register's listing, then (only if it is empty) whether a pack or a snapshot is listed. Any read that fails is a
     // refusal (no verdict), never a fall-through to the phases.
     let read: Result<(usize, usize, usize), String> = async {
         let heads = content_store.heads().map_err(|e| format!("the head register is unavailable: {e}"))?;
-        let head_count = heads.names().await.map_err(|e| format!("the head register could not be listed: {e}"))?.len();
+        let head_count = names_of(&heads, known).await.map_err(|e| format!("the head register could not be listed: {e}"))?.len();
         if head_count > 0 {
             return Ok((head_count, 0, 0));
         }
@@ -1733,16 +1980,18 @@ async fn reconcile_prefix(
     pool_drained: bool,
     collector: &pass::Collector,
     stop: &CancellationToken,
+    known: Option<&[String]>,
+    meter: Option<&register::PoolRegister>,
 ) -> Result<(GcStateDelta, GcStats)> {
     // The guard runs before every phase of the pool (the `p/` pass, the Creating reaper, the `chunks/` packs, the oci blobs): a refusal stops them all.
-    if let Some(stats) = total_wipe_refusal(content_store, pool_drained).await {
+    if let Some(stats) = total_wipe_refusal(content_store, pool_drained, known).await {
         return Ok((GcStateDelta::default(), stats));
     }
     // `chunks/` (base and layer packs, s9.5) is collected by the claim collector; `p/` and `m/` (a volume's packs and DynamoDB spills) by the
     // `gc_pass` state machine (s9.2). The two share no key and no state; the claim collector goes first because its tests schedule writes
     // between its own reads (`scan_tests`).
-    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run, collector, stop).await?;
-    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut stats).await;
+    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run, collector, stop, known, pool_drained, meter).await?;
+    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut stats, meter).await;
     let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run, stop).await?;
     delta.merge(blob_delta);
     stats.merge(blob_stats);
@@ -1752,6 +2001,15 @@ async fn reconcile_prefix(
 /// Reconcile `{base}/oci/blobs/sha256/`: a blob is live iff some `oci/manifests/` manifest names it (`glidefs_kernels::oci_blobs`, theorem G's
 /// decisions with this naming). An unnamed blob is marked dead (in `dead_layers`, under `oci/{base}/{hex}`) and, once the grace is over and no
 /// publisher's marker stands, claimed, re-checked against the manifests and deleted. A manifest that cannot be read keeps every blob.
+/// Whether a marker listing's first item holds a claim back: a marker stands, or the listing failed (kept, and counted).
+fn blocks(first: Option<object_store::Result<object_store::ObjectMeta>>, stats: &mut GcStats) -> bool {
+    if let Some(Err(e)) = &first {
+        stats.markers_unreadable += 1;
+        error!(error = %e, "the markers could not be listed: kept");
+    }
+    first.is_some()
+}
+
 async fn reconcile_oci_blobs(
     store: &Arc<dyn object_store::ObjectStore>,
     base: &str,
@@ -1841,7 +2099,7 @@ async fn reconcile_oci_blobs(
             }
         };
         let prefix = ObjectPath::from(format!("{oci_base}/pending/{hex}"));
-        let blocking = store.list(Some(&prefix)).next().await.is_some();
+        let blocking = blocks(store.list(Some(&prefix)).next().await, &mut stats);
         claimed.push((hex, own_claim, blocking));
     }
     let (second, complete2) = blob_pool::scan_manifests(store, &oci_base).await;
@@ -1856,6 +2114,7 @@ async fn reconcile_oci_blobs(
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
                 Err(e) => {
                     warn!(blob = %hex, error = %e, "failed to delete an unnamed oci blob");
+                    stats.blob_deletes_failed += 1;
                     false
                 }
             }
@@ -1888,6 +2147,9 @@ async fn reconcile_chunk_packs(
     dry_run: bool,
     collector: &pass::Collector,
     stop: &CancellationToken,
+    known: Option<&[String]>,
+    pool_drained: bool,
+    meter: Option<&register::PoolRegister>,
 ) -> Result<(GcStateDelta, GcStats)> {
     let mut stats = GcStats::default();
     let mut delta = GcStateDelta::default();
@@ -1906,6 +2168,12 @@ async fn reconcile_chunk_packs(
     let chunks_prefix = ObjectPath::from(chunks_prefix_str.clone());
     let mut stream = content_store.object_store().list(Some(&chunks_prefix));
     while let Some(result) = stream.next().await {
+        // Charged as it lists: past the run's budget the pool waits here.
+        if let Some(meter) = meter
+            && packs.len() % register::HOLD_EVERY == register::HOLD_EVERY - 1
+        {
+            meter.hold(packs.len()).await?;
+        }
         let meta = result?;
         let path_str = meta.location.to_string();
         let Some(rel) = path_str.strip_prefix(&chunks_prefix_str) else {
@@ -1925,9 +2193,13 @@ async fn reconcile_chunk_packs(
         }
     }
 
+    if let Some(meter) = meter {
+        meter.hold(packs.len()).await?;
+    }
+
     // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
     if !dry_run {
-        let (reaped, failed, seen) = reap_stale_creating_heads_at(content_store, state, now_ms()).await;
+        let (reaped, failed, seen) = reap_stale_creating_heads_at(content_store, state, now_ms(), known).await;
         // Mutation `mut_gc_creating_delta_dropped`: the first sights are not kept, so no run leaves a record for the next one.
         if !cfg!(feature = "mut_gc_creating_delta_dropped") {
             delta.merge(seen);
@@ -1941,10 +2213,10 @@ async fn reconcile_chunk_packs(
 
     // First scan: which unnamed packs are worth claiming. Snapshots then manifests, in the kernel's order; a root that cannot be read ends
     // the scans and the pass is incomplete.
-    let complete = scan_roots(content_store, &mut packs, &mut stats).await;
+    let complete = scan_roots(content_store, &mut packs, &mut stats, known).await;
     if !complete {
         stats.roots_incomplete += 1;
-        warn!("a manifest or snapshot could not be read — keeping every pack in the prefix");
+        error!("a manifest or snapshot could not be read — keeping every pack in the prefix");
     }
     // The mark of a pack that is gone leaves the state.
     let listed_keys: HashSet<String> = packs.keys().map(|&(c, p)| pack_key(c, p)).collect();
@@ -2034,7 +2306,7 @@ async fn reconcile_chunk_packs(
             // A step starts only if it ends before the lease expires (`gc_liveness::may_act`): the rest is left to the next pass.
             if !gc_liveness::may_act(now_ms(), expires_ms) {
                 stats.claims_expired += 1;
-                warn!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
+                error!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
                 return (None, stats);
             }
             // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
@@ -2093,16 +2365,26 @@ async fn reconcile_chunk_packs(
         match PassRecord::begin(content_store, collector, token, &db).await {
             Err(why) => {
                 stats.chunks_record_not_begun += 1;
-                warn!(%why, "every pack kept: the chunks pass record did not begin the pass");
+                error!(%why, "every pack kept: the chunks pass record did not begin the pass");
                 false
             }
             Ok(r) => {
-                let scanned = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
+                let mut rescan = GcStats::default();
+                let mut scanned = scan_roots(content_store, &mut second, &mut rescan, None).await;
+                // The total-wipe guard again, over the listing the delete rests on: the pool's last head may have gone during the run.
+                if !cfg!(feature = "mut_gc_round_listing_unguarded")
+                    && rescan.empty_head_listings > 0
+                    && glidefs_kernels::gc_pass::total_wipe(0, second.len(), 0, pool_drained)
+                {
+                    stats.total_wipe_refused += 1;
+                    scanned = false;
+                    error!(prefix = %base, "REFUSED: the head register lists no head any more, yet this pool holds packs: every pack kept (`--pool-drained` releases a drained pool)");
+                }
                 // F5: a delete follows a read of the own record that found it.
                 let stands = r.stands(content_store).await;
                 if !stands {
                     stats.chunks_record_lost += 1;
-                    warn!("every pack kept: the chunks pass record is gone or unreadable");
+                    error!("every pack kept: the chunks pass record is gone or unreadable");
                 }
                 record = Some(r);
                 scanned && stands
@@ -2128,7 +2410,7 @@ async fn reconcile_chunk_packs(
             if !window_open && d.is_delete() {
                 stats.claims_expired += 1;
                 let (chunk_idx, pack_id) = d.key();
-                warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
+                error!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
             }
             d.within_lease(window_open);
         }
@@ -2377,6 +2659,7 @@ async fn scan_roots(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
+    known: Option<&[String]>,
 ) -> bool {
     use glidefs_kernels::gc_scan::{scan_after, Class};
     let mut complete = true;
@@ -2384,7 +2667,7 @@ async fn scan_roots(
     while let Some(class) = scan_after(prev) {
         if complete {
             complete = match class {
-                Class::Heads => scan_heads(content_store, packs, stats).await,
+                Class::Heads => scan_heads(content_store, packs, stats, known).await,
                 Class::Snapshots => scan_snapshots(content_store, packs, stats).await,
                 Class::Manifests => scan_manifests(content_store, packs, stats).await,
             };
@@ -2672,11 +2955,11 @@ pub(crate) async fn reap_stale_base_claims_at(content_store: &ContentStore, now_
 /// the first sight is kept in the pool's state (`GcState::creating_seen`), because `glidefs gc` is one run per process and a memory that dies with
 /// it would read every head as just seen. The returned delta carries the first sights to keep and the records to drop. **Axiom** for the liveness
 /// lemma (`lemma_a_recorded_head_is_reaped_by_a_later_run`): the collector keeps running and its saves are not all superseded.
-pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, state: &GcState, now_ms: u64) -> (usize, usize, GcStateDelta) {
+pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, state: &GcState, now_ms: u64, known: Option<&[String]>) -> (usize, usize, GcStateDelta) {
     let mut delta = GcStateDelta::default();
     let (mut reaped, mut failed) = (0, 0);
     let Ok(heads) = content_store.heads() else { return (0, 0, delta) };
-    let names = match heads.names().await {
+    let names = match names_of(&heads, known).await {
         Ok(n) => n,
         Err(e) => {
             warn!(error = %e, "the heads could not be listed to find stale Creating ones: retried next pass");
@@ -2686,7 +2969,7 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, s
     let prefix = format!("{}/", content_store.base_path());
     // The keys whose record stays: a head judged `Creating` this run and not reaped, or one this run could not read.
     let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for name in names {
+    for name in names.iter() {
         let key = format!("{prefix}{name}");
         match heads.read(&name).await {
             Ok(Some(r)) if r.head().life == crate::head::HeadLife::Creating => {
@@ -2735,6 +3018,7 @@ async fn scan_heads(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
+    known: Option<&[String]>,
 ) -> bool {
     let heads = match content_store.heads() {
         Ok(h) => h,
@@ -2744,7 +3028,7 @@ async fn scan_heads(
             return false;
         }
     };
-    let names = match heads.names().await {
+    let names = match names_of(&heads, known).await {
         Ok(n) => n,
         Err(e) => {
             warn!("failed to list heads: {e}");
@@ -2752,7 +3036,10 @@ async fn scan_heads(
             return false;
         }
     };
-    for name in names {
+    if names.is_empty() {
+        stats.empty_head_listings += 1;
+    }
+    for name in names.iter() {
         let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
             let Some(read) = heads.read(&name).await.map_err(|e| anyhow::anyhow!("failed to read head {name}: {e}"))? else { return Ok(None) };
             let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {name}: {e}"))?;
@@ -2865,7 +3152,7 @@ fn parse_duration(s: &str) -> Result<Duration> {
 pub(crate) async fn scan_heads_for_test(content_store: &ContentStore) -> (bool, usize) {
     let mut packs = HashMap::new();
     let mut stats = GcStats::default();
-    let complete = scan_heads(content_store, &mut packs, &mut stats).await;
+    let complete = scan_heads(content_store, &mut packs, &mut stats, None).await;
     (complete, stats.manifests_scanned)
 }
 
@@ -2925,6 +3212,8 @@ pub async fn reconcile_prefix_bare_for_test(
         pool_drained,
         &collector,
         &CancellationToken::new(),
+        None,
+        None,
     )
     .await?;
     state.apply_delta(delta);
@@ -4488,20 +4777,20 @@ mod tests {
         let t0 = 5_000_000u64;
         // Run 1: a fresh process, no state. The head is first seen now: not reaped, recorded.
         let mut state = GcState::default();
-        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0).await;
+        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0, None).await;
         assert_eq!((reaped, failed), (0, 0), "no head is reaped on first sight");
         state.apply_delta(delta);
         let stored = serde_json::to_vec(&state).unwrap();
         // Run 2: a margin less one millisecond later, in a new process (the state is read back again): too young.
         let mut state: GcState = serde_json::from_slice(&stored).unwrap();
         assert_eq!(state.creating_seen.len(), 1, "run 1 left a record");
-        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin - 1).await;
+        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin - 1, None).await;
         assert_eq!(reaped, 0, "inside the margin the create may still be running");
         state.apply_delta(delta);
         let stored = serde_json::to_vec(&state).unwrap();
         // Run 3: the margin has passed since run 1 first saw it: reaped, and the record goes with the head.
         let mut state: GcState = serde_json::from_slice(&stored).unwrap();
-        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin).await;
+        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin, None).await;
         assert_eq!((reaped, failed), (1, 0), "a head recorded by an earlier run is reaped once it is a margin old");
         state.apply_delta(delta);
         assert!(state.creating_seen.is_empty(), "a reaped head's record is dropped");
@@ -4573,6 +4862,13 @@ mod tests {
         inner: crate::metastore::test_utils::MemMetaStore,
         lists: std::sync::atomic::AtomicUsize,
         fail_lists: std::sync::atomic::AtomicBool,
+        /// Listings from this one on fail (0: none).
+        fail_from: std::sync::atomic::AtomicUsize,
+        /// Listings from this one on hold nothing (0: none).
+        empty_from: std::sync::atomic::AtomicUsize,
+        /// The store whose pass records are counted at each listing, and the most seen: each is a pool holding its pack listing.
+        watch: std::sync::OnceLock<Arc<dyn object_store::ObjectStore>>,
+        most_pools_held: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -4590,9 +4886,18 @@ mod tests {
             self.inner.get(key).await
         }
         async fn list(&self, prefix: &str) -> crate::metastore::Result<Vec<String>> {
-            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail_lists.load(std::sync::atomic::Ordering::SeqCst) {
+            let n = self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let from = self.fail_from.load(std::sync::atomic::Ordering::SeqCst);
+            if self.fail_lists.load(std::sync::atomic::Ordering::SeqCst) || (from > 0 && n >= from) {
                 return Err(crate::metastore::Failure::Ambiguous("list: injected".into()));
+            }
+            if let Some(s3) = self.watch.get() {
+                let records = s3.list(None).filter_map(|m| async { m.ok().filter(|m| m.location.as_ref().contains("/gc.pass/")) }).count().await;
+                self.most_pools_held.fetch_max(records, std::sync::atomic::Ordering::SeqCst);
+            }
+            let empty = self.empty_from.load(std::sync::atomic::Ordering::SeqCst);
+            if empty > 0 && n >= empty {
+                return Ok(Vec::new());
             }
             self.inner.list(prefix).await
         }
@@ -4686,6 +4991,138 @@ mod tests {
         assert!(pool.head_stands().await);
     }
 
+    /// `pools` pools, each with a live volume; every even one also holds a pack nothing names, which this run claims and deletes. One run over
+    /// them: its stats and how many times it listed the heads.
+    async fn run_over_pools(pools: usize, fail_from: usize, empty_from: usize) -> (GcStats, usize, usize) {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(CountedMeta::default());
+        let dyn_meta = meta.clone() as Arc<dyn crate::metastore::MetaStore>;
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        for i in 0..pools {
+            let cs = ContentStore::new(Arc::clone(&s3), &format!("test/exports/pool-{i:03}"), Arc::clone(&cd)).with_metastore(Some(Arc::clone(&dyn_meta)));
+            cs.heads().unwrap().create_unheld("vol", tok, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+            if i % 2 == 0 {
+                cs.put_chunk_pack(0, 0x1111, vec![0u8; 100]).await.unwrap();
+            }
+        }
+        meta.fail_from.store(fail_from, std::sync::atomic::Ordering::SeqCst);
+        meta.empty_from.store(empty_from, std::sync::atomic::Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let stats = gc_orchestrate(&s3, "test", Duration::ZERO, 10_000, false, None, Some(&dyn_meta), &[], &cd, &test_collector(), &CancellationToken::new()).await.unwrap();
+        let packs = s3.list(None).filter_map(|m| async move { m.ok().filter(|m| m.location.as_ref().ends_with(".pack")) }).count().await;
+        (stats, meta.lists.load(std::sync::atomic::Ordering::SeqCst), packs)
+    }
+
+    /// The register is listed a number of times that does not depend on the number of pools.
+    #[tokio::test]
+    async fn a_run_lists_the_heads_as_often_for_fifty_pools_as_for_one() {
+        let (one, lists_one, left_one) = run_over_pools(1, 0, 0).await;
+        let (fifty, lists_fifty, left_fifty) = run_over_pools(50, 0, 0).await;
+        assert_eq!((one.packs_deleted, left_one), (1, 0));
+        assert_eq!((fifty.prefixes_scanned, fifty.packs_deleted, left_fifty), (50, 25, 0), "every pool was collected");
+        assert_eq!((fifty.passes_done, fifty.pass_no_verdict), (100, 0));
+        // Discovery, then one round for each of: the `chunks/` second scan or a first `p/` pass, and so on.
+        assert_eq!((lists_one, lists_fifty), (4, 4));
+    }
+
+    /// A listing that fails after discovery keeps every pack that waited on it and fails the run.
+    #[tokio::test]
+    async fn a_failed_round_listing_keeps_the_packs_and_fails_the_run() {
+        let (stats, _, left) = run_over_pools(3, 2, 0).await;
+        assert_eq!((stats.packs_deleted, left), (0, 2), "nothing is deleted on a listing that did not answer");
+        assert!(stats.head_listings_failed > 0);
+        assert!(exit_verdict(&stats).is_err());
+    }
+
+    /// A pool whose last head goes after discovery holds packs no listing has a head for: the guard refuses it on the listing the delete rests
+    /// on, as it would have on its own. Red under `mut_gc_round_listing_unguarded`.
+    #[tokio::test]
+    async fn a_pool_whose_last_head_went_during_the_run_keeps_its_packs() {
+        let (stats, _, left) = run_over_pools(1, 0, 2).await;
+        assert_eq!((stats.packs_deleted, left), (0, 1));
+        assert!(stats.total_wipe_refused > 0);
+        assert!(exit_verdict(&stats).is_err());
+    }
+
+    /// Pools keep their pack listing while they wait, so only as many start as the run's budget holds: the number holding one at any listing
+    /// stays under it, however many pools there are, and every pool is still collected. Red under `mut_gc_pools_admitted_without_bound`.
+    #[tokio::test]
+    async fn many_pools_are_collected_within_the_budget_of_keys() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(CountedMeta::default());
+        let _ = meta.watch.set(Arc::clone(&s3));
+        let dyn_meta = meta.clone() as Arc<dyn crate::metastore::MetaStore>;
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        for i in 0..100 {
+            let cs = ContentStore::new(Arc::clone(&s3), &format!("test/exports/pool-{i:03}"), Arc::clone(&cd)).with_metastore(Some(Arc::clone(&dyn_meta)));
+            cs.heads().unwrap().create_unheld("vol", tok, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+            for pack in 0..36 {
+                cs.put_chunk_pack(0, 0x1000 + pack, vec![0u8; 100]).await.unwrap();
+            }
+        }
+        // A pool is charged its 36 packs and `POOL_KEYS`: ten fit.
+        register::tests::BUDGET.set(10 * (register::POOL_KEYS + 36));
+        let dir = tempfile::tempdir().unwrap();
+        let stats = gc_orchestrate(&s3, "test", Duration::ZERO, 10_000, false, None, Some(&dyn_meta), &[], &cd, &test_collector(), &CancellationToken::new()).await.unwrap();
+        assert_eq!((stats.prefixes_scanned, stats.packs_deleted), (100, 3_600));
+        let held = meta.most_pools_held.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(held <= 10, "{held} pools held their listing at once");
+        let lists = meta.lists.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(lists <= 1 + 3 * 10, "{lists} listings for ten batches");
+    }
+
+    /// A step skipped for a lease, a root that could not be read, a pass record not begun or lost: each leaves packs unjudged and fails the run.
+    #[test]
+    fn a_run_that_left_packs_unjudged_fails() {
+        for stats in [
+            GcStats { claims_expired: 1, ..Default::default() },
+            GcStats { manifest_errors: 1, ..Default::default() },
+            GcStats { chunks_record_not_begun: 1, ..Default::default() },
+            GcStats { chunks_record_lost: 1, ..Default::default() },
+        ] {
+            assert!(exit_verdict(&stats).is_err());
+        }
+        assert!(exit_verdict(&GcStats::default()).is_ok());
+    }
+
+    /// Thirty pools of orphans, one far past the budget, collected with room for everything and with room for none: the same objects are left.
+    #[tokio::test]
+    async fn a_run_under_a_tiny_budget_deletes_what_an_unbounded_one_does() {
+        async fn left_under(budget: usize) -> (Vec<String>, usize, usize) {
+            let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let meta = Arc::new(CountedMeta::default());
+            let dyn_meta = meta.clone() as Arc<dyn crate::metastore::MetaStore>;
+            let cd = crate::block::content_store::test_cond_delete(&s3);
+            let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+            let tok = crate::block::fence::compose_token(1, 0);
+            for i in 0..30u64 {
+                let base = format!("test/exports/pool-{i:03}");
+                let cs = ContentStore::new(Arc::clone(&s3), &base, Arc::clone(&cd)).with_metastore(Some(Arc::clone(&dyn_meta)));
+                cs.heads().unwrap().create_unheld("vol", tok, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+                for pack in 0..if i == 7 { 2_500 } else { i % 4 } {
+                    cs.put_chunk_pack(0, 0x1000 + pack, vec![0u8; 8]).await.unwrap();
+                    let key = crate::block::pack_ref::PackRef::vol("gone", 7, 1, pack, 0xc1d).key(&base, 0);
+                    s3.put(&ObjectPath::from(key), vec![0u8; 8].into()).await.unwrap();
+                }
+            }
+            register::tests::BUDGET.set(budget);
+            let dir = tempfile::tempdir().unwrap();
+            let stats = gc_orchestrate(&s3, "test", Duration::ZERO, 100_000, false, None, Some(&dyn_meta), &[], &cd, &test_collector(), &CancellationToken::new()).await.unwrap();
+            exit_verdict(&stats).unwrap();
+            let mut left: Vec<String> = s3.list(None).filter_map(|m| async { m.ok().map(|m| m.location.to_string()).filter(|k| k.ends_with(".pack") || k.contains("/p/")) }).collect().await;
+            left.sort();
+            (left, stats.prefixes_scanned, stats.packs_deleted + stats.pass_packs_deleted)
+        }
+        let unbounded = left_under(usize::MAX).await;
+        let tiny = left_under(1).await;
+        assert_eq!(tiny, unbounded);
+        assert_eq!((unbounded.0.len(), unbounded.1), (0, 30), "every orphan of every pool went");
+    }
+
     /// A head written since it was recorded (another version) or created anew is another head: its age starts again, and a head that went `Live` drops its record.
     #[tokio::test]
     async fn a_changed_creating_head_restarts_its_age_and_a_live_one_drops_its_record() {
@@ -4696,18 +5133,18 @@ mod tests {
         cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
         let margin = gc_liveness::CREATING_REAP_MS;
         let mut state = GcState::default();
-        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000).await;
+        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000, None).await;
         state.apply_delta(delta);
         // A record that names another version of the head is not this head's: it is first seen at the later run, not reaped by the old record.
         let key = format!("{}/child", cs.base_path());
         state.creating_seen.get_mut(&key).unwrap().ver += 1;
-        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000 + margin).await;
+        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000 + margin, None).await;
         assert_eq!(reaped, 0, "a record of another version does not age this head");
         state.apply_delta(delta);
         assert_eq!(state.creating_seen[&key].at_ms, 1_000 + margin, "the head's age starts at the run that saw this version");
         // A record whose head is gone is dropped.
         state.creating_seen.insert(format!("{}/ghost", cs.base_path()), CreatingSeen { inc: "0".repeat(32), ver: 1, at_ms: 1 });
-        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 2_000 + margin).await;
+        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 2_000 + margin, None).await;
         state.apply_delta(delta);
         assert!(!state.creating_seen.contains_key(&format!("{}/ghost", cs.base_path())), "a record with no head is dropped");
         assert!(state.creating_seen.contains_key(&key), "the child's record stays");
