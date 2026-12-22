@@ -8,7 +8,7 @@
 //! v4 simplification: pack IDs are read directly from the binary manifest via
 //! `VolumeManifest::all_pack_ids()` — zero extra S3 fetches for chunk metas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -664,8 +664,8 @@ async fn gc_orchestrate(
     cond_delete: &Arc<dyn crate::metastore::CondDelete>,
     collector: &pass::Collector,
 ) -> Result<GcStats> {
-    let prefixes = discover_s3_prefixes(&**object_store, db_path).await?;
-    info!(count = prefixes.len(), "discovered S3 prefixes");
+    let prefixes = discover_pools(&**object_store, metastore, db_path).await?;
+    info!(count = prefixes.len(), "discovered pools");
 
     let budget = Arc::new(AtomicUsize::new(max_deletes));
     let mut stats = GcStats::default();
@@ -1212,6 +1212,26 @@ async fn discover_s3_prefixes(
     prefixes.sort();
     prefixes.dedup();
     Ok(prefixes)
+}
+
+/// The pool prefixes a run visits (`gc_liveness::pool_visited`): those the object store lists ([`discover_s3_prefixes`]) and those the metadata
+/// store holds a head for. Either listing failing is the run's error: a short answer would leave a pool unvisited while the run reported success.
+async fn discover_pools(
+    object_store: &dyn object_store::ObjectStore,
+    metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
+    db_path: &str,
+) -> Result<Vec<String>> {
+    let listed: BTreeSet<String> = discover_s3_prefixes(object_store, db_path).await?.into_iter().collect();
+    let mut registered = BTreeSet::new();
+    if let Some(metastore) = metastore {
+        let db = db_path.trim_end_matches('/');
+        for key in metastore.list("exports").await.context("the heads could not be listed to find the pools that hold one")? {
+            if let Some((pool, _)) = super::orphan::head_of_key(&key) {
+                registered.insert(format!("{db}/exports/{pool}"));
+            }
+        }
+    }
+    Ok(listed.union(&registered).filter(|p| gc_liveness::pool_visited(listed.contains(*p), registered.contains(*p))).cloned().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -3162,8 +3182,7 @@ mod tests {
         assert_eq!((stats.packs_deleted, stats.oci_blobs_deleted), (1, 1), "the drained pool's pack and unnamed blob are reclaimed");
     }
 
-    /// A register that cannot be listed is a refusal, not a fall-through: no layer or index sweep, and the refusal is counted (`run_gc` exits non-zero
-    /// on it). Red under no mutant of its own: the early return is what is asserted.
+    /// A register that cannot be listed fails the run before any pool is visited: no phase of any pool, no layer or index sweep.
     #[tokio::test]
     async fn test_gc_refuses_a_pool_whose_register_cannot_be_listed() {
         struct Down;
@@ -3210,9 +3229,11 @@ mod tests {
         s3.put(&ObjectPath::from("test/index/snapshots/vm9@1.json"), vec![1u8].into()).await.unwrap();
         let down: Arc<dyn crate::metastore::MetaStore> = Arc::new(Down);
         let mut state = GcState::default();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.unwrap();
-        assert_eq!(stats.total_wipe_refused, 1, "counted as a refusal (run_gc bails on it: non-zero exit)");
-        assert_eq!((stats.packs_deleted, stats.layers_deleted, stats.index_entries_checked), (0, 0, 0), "no phase ran");
+        let objects = || async { s3.list(None).map(|m| m.unwrap().location).collect::<Vec<_>>().await };
+        let before = objects().await;
+        let err = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.expect_err("the run fails");
+        assert!(format!("{err:#}").contains("the heads could not be listed"), "{err:#}");
+        assert_eq!(objects().await, before, "nothing was written or deleted");
     }
 
     /// `PoolDrained` is accepted only while the register listing is empty: a pool that has a head is judged by its roots whatever is named
@@ -4335,6 +4356,123 @@ mod tests {
         assert_eq!((stats.creating_heads_reaped, stats.creating_heads_failed), (1, 0), "the second run reaps what the first saw");
         assert!(cs.heads().unwrap().read("child").await.unwrap().is_none(), "the head no longer pins its packs");
         assert!(creating_seen().is_empty(), "a reaped head's record is dropped from the file");
+    }
+
+    /// A metadata store that counts its listings and, when told to, fails every one.
+    #[derive(Default)]
+    struct CountedMeta {
+        inner: crate::metastore::test_utils::MemMetaStore,
+        lists: std::sync::atomic::AtomicUsize,
+        fail_lists: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::metastore::MetaStore for CountedMeta {
+        async fn create(&self, key: &str, value: bytes::Bytes) -> crate::metastore::Result<crate::metastore::Created> {
+            self.inner.create(key, value).await
+        }
+        async fn put_if(&self, key: &str, etag: &str, value: bytes::Bytes) -> crate::metastore::Result<crate::metastore::Cas> {
+            self.inner.put_if(key, etag, value).await
+        }
+        async fn delete_if(&self, key: &str, etag: &str) -> crate::metastore::Result<bool> {
+            self.inner.delete_if(key, etag).await
+        }
+        async fn get(&self, key: &str) -> crate::metastore::Result<Option<crate::metastore::Versioned>> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> crate::metastore::Result<Vec<String>> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_lists.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::metastore::Failure::Ambiguous("list: injected".into()));
+            }
+            self.inner.list(prefix).await
+        }
+        // Not the in-memory store's own "dynamodb": that pool would need a paired table for its `p/` pass to have a verdict.
+        fn backend(&self) -> &'static str {
+            "object"
+        }
+        fn max_value_bytes(&self) -> usize {
+            self.inner.max_value_bytes()
+        }
+    }
+
+    /// A pool that holds a `Creating` head and no object at all: a fork's child never written, its source purged, its creator gone.
+    struct EmptyPool {
+        s3: Arc<dyn object_store::ObjectStore>,
+        meta: Arc<CountedMeta>,
+        cs: ContentStore,
+        dir: tempfile::TempDir,
+    }
+
+    impl EmptyPool {
+        async fn new() -> Self {
+            let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let meta = Arc::new(CountedMeta::default());
+            let cd = crate::block::content_store::test_cond_delete(&s3);
+            let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vol-0", cd).with_metastore(Some(meta.clone() as Arc<dyn crate::metastore::MetaStore>));
+            let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+            let tok = crate::block::fence::compose_token(1, 0);
+            cs.heads().unwrap().create_unheld("vol-1", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+            assert!(s3.list(None).next().await.is_none(), "the pool holds no object");
+            Self { s3, meta, cs, dir: tempfile::tempdir().unwrap() }
+        }
+
+        async fn run(&self) -> Result<GcStats> {
+            let meta = self.meta.clone() as Arc<dyn crate::metastore::MetaStore>;
+            let cd = crate::block::content_store::test_cond_delete(&self.s3);
+            gc_one_shot(&self.dir.path().join("gc-state.json"), &self.s3, "test", Duration::from_secs(3600), 100, false, None, Some(&meta), &[], &cd, &test_collector()).await
+        }
+
+        /// What the wall clock would have done: every first sight in the state file is a margin older.
+        fn age(&self) {
+            let file = self.dir.path().join("gc-state.json");
+            let mut state = GcState::load(&file).unwrap();
+            for seen in state.creating_seen.values_mut() {
+                seen.at_ms -= gc_liveness::CREATING_REAP_MS;
+            }
+            state.save(&file).unwrap();
+        }
+
+        async fn head_stands(&self) -> bool {
+            self.cs.heads().unwrap().read("vol-1").await.unwrap().is_some()
+        }
+    }
+
+    /// The collector visits the pools the metadata store holds a head for, not only those with an object. Red under
+    /// `mut_gc_pools_object_listing_only`: no run visits the pool, and the head stays `Creating` for ever.
+    #[tokio::test]
+    async fn a_creating_head_in_a_pool_with_no_object_is_reaped() {
+        let pool = EmptyPool::new().await;
+        let stats = pool.run().await.unwrap();
+        assert_eq!((stats.prefixes_scanned, stats.creating_heads_reaped), (1, 0), "visited, and not reaped on first sight");
+        assert!(pool.head_stands().await);
+        pool.age();
+        let stats = pool.run().await.unwrap();
+        assert_eq!((stats.creating_heads_reaped, stats.creating_heads_failed, stats.total_wipe_refused), (1, 0, 0));
+        assert!(!pool.head_stands().await);
+    }
+
+    /// A create or fork still in progress in such a pool has its whole margin: the runs before it has passed see it and leave it.
+    #[tokio::test]
+    async fn a_creating_head_in_a_pool_with_no_object_keeps_its_margin() {
+        let pool = EmptyPool::new().await;
+        for _ in 0..3 {
+            let stats = pool.run().await.unwrap();
+            assert_eq!((stats.prefixes_scanned, stats.creating_heads_reaped), (1, 0));
+        }
+        assert!(pool.head_stands().await);
+        let state = GcState::load(&pool.dir.path().join("gc-state.json")).unwrap();
+        assert_eq!(state.creating_seen.len(), 1, "its first sight is on record");
+    }
+
+    /// A head listing that fails is the run's error, never "no heads".
+    #[tokio::test]
+    async fn a_failed_head_listing_fails_the_gc_run() {
+        let pool = EmptyPool::new().await;
+        pool.meta.fail_lists.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = pool.run().await.expect_err("the run fails");
+        assert!(format!("{err:#}").contains("list: injected"), "{err:#}");
+        assert!(pool.head_stands().await);
     }
 
     /// A head written since it was recorded (another version) or created anew is another head: its age starts again, and a head that went `Live` drops its record.

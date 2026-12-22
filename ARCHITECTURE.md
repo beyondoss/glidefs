@@ -879,6 +879,10 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      a crash with a marker owed leaves it standing, and `gc_liveness::marker_reclaimable` frees it only when a newer token holds the volume
      or the volume is gone.
 
+Which pools a run visits (`cli/gc.rs::discover_pools`, `gc_liveness::pool_visited`): those the object store lists an object for under
+`exports/{pool}/`, and those the metadata store holds a head for. A head is not an object of its pool, so a pool can hold a head and nothing else
+(a fork's child never written, its source purged); without the second set its `Creating` head is never reaped. Either listing failing fails the run.
+
 Collector, per export prefix, one pass (it takes a token from the collector lease `{prefix}/gc.lease`, advanced by a
 conditional PUT and seeded from the clock, so tokens never repeat):
   List     every *.pack and *.pack.*.mk under chunks/
