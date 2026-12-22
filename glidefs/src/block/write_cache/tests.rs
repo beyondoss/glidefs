@@ -660,7 +660,7 @@ async fn test_sync_fence_supersedes_incumbent() {
     // (terminal, not a transient retry).
     h.cache.write(8192, b"second").unwrap();
     match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => {
+        Err(CacheError::Fenced { held, superseded_by, .. }) => {
             assert_eq!(held, 5);
             assert_eq!(superseded_by, 6);
         }
@@ -916,7 +916,7 @@ async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     // A write makes it owe blocks, and then the fence is heard, as it always was.
     h.cache.write(4096, b"second").unwrap();
     match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => assert_eq!((held, superseded_by), (5, 6)),
+        Err(CacheError::Fenced { held, superseded_by, .. }) => assert_eq!((held, superseded_by), (5, 6)),
         other => panic!("expected Fenced from a dirty drain, got {other:?}"),
     }
     assert_eq!(h.stored_head().await.body, before.body, "superseded writer must not write");
