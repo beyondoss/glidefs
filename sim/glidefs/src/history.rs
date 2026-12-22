@@ -42,6 +42,8 @@ pub enum What {
     Stale { step: StepId },
     /// What a node said with a status of 500 or above, before its answer: an answer keeps one word, and Beyond's operators see all of it.
     Said { step: StepId, call: u32, text: String },
+    /// The network keeps the call: its node has not seen it, whatever its caller is told. A `Late` says when it arrives.
+    Held { step: StepId, call: u32 },
     /// The call that follows is one the network delivers late, or a second time: no caller waits for its answer or acts on it.
     Late { step: StepId, call: u32 },
     /// The call names the owner tag of the capture's cut that step `cut` made.

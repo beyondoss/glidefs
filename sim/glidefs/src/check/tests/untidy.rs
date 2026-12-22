@@ -24,6 +24,9 @@ fn broken(h: &H, rule: &str, kind: &str) {
 
 fn done(h: &mut H, op: Control, request: Request, generation: u64, answer: Answer) -> StepId {
     let s = h.request(0, 0, op, request, generation);
+    if answer == Answer::TimedOut {
+        h.push(What::Held { step: s, call: 0 });
+    }
     h.answer(s, answer);
     s
 }
@@ -49,6 +52,7 @@ fn closed_tag() -> (H, StepId) {
     done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
     let cut = h.request(0, 0, CUT, Request::Snapshot, 1);
     h.push(What::Owner { step: cut, call: 0, cut });
+    h.push(What::Held { step: cut, call: 0 });
     h.answer(cut, Answer::TimedOut);
     owned(&mut h, Request::CloseOwner, cut, Answer::Ok);
     owned(&mut h, Request::ListOwned, cut, Answer::Listed(vec![]));
@@ -137,6 +141,7 @@ fn a_rollback_delivered_after_its_writer_came_back_is_refused() {
     let refused = h.request(1, 0, Control::Takeover { to: 1, accept_loss: false }, Request::Attach, 2);
     h.answer(refused, Answer::Refused { status: 409, code: "cache_lost".into() });
     let rollback = h.request(1, 0, Control::Takeover { to: 1, accept_loss: true }, Request::Rollback, 2);
+    h.push(What::Held { step: rollback, call: 0 });
     h.answer(rollback, Answer::TimedOut);
     h.push(What::Fault { step: 90, fault: crate::plan::Fault::Kill { node: 0, down_ms: 1 } });
     h.down(0, DiskLeft::Whole);

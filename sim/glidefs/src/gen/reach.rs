@@ -508,7 +508,7 @@ impl Seen {
                     self.hit("guest request given to a successor");
                 }
             }
-            What::NotSimulated { .. } | What::Said { .. } | What::Stale { .. } | What::Owner { .. } | What::Stored { .. } | What::LostTail { .. } => {}
+            What::NotSimulated { .. } | What::Held { .. } | What::Said { .. } | What::Stale { .. } | What::Owner { .. } | What::Stored { .. } | What::LostTail { .. } => {}
         }
     }
 }

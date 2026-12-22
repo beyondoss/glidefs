@@ -223,6 +223,7 @@ fn a_create_cut_short_whose_disk_is_lost_is_purged() {
         c.state().vols.get_mut(&0).expect("the record").life = Life::Making(made);
         let node = &s.world.nodes[0];
         node.power_off(DiskLeft::Nothing);
+        node.new_holder();
         node.power_on();
         assert!(node.wait_up(IO_WITHIN));
         let calls = s.run(c, 0, Op::Drain);

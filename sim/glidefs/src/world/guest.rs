@@ -227,7 +227,7 @@ impl Device {
     fn write_zeroes(&self, offset: u64, length: u32) -> i32 {
         let h = Arc::clone(&self.handler);
         let zeroed = self.deferred(async move {
-            Ok(run_mutating("ublk-zc-write-zeroes", &h, || h.write_zeroes(offset, length, false)).await)
+            Ok(run_mutating("ublk-zc-write-zeroes", || h.write_zeroes(offset, length, false)).await)
         });
         zeroed.unwrap_or_else(|errno| errno)
     }

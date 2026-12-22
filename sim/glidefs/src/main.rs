@@ -489,6 +489,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Said { step, text, .. } => line("", None, Some(*step), format!("said: {text}")),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
+            What::Held { step, call } => line("", None, Some(*step), format!("call {call}: the network keeps it")),
             What::Late { step, call } => line("", None, Some(*step), format!("call {call}: the network delivers it late or again")),
             What::Owner { step, call, cut } => line("", None, Some(*step), format!("call {call}: the owner tag of step {cut}'s cut")),
             What::GaveUp { step, vol } => line("", Some(*vol), Some(*step), "the caller gives up on what is unfinished".into()),

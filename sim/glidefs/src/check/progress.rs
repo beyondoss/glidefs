@@ -34,6 +34,10 @@
 //! and read. Not one whose purge was refused `fenced` and that nothing attached since: instd drops its record then (`world/control.rs`,
 //! `Life::Retired`), and whether the refusal was right is judged by the table.
 //!
+//! **What the network keeps, sends late or sends twice.** A kept call has no node to answer it. One that arrives late is answered in time like any
+//! other, but its refusal is not judged, as the caller it is meant for has moved on: the other rules say what it may do. An Ok to it may have been
+//! done or only repeated, so it opens excuses and closes none.
+//!
 //! **Every excuse ends with its cause.** A call whose node died is over; only what it may have left in the store or on a disk is kept.
 //! "May have happened" is an answer that is not a 4xx, or none because the node died.
 //!
@@ -108,13 +112,15 @@ pub struct Progress {
     promoted: BTreeSet<u8>,
     /// The blesses not yet answered, and the base each names.
     blessing: BTreeMap<StepId, u8>,
-    /// Bases a promote may have made.
+    /// Bases a promote or a bless may have made.
     taken: BTreeSet<u8>,
     settled: bool,
     /// What came with the answer about to be judged, for the violation's text.
     said: Option<String>,
     /// The steps of a replaced holder: what they cut, no plan can name.
     stale: BTreeSet<StepId>,
+    /// The calls the network delivers late or twice.
+    late: BTreeSet<(StepId, u32)>,
     /// Forks of a live volume not yet answered Ok or refused: how often the source had been purged at the first try.
     forks: Vec<((Vol, Control), u32)>,
 }
@@ -128,6 +134,7 @@ struct Call {
     request: Request,
     token: Token,
     stale: bool,
+    late: bool,
     /// Its node was superseded, or was reopening a volume it reads for a resize, at some point since the call was sent.
     superseded: bool,
     reopened: bool,
@@ -464,6 +471,13 @@ impl Progress {
             }
             return;
         }
+        // It may have done its work now, or be told of work done long ago. The history does not say which, so it proves nothing.
+        if c.late {
+            if let Control::Resize { grow_pages } = c.op {
+                v.grown += grow_pages;
+            }
+            return;
+        }
         // Either closes the export, and with it the cache.
         // A latched cache cannot drain (`ARCHITECTURE.md`, `SyncLatch`), and only a drain that emptied it clears the mark.
         let latched = matches!(c.request, Request::Detach | Request::Purge) && self.latched.remove(&(c.on.node, c.vol));
@@ -635,6 +649,9 @@ impl Progress {
             }
             return Ok(());
         }
+        if c.late {
+            return Ok(());
+        }
         // A fork reads its source's files, and leaves what was damaged in them in its own.
         let source = match c.op {
             Control::Fork { from: Source::Volume(s) | Source::Snapshot(s, _), .. } => Some(s),
@@ -737,7 +754,8 @@ impl Rule for Progress {
             }
             What::Control { step, call, vol, on, op, request, token } => {
                 let stale = self.stale.contains(step);
-                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, superseded: false, reopened: false, raced: false, claimed: false, remade: false };
+                let late = self.late.contains(&(*step, *call));
+                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, late, superseded: false, reopened: false, raced: false, claimed: false, remade: false };
                 self.control(*step, *call, c);
             }
             What::Io { step, vol, on, io } => {
@@ -776,7 +794,10 @@ impl Rule for Progress {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
-            What::Bless { step, base, .. } => drop(self.blessing.insert(*step, *base)),
+            What::Bless { step, base, .. } => {
+                self.blessing.insert(*step, *base);
+                self.taken.insert(*base);
+            }
             What::Abandon { .. } => {}
             What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
             What::Rotted { node, vol, .. } => self.rotted(*node, *vol),
@@ -785,7 +806,15 @@ impl Rule for Progress {
                     io.on = *on;
                 }
             }
-            What::Late { .. } | What::Owner { .. } | What::GaveUp { .. } => {}
+            // No node has it to answer.
+            What::Held { step, call } => drop(self.calls.remove(&(*step, *call))),
+            What::Late { step, call } => drop(self.late.insert((*step, *call))),
+            // One that is attached is still used.
+            What::GaveUp { vol, .. } => {
+                let v = self.vols.entry(*vol).or_default();
+                v.given_up |= v.holder.is_none();
+            }
+            What::Owner { .. } => {}
         }
         Ok(())
     }

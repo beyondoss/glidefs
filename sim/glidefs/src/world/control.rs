@@ -717,6 +717,7 @@ impl Control {
         }
         if held {
             record(run.world.node(node).expect("it was up"), &run.world.history, run.vol, &sent);
+            run.world.history.push(What::Held { step, call });
             // The caller gives up.
             std::thread::sleep(within.min(COMMAND));
             run.world.history.push(What::Answer { step, call, answer: Answer::TimedOut });

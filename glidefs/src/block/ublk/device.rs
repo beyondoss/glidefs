@@ -2770,12 +2770,12 @@ pub mod kernelless {
         }
     }
 
-    pub async fn run_mutating<F, Fut>(name: &'static str, handler: &BlockHandler, op: F) -> i32
+    pub async fn run_mutating<F, Fut>(name: &'static str, op: F) -> i32
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), crate::block::error::CommandError>>,
     {
-        super::run_mutating(name, handler, op).await
+        super::run_mutating(name, op).await
     }
 }
 
