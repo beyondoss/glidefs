@@ -2652,6 +2652,62 @@ async fn dispatch_io(
     handle_io(op, offset, length, fua, buf, handler).await
 }
 
+/// The zero-copy target without a kernel, for `sim/`. `dispatch` takes a queue only a ublk worker can make (`ublk_core::zc::ZcQueueHandle` has no
+/// other constructor), so the simulator walks its arms itself and calls what is under them, and the other target methods, through here.
+#[cfg(feature = "test-utils")]
+pub mod kernelless {
+    use super::{BlockHandler, GlidefsZcTarget, build_read_chunks_in_file, dev_zero_fd, try_zc_read_hot_path};
+    use std::os::fd::{IntoRawFd, OwnedFd};
+    use std::sync::Arc;
+
+    pub use glidefs_kernels::completion_kernel;
+    pub use glidefs_kernels::durability::{UBLK_IO_F_FUA, owed_ack};
+    pub use ublk_core::sys::{UBLK_IO_OP_READ, UBLK_IO_OP_WRITE};
+    pub use ublk_core::zc::{ZcAck, ZcAction, ZcChunkOp, ZcTarget};
+
+    /// The most one read or write request carries: the kernel splits a larger bio (`max_sectors`).
+    pub const MAX_IO_BYTES: u32 = super::IO_BUF_BYTES;
+
+    /// One queue's target with a single tag.
+    pub struct Target(GlidefsZcTarget);
+
+    impl Target {
+        /// `scratch` is the tag's cold-read slot, which `place_zero_copy` makes a memfd.
+        pub fn new(handler: Arc<BlockHandler>, runtime: tokio::runtime::Handle, scratch: OwnedFd) -> std::io::Result<Self> {
+            Ok(Self(GlidefsZcTarget {
+                handler,
+                transport: glidefs_kernels::durability::transport_of(true, false),
+                runtime,
+                dev_zero_fd: dev_zero_fd()?,
+                scratch_fd: scratch.into_raw_fd(),
+                scratch_slot_bytes: u64::from(super::IO_BUF_BYTES),
+                scratch_used: std::iter::once(std::sync::atomic::AtomicU32::new(0)).collect(),
+            }))
+        }
+
+        /// `after_write`, `after_read` and `sync_owed`.
+        pub fn target(&self) -> &dyn ZcTarget {
+            &self.0
+        }
+
+        pub fn read_hot(&self, df: &crate::block::write_cache::SyncFile, offset: u64, length: u32) -> Option<ZcAction> {
+            try_zc_read_hot_path(&self.0.handler, df, offset, length)
+        }
+
+        pub fn read_cold(&self, plan: &crate::block::write_cache::ReadPlan) -> ZcAction {
+            build_read_chunks_in_file(plan, self.0.dev_zero_fd, self.0.scratch_fd, 0, &self.0.scratch_used[0])
+        }
+    }
+
+    pub async fn run_mutating<F, Fut>(name: &'static str, handler: &BlockHandler, op: F) -> i32
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), crate::block::error::CommandError>>,
+    {
+        super::run_mutating(name, handler, op).await
+    }
+}
+
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {
     use super::*;

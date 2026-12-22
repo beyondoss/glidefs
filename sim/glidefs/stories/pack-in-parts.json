@@ -1,0 +1,12 @@
+{
+  "seed": 1,
+  "nodes": 2,
+  "setup": {"heads": "Dynamo", "path": "ZeroCopy", "flush_blocks": null},
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":2,"gap_ms":2000,"act":{"Guest":[0,{"Write":{"page":0,"pages":1536,"fua":false,"fill":"Noise"}}]}},
+    {"id":3,"gap_ms":2000,"act":{"Control":[0,"Drain"]}},
+    {"id":4,"gap_ms":5000,"act":{"Control":[0,"Detach"]}},
+    {"id":5,"gap_ms":5000,"act":{"Control":[0,{"Attach":{"on":1}}]}}
+  ]
+}

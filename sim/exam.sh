@@ -78,6 +78,7 @@ stories() { # binary, directory, first seed, end
 }
 
 failed() { # directory: "seed rule/kind" of every saved failure, lowest seed first
+  mkdir -p "$1/failures" # a run without a failure makes none
   find "$1/failures" -name '*.json' -printf '%f\n' 2>/dev/null | sed -E 's/^([^-]+)-(.+)-([0-9]+)\.json$/\3 \1\/\2/' | sort -n
 }
 

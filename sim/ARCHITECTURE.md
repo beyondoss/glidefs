@@ -63,7 +63,8 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 * **Cloud** (`world/cloud.rs`): one store and one table, strongly consistent, conditional writes as S3's and DynamoDB's. Each node reaches it through its own `Link`,
   where requests wait, fail, or land and lose their reply. The production `DdbMetaStore` talks to the fake table through its transport trait (`DdbApi`).
 * **Node** (`world/node.rs`): one `Proc` running the production `ExportRouter` behind the production request handler (`block::api`), and one disk that
-  outlives it. Guest I/O goes to `BlockHandler`, which is what ublk and NBD call.
+  outlives it. Guest I/O (`world/guest.rs`) goes to `BlockHandler`, as the NBD server's does, or along ublk's zero-copy path into the cache file. That path's
+  `dispatch` needs a queue only a ublk worker can make, so its arms are walked again in `guest.rs`, naming the line of each: a change to an arm is made in both.
 * **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
   orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug.
 * **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for chaos. Steps in a lane run in order; lanes race.
