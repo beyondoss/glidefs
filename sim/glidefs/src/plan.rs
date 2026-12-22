@@ -29,6 +29,10 @@ pub struct Setup {
     pub path: GuestPath,
     /// `flush_threshold`, in blocks. `None`: production's default, which only a long story reaches.
     pub flush_blocks: Option<u16>,
+    /// Volumes are attached with no token, as a caller that claims no placement does. A handoff of a fenced volume is refused today
+    /// (`handoff/coordinator.rs`, `adopt_snapshot`), so only such volumes are taken over.
+    #[serde(default)]
+    pub unfenced: bool,
 }
 
 /// `[metastore] backend`.
