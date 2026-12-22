@@ -22,11 +22,12 @@ use tempfile::TempDir;
 const BLOCK: usize = 128 * 1024;
 const TOKEN: (u64, u64) = (3, 7);
 
-/// A store that stops answering reads.
+/// A store whose reads fail (`silent`) or never answer (`hung`).
 #[derive(Debug, Default)]
 struct Store {
     mem: InMemory,
     silent: AtomicBool,
+    hung: AtomicBool,
 }
 
 impl std::fmt::Display for Store {
@@ -44,6 +45,9 @@ impl ObjectStore for Store {
         self.mem.put_multipart_opts(location, opts).await
     }
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if self.hung.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.silent.load(Ordering::SeqCst) {
             return Err(object_store::Error::Generic { store: "Store", source: "no answer".into() });
         }
@@ -150,7 +154,7 @@ async fn a_handoff_takes_over_a_fenced_volume() {
     let inherited = inherit(&dir);
     let new = node(&store, &inherited).await;
     let succ = HandoffCoordinator::new(Arc::clone(&new));
-    assert_eq!(succ.adopt_snapshot(&snapshot).await, Vec::<String>::new(), "the successor adopts a volume attached with a token");
+    assert!(succ.adopt_snapshot(&snapshot).await.is_empty(), "the successor adopts a volume attached with a token");
     take_over(&succ, &snapshot).await;
 
     assert_eq!((read(&new, "vol", 0).await, read(&new, "vol", 1).await), (1, 2));
@@ -172,6 +176,8 @@ async fn a_volume_a_newer_holder_took_is_served_fenced() {
             assert!(write(&old, name, 0, 1).await);
             old.drain_export(name).await.unwrap();
         }
+        // Acknowledged and not yet published: the newer holder's head can never carry it.
+        assert!(write(&old, "taken", 2, 5).await);
         let pred = HandoffCoordinator::new(Arc::clone(&old));
         let snapshot = pred.snapshot().await;
         let other = node(&store, &other_dir).await;
@@ -183,16 +189,19 @@ async fn a_volume_a_newer_holder_took_is_served_fenced() {
         let inherited = inherit(&dir);
         let new = node(&store, &inherited).await;
         let succ = HandoffCoordinator::new(Arc::clone(&new));
-        assert_eq!(succ.adopt_snapshot(&snapshot).await, Vec::<String>::new(), "a superseded volume does not stop the handoff");
+        assert!(succ.adopt_snapshot(&snapshot).await.is_empty(), "a superseded volume does not stop the handoff");
         if taken_after_adoption {
             assert_eq!(other.rollback_export("taken", "taken").await.unwrap(), (1, true));
         }
         take_over(&succ, &snapshot).await;
 
+        assert_eq!(new.superseded_dropped_blocks(), 1, "after_adoption={taken_after_adoption}: the unpublished write is counted as lost");
         assert!(!write(&new, "taken", 1, 9).await, "after_adoption={taken_after_adoption}: a superseded volume takes no write");
         assert_eq!(read(&new, "taken", 0).await, 1, "it still reads");
         assert!(write(&new, "kept", 1, 2).await);
         new.drain_export("kept").await.expect("the other volume is the successor's");
+        new.detach_export("taken").await.expect("a superseded volume closes");
+        assert_eq!(new.superseded_dropped_blocks(), 1, "the close does not count the same blocks again");
     }
 }
 
@@ -207,13 +216,35 @@ async fn a_head_the_successor_cannot_read_leaves_the_predecessor_serving() {
     let inherited = inherit(&dir);
     let new = node(&store, &inherited).await;
     let succ = HandoffCoordinator::new(Arc::clone(&new));
-    assert_eq!(succ.adopt_snapshot(&snapshot).await, Vec::<String>::new());
+    assert!(succ.adopt_snapshot(&snapshot).await.is_empty());
     // The export is warm; now the store stops answering.
     store.silent.store(true, Ordering::SeqCst);
-    assert_eq!(succ.adopt_snapshot(&snapshot).await, ["vol"], "a token that cannot be read is not adopted");
+    let refused = format!("{:?}", succ.adopt_snapshot(&snapshot).await);
+    assert!(refused.contains("vol") && refused.contains("head could not be read") && refused.contains("no answer"), "the volume and the cause: {refused}");
     store.silent.store(false, Ordering::SeqCst);
     assert!(write(&old, "vol", 0, 1).await, "the predecessor keeps serving");
     old.drain_export("vol").await.unwrap();
+}
+
+/// A read that never answers is given up inside the predecessor's waits, naming the volume, before the cut and after it.
+#[tokio::test]
+async fn a_head_read_that_never_answers_is_given_up_by_name() {
+    let (store, dir) = (Arc::new(Store::default()), TempDir::new().unwrap());
+    let old = node(&store, &dir).await;
+    attach(&old, "vol").await;
+    let snapshot = HandoffCoordinator::new(Arc::clone(&old)).snapshot().await;
+
+    let inherited = inherit(&dir);
+    let new = node(&store, &inherited).await;
+    let succ = HandoffCoordinator::new(Arc::clone(&new));
+    assert!(succ.adopt_snapshot(&snapshot).await.is_empty());
+    store.hung.store(true, Ordering::SeqCst);
+    let bound = std::time::Duration::from_secs(30);
+    let refused = tokio::time::timeout(bound, succ.adopt_snapshot(&snapshot)).await.expect("the adoption's head read is unbounded");
+    let refused = format!("{refused:?}");
+    assert!(refused.contains("vol") && refused.contains("did not answer within"), "{refused}");
+    let taken = tokio::time::timeout(bound, succ.takeover_exports(&snapshot)).await.expect("the takeover's head read is unbounded");
+    assert!(taken.unwrap_err().to_string().contains("'vol'"));
 }
 
 #[tokio::test]
@@ -226,5 +257,6 @@ async fn a_token_above_the_heads_is_refused() {
 
     let inherited = inherit(&dir);
     let new = node(&store, &inherited).await;
-    assert_eq!(HandoffCoordinator::new(new).adopt_snapshot(&snapshot).await, ["vol"]);
+    let refused = format!("{:?}", HandoffCoordinator::new(new).adopt_snapshot(&snapshot).await);
+    assert!(refused.contains("vol"), "{refused}");
 }
