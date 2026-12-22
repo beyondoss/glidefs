@@ -55,6 +55,7 @@ mut_adopt_foreign = []
 mut_ambiguous_not_landed = []
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
+mut_latched_fence_says_superseded = []
 # cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
 mut_cache_serves_without_revalidation = []
 mut_cache_keeps_on_200 = []
@@ -117,6 +118,7 @@ mut_n4_today = []
 mut_resize_drops_the_token = []
 mut_reopen_discards_unsynced = []
 mut_unwind_keeps_manifest = []
+mut_unwind_deletes_adopted = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.
 # `list_snapshots_owned` lists every owner's markers: router `test_owned_snapshot_is_listed_by_owner_and_idempotent`.
@@ -925,6 +927,12 @@ mut_create_ignores_what_is_owed = []
 mut_reread_not_judged = []
 # Bug 29. `mut_drain_alone_clears_mark`: the mark's clear needs no quiesced export (a drain of a writable export clears it).
 mut_drain_alone_clears_mark = []
+# A write acknowledged after the writer mark was cleared. A teardown closes the export's write gate and clears only with `handoff_phase::WritesEnded`.
+# `mut_teardown_leaves_gate_open`: the close does nothing. `mut_writes_ended_ignores_inflight`: the proof is built with writes running.
+# `mut_closed_gate_reopens`: an aborted handoff's unfreeze reopens a closed gate.
+mut_teardown_leaves_gate_open = []
+mut_writes_ended_ignores_inflight = []
+mut_closed_gate_reopens = []
 # `mut_failed_create_clears_ahead`: a failed create's unwind clears the writer mark although the manifest is ahead of the store.
 mut_failed_create_clears_ahead = []
 # `mut_unwind_removes_own_mark`: a failed create's unwind removes the local files although the head holds the mark their attach id owns.

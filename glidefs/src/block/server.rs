@@ -835,14 +835,21 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
             &mut reader,
             &shutdown,
             &export_name,
-            handler,
+            Arc::clone(&handler),
             response_tx.clone(),
             &mut tasks,
         ).await;
 
         // Wait for all in-flight request tasks to complete
-        // This ensures all responses are sent before we close the channel
-        while tasks.join_next().await.is_some() {}
+        // This ensures all responses are sent before we close the channel. An export that was torn down holds its late writes at the closed
+        // gate unanswered, so those tasks are dropped with the session.
+        loop {
+            tokio::select! {
+                biased;
+                done = tasks.join_next() => if done.is_none() { break },
+                _ = handler.closed().cancelled() => { tasks.shutdown().await; break }
+            }
+        }
 
         // Now drop the sender to signal writer task to finish
         drop(response_tx);

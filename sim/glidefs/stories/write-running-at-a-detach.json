@@ -1,0 +1,22 @@
+{
+  "seed": 11228834645418987958,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"lost_flushed_write","text":"step 53 read page 39039 of volume 0 and found the bytes of step 28, written to volumes {0}; it could hold {Written(31)}; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | step 17 Snapshot on node 0: Snapshot(2) | step 21 Snapshot on node 0: Snapshot(4) | step 30 Attach on node 2: Refused { status: 409, code: \"cache_lost\" } | step 30 Rollback on node 2: Ok | step 30 Attach on node 2: Ok | step 34 Get on node 2: Ok | step 34 Get on node 2: Ok | step 34 Drain on node 2: Ok | step 34 Tag on node 2: Ok | step 34 Detach on node 2: Ok | step 50 Attach on node 4: Ok"},
+  "plan": {
+    "seed": 11228834645418987958,
+    "nodes": 3,
+    "setup": {"heads":"Dynamo","path":"Handler","flush_blocks":1},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":13,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":32768,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":17,"gap_ms":0,"act":{"Control":[0,"Snapshot"]}},
+      {"id":21,"gap_ms":0,"act":{"Control":[0,"Snapshot"]}},
+      {"id":28,"gap_ms":408,"act":{"Guest":[0,{"Write":{"page":39008,"pages":32,"fua":false,"fill":"Own"}}]}},
+      {"id":29,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":35133,"pages":2,"fua":false,"fill":"Own"}}]}},
+      {"id":30,"gap_ms":63,"act":{"Control":[0,{"Takeover":{"to":2,"accept_loss":true}}]}},
+      {"id":31,"gap_ms":1199,"act":{"Guest":[0,{"Write":{"page":39039,"pages":4,"fua":false,"fill":"Own"}}]}},
+      {"id":34,"gap_ms":1005,"act":{"Control":[0,"Detach"]}}
+    ]
+  }
+}
+

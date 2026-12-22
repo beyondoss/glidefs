@@ -168,7 +168,7 @@ async fn pool(store: &Arc<HopStore>) -> (ContentStore, crate::head::HeadHandle) 
     cs.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs.put_chunk_pack(CHUNK, ORPHAN, vec![0u8; 100]).await.unwrap();
     let handle = match cs.heads().unwrap().create_unheld("V", tok(), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), manifest(&[P]).into()).await.unwrap() {
-        crate::head::Created::Created(h) => h,
+        crate::head::Created::Created(h, _) => h,
         _ => panic!("a fresh head"),
     };
     (cs, handle)
