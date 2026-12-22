@@ -6746,6 +6746,11 @@ impl ExportRouter {
         Ok(())
     }
 
+    /// Every attached export's cache, for a stop that may have to report what its drain left.
+    pub fn caches(&self) -> Vec<(String, Arc<WriteCache<Active>>)> {
+        self.exports.iter().map(|e| (e.key().clone(), Arc::clone(&e.value().cache))).collect()
+    }
+
     /// Stop all flush schedulers without draining. Leaves dirty blocks on
     /// the local SSD for WAL-based recovery on next startup.
     ///

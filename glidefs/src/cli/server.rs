@@ -716,6 +716,8 @@ async fn serve_with_router_inner(
     info!("Cancelling all servers...");
     shutdown.cancel();
 
+    // Taken before the drain, which removes each export from the router as it begins.
+    let caches = router.caches();
     let shutdown_result = match tokio::time::timeout(shutdown_timeout, async {
         info!("Waiting for servers to exit...");
         for handle in handles {
@@ -772,6 +774,7 @@ async fn serve_with_router_inner(
                 shutdown_timeout.as_secs()
             );
             warn!("{}", msg);
+            sync_left_behind(caches).await;
             Err(anyhow::anyhow!(msg))
         }
     };
@@ -784,6 +787,24 @@ async fn serve_with_router_inner(
         return Err(anyhow::anyhow!("handoff failed and the daemon is not serving its devices: {reason}"));
     }
     shutdown_result
+}
+
+/// A stop whose drain ran out of time: one local FLUSH of each export, so what the drain left survives a power cut too (a restart in this
+/// boot keeps it either way), and what is left, by name.
+async fn sync_left_behind(caches: Vec<(String, Arc<crate::block::write_cache::WriteCache<crate::block::state::Active>>)>) {
+    let flushes = caches.into_iter().map(|(name, cache)| async move {
+        let left = (cache.dirty_block_count(), cache.syncing_block_count());
+        let flushed = crate::task::spawn_blocking_named("shutdown-flush", move || cache.flush()).await;
+        match flushed {
+            Ok(Ok(())) if left == (0, 0) => {}
+            Ok(Ok(())) => warn!(export = %name, dirty = left.0, syncing = left.1, "left on local disk, synced"),
+            Ok(Err(e)) => tracing::error!(export = %name, dirty = left.0, syncing = left.1, error = %e, "left on local disk, NOT synced"),
+            Err(e) => tracing::error!(export = %name, dirty = left.0, syncing = left.1, error = %e, "left on local disk, NOT synced"),
+        }
+    });
+    if tokio::time::timeout(Duration::from_secs(30), futures::future::join_all(flushes)).await.is_err() {
+        tracing::error!("the local flush of what the drain left did not finish in 30s");
+    }
 }
 
 /// Drive the predecessor side of a graceful handoff.

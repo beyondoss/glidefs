@@ -6132,6 +6132,8 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
             flushing_exists: true,
             passive: inner::successor_passive(),
             wal_corrupt: false,
+            wal_torn: false,
+            trust: glidefs_kernels::durability::Trust::PageCache,
             persisted_max_seq: sequence,
             wal_max_seq: sequence,
         });
@@ -6139,7 +6141,7 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
         let running = inner::copy_back_plan(sequence).expect("a running cache's copy-back runs");
         assert_eq!(running, open_plan, "sequence {sequence}");
     }
-    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, persisted_max_seq: 0, wal_max_seq: 0 });
+    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, wal_torn: false, trust: glidefs_kernels::durability::Trust::PageCache, persisted_max_seq: 0, wal_max_seq: 0 });
     assert_eq!(corrupt, Recover::Refuse, "a corrupt WAL is refused at open, so no cache that reaches a copy-back ever had one");
 }
 

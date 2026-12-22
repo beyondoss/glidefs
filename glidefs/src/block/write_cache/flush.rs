@@ -374,8 +374,8 @@ impl WriteCache<Active> {
         self.inner.dir_sync_fails.store(on, Ordering::Release);
     }
 
-    /// Whether a sync of the data files or the WAL has failed since this cache was opened (`LocalSync`): no FLUSH, FUA write or checkpoint
-    /// succeeds from then on.
+    /// Whether a sync of the data files or the WAL has failed since the machine started (`LocalSync`): no FLUSH or FUA write succeeds and no
+    /// checkpoint truncates the WAL from then on.
     pub fn local_sync_failed(&self) -> bool {
         self.inner.local_sync.failed()
     }
@@ -388,11 +388,12 @@ impl WriteCache<Active> {
 
     /// Remove the files recovery would read, once the store holds every block of a cache whose local sync failed: they are older than what
     /// was published, and no checkpoint can bring them up to date. The WAL and the metadata go first and are gone durably before the data
-    /// files: an open between the two finds the data beside them, never beside nothing.
+    /// files: an open between the two finds data files that nothing names, never a WAL or metadata whose data files are gone. The record of
+    /// the failure goes last, so an open before then is still latched.
     pub(crate) fn discard_unsynced_state(&self) -> std::io::Result<()> {
         let c = &self.inner.config;
         let dir = std::fs::File::open(&c.cache_dir)?;
-        for paths in [[c.wal_path(), c.metadata_path()], [c.flushing_path(), c.data_path()]] {
+        for paths in [&[c.wal_path(), c.metadata_path()][..], &[c.flushing_path(), c.data_path()], &[c.boot_path()]] {
             for path in paths {
                 match std::fs::remove_file(path) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -460,6 +461,10 @@ impl WriteCache<Active> {
             // Idle thaws it. A gate already cut stays cut: only the handoff coordinator reopens that.
             if phase == super::inner::HandoffPhase::Idle {
                 inner.flush_gate.unfreeze(false);
+                // A successor's takeover (its open recorded nothing). A failure leaves the record of an earlier open: the next one trusts less.
+                if let Err(e) = inner.local_sync.record_open() {
+                    warn!(error = %e, "could not record the boot this cache is open in");
+                }
             }
         })
         .await;
