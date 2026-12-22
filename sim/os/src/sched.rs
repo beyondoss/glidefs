@@ -72,9 +72,38 @@ pub enum Wait {
     Epoll,
     Sleep,
     Join(usize),
+    /// For a [`Door`] to open: the thread that waits for it.
+    Trap(usize),
+    /// In a doorway, until whoever waited for it lets it on.
+    Held(usize),
     Exited,
     Killed,
 }
+
+/// A thing a process does that can be waited for. Said before it takes effect and after.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Door {
+    /// `fsync` or `fdatasync` of a file or directory of a disk.
+    Sync,
+    Rename,
+    Unlink,
+    Truncate,
+    /// A write to a file of a disk.
+    Write,
+    /// One of the caller's own, said with [`pass`].
+    Own(u8),
+}
+
+enum Trapped {
+    /// Waits for the `left`th such door of one of `procs`.
+    Armed { procs: std::ops::Range<u32>, door: Door, after: bool, left: u32 },
+    /// The thread that came through waits to be let on.
+    Sprung { released: bool },
+    Off,
+}
+
+/// A wait for one door ([`arm`]).
+pub struct Trap(usize);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Woke {
@@ -214,6 +243,8 @@ struct Sim {
     arrivals: u64,
     skew: Vec<(Proc, i64)>,
     stalled: Vec<Proc>,
+    /// Every trap ever set; its index is its identity.
+    traps: Vec<Trapped>,
     ready: Vec<usize>,
     trace: Option<Trace>,
     /// A thread that has passed the baton on and is still exiting.
@@ -420,6 +451,35 @@ impl Ctx {
     fn reschedule(&mut self) {
         let next = sim().pick();
         self.switch(next);
+    }
+
+    /// The running thread is at `door`, before it takes effect or `after`. If a trap waited for this one, the thread stays here until it is
+    /// [released](Trap::release).
+    pub fn pass(&mut self, door: Door, after: bool) {
+        let s = sim();
+        if s.traps.is_empty() {
+            return;
+        }
+        let proc = s.threads[self.me].proc.0;
+        let mut sprung = Vec::new();
+        for (id, trap) in s.traps.iter_mut().enumerate() {
+            let Trapped::Armed { procs, door: at, after: side, left } = trap else { continue };
+            if *at != door || *side != after || !procs.contains(&proc) {
+                continue;
+            }
+            *left -= 1;
+            if *left == 0 {
+                *trap = Trapped::Sprung { released: false };
+                sprung.push(id);
+            }
+        }
+        for id in sprung {
+            sim().note(8, id as u64);
+            self.wake(Wait::Trap(id), usize::MAX);
+            while matches!(sim().traps[id], Trapped::Sprung { released: false }) {
+                self.block(Wait::Held(id), None);
+            }
+        }
     }
 
     /// Sleep until another thread makes this one ready or `deadline` (virtual ns) passes.
@@ -645,6 +705,7 @@ pub fn start(config: Config) {
         arrivals: 0,
         skew: Vec::new(),
         stalled: Vec::new(),
+        traps: Vec::new(),
         ready: Vec::with_capacity(256),
         trace,
         leaving: None,
@@ -747,6 +808,54 @@ pub fn stall(proc: Proc) {
         }
     })
     .expect("inside a simulation");
+}
+
+pub fn arm(procs: std::ops::Range<u32>, door: Door, after: bool, nth: u32) -> Trap {
+    enter(|_| {
+        let traps = &mut sim().traps;
+        traps.push(Trapped::Armed { procs, door, after, left: nth.max(1) });
+        Trap(traps.len() - 1)
+    })
+    .expect("inside a simulation")
+}
+
+pub fn pass_door(door: Door, after: bool) {
+    enter(|c| c.pass(door, after));
+}
+
+pub fn disarm() {
+    enter(|c| {
+        for id in 0..sim().traps.len() {
+            if matches!(sim().traps[id], Trapped::Armed { .. }) {
+                sim().traps[id] = Trapped::Off;
+                c.wake(Wait::Trap(id), usize::MAX);
+            }
+        }
+    })
+    .expect("inside a simulation");
+}
+
+impl Trap {
+    /// Sleep until the door is come to (`true`) or the traps are [disarmed](disarm).
+    pub fn wait(&self) -> bool {
+        enter(|c| loop {
+            match sim().traps[self.0] {
+                Trapped::Sprung { .. } => return true,
+                Trapped::Off => return false,
+                Trapped::Armed { .. } => drop(c.block(Wait::Trap(self.0), None)),
+            }
+        })
+        .expect("inside a simulation")
+    }
+
+    /// Let the thread in the doorway go on, unless it was killed there.
+    pub fn release(self) {
+        enter(|c| {
+            sim().traps[self.0] = Trapped::Sprung { released: true };
+            c.wake(Wait::Held(self.0), usize::MAX);
+        })
+        .expect("inside a simulation");
+    }
 }
 
 pub fn resume(proc: Proc) {

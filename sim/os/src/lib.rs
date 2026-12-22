@@ -22,7 +22,7 @@ mod sched;
 pub use disk::Disk;
 pub use proc::adopt;
 pub use rng::Rng;
-pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
+pub use sched::{Config, Door, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, Trap, on_run};
 
 /// Run `f` as the simulation's first thread, in [`Proc::WORLD`]. Call once per OS process, from its main thread.
 ///
@@ -78,6 +78,22 @@ pub fn stall(proc: Proc) {
 /// `SIGCONT`.
 pub fn resume(proc: Proc) {
     sched::resume(proc);
+}
+
+/// Wait for the `nth` time (1: the next) a thread of one of `procs` comes to `door`, before it takes effect or `after`. [`Trap::wait`] sleeps
+/// until then, with that thread held in the doorway until [`Trap::release`]: what is done meanwhile falls exactly there.
+pub fn arm(procs: std::ops::Range<u32>, door: Door, after: bool, nth: u32) -> Trap {
+    sched::arm(procs, door, after, nth)
+}
+
+/// The running thread comes to a door of the caller's own ([`Door::Own`]).
+pub fn pass(door: Door, after: bool) {
+    sched::pass_door(door, after);
+}
+
+/// No trap still waiting will spring: each one's [`Trap::wait`] answers `false`.
+pub fn disarm() {
+    sched::disarm();
 }
 
 /// Shift what `proc` reads as the wall clock. Its monotonic clock does not move.

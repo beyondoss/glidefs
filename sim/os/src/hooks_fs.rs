@@ -9,7 +9,7 @@
 #![allow(clippy::missing_safety_doc)]
 use crate::disk::{At, Change, DirChange, Numbered, state};
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
+use crate::sched::{Ctx, Door, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -536,6 +536,7 @@ fn real_space(r: i64) -> i64 {
 fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce() -> i64) -> Option<i64> {
     on_fd(fd, |c, at| {
         let len: usize = parts.iter().map(|p| p.len()).sum();
+        c.pass(Door::Write, false);
         c.preempt(Event::Data, len as u64);
         // `pwrite(2)`, BUGS: on a descriptor opened with O_APPEND, Linux appends whatever the offset.
         let append = status_flags(fd) & libc::O_APPEND != 0;
@@ -562,6 +563,7 @@ fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce()
             }
             state().file_change(at, Change::Write { off: start, data: data.into_boxed_slice() });
         }
+        c.pass(Door::Write, true);
         n
     })
 }
@@ -626,11 +628,13 @@ unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
 fn truncate_fd(fd: c_int, len: off_t) -> c_int {
     let call = || sys(libc::SYS_ftruncate, [i64::from(fd), len, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
+        c.pass(Door::Truncate, false);
         c.preempt(Event::Data, len as u64);
         let r = call();
         if r == 0 {
             state().file_change(at, Change::Resize(len as u64));
         }
+        c.pass(Door::Truncate, true);
         r
     });
     errno_result(r.unwrap_or_else(call)) as c_int
@@ -679,6 +683,7 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
 fn sync(n: i64, fd: c_int) -> c_int {
     let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
+        c.pass(Door::Sync, false);
         c.preempt(Event::Sync, n as u64);
         let (o, (covers, takes, fails)) = {
             let mut s = state();
@@ -686,7 +691,9 @@ fn sync(n: i64, fd: c_int) -> c_int {
         };
         let until = c.now() + takes;
         c.block(Wait::Sleep, Some(until));
-        if state().sync_ends(o, covers, fails) { i64::from(-libc::EIO) } else { 0 }
+        let failed = state().sync_ends(o, covers, fails);
+        c.pass(Door::Sync, true);
+        if failed { i64::from(-libc::EIO) } else { 0 }
     });
     errno_result(r.unwrap_or_else(call)) as c_int
 }
@@ -760,6 +767,7 @@ fn rename_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_c
         if parent(from_dir, from_path).is_none() && parent(to_dir, to_path).is_none() {
             return None;
         }
+        c.pass(Door::Rename, false);
         c.preempt(Event::Name, u64::from(flags));
         let (Some((a, a_name)), Some((b, b_name))) = (parent(from_dir, from_path), parent(to_dir, to_path)) else {
             refuse("a rename into or out of the disk")
@@ -780,6 +788,7 @@ fn rename_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_c
                 s.dir_change(a.disk, DirChange::Move { dir: a.node, name: a_name.to_owned(), to: b.node, to_name: b_name.to_owned() });
             }
         }
+        c.pass(Door::Rename, true);
         Some(r)
     })
     .flatten();
@@ -843,7 +852,9 @@ fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's C string, as libc's contract.
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
-        if parent(dirfd, name).is_some() {
+        let tracked = parent(dirfd, name).is_some();
+        if tracked {
+            c.pass(Door::Unlink, false);
             c.preempt(Event::Name, flags as u64);
         }
         let entry = parent(dirfd, name);
@@ -858,6 +869,9 @@ fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
             if let Some((at, name)) = entry {
                 s.dir_change(at.disk, DirChange::Remove { dir: at.node, name: name.to_owned() });
             }
+        }
+        if tracked {
+            c.pass(Door::Unlink, true);
         }
         r
     });

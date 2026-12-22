@@ -75,6 +75,12 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 * **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
   orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug.
 * **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for chaos. Steps in a lane run in order; lanes race.
+* **When a fault falls.** At its step's time, or, with `at: {node, what, nth, side}`, on the `nth` thing of one kind that node does from then on, before it takes
+  effect or after: a sync, rename, unlink, truncate or file write of its disk, or a store request sent or answered. The thread that came to it is held there while
+  the fault is applied, so a window between two system calls or two requests is as easy to hit as any other. Layer 1 offers this as a fact about a `Proc`
+  (`simos::arm`; `simos::pass` for doors of the world's own), and knows nothing of GlideFS. What never comes is a skipped step. The collector is node
+  number `nodes`. The generator anchors half the faults, uniform over the kinds and `nth` in 1..=4: nothing in the draw names a file, a function or a bug.
+  `shrink` tries a plain time instead, and earlier doors.
 * **Settle.** After the plan, every fault heals, dead nodes restart, writes stop, GC runs past its grace. Then promises about "eventually" are judged.
 
 ## Layer 4: the promises
@@ -109,6 +115,7 @@ that a small, polite story would not. `gen::reach` counts each one in every run,
 | Uses DynamoDB heads on AWS and S3 heads elsewhere | Draw the head store. S3 and DynamoDB fail separately | cloud |
 | Forks blessed bases | Bless a base and fork it | control |
 | Reads what disks and networks damage | Flip bits, fail reads, cut bodies short: the answer is an error, never wrong bytes (but the local rot the data rules allow) | disk, cloud |
+| Fails between two of its own steps: after a rename and before the directory's sync, with a request sent and not yet answered | Anchor a share of the faults on what a node does, not on a time | generator, layer 1 |
 | Keeps data for years | At settle, read every volume, snapshot and base on a node with an empty disk | node, copies rule |
 
 The measure is GlideFS's own history. For each past data-loss, fencing, collection and hang bug, either the exam finds it or this file names the test that

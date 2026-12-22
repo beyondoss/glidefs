@@ -57,6 +57,39 @@ pub struct Step {
     /// Virtual milliseconds after the lane's previous step ended.
     pub gap_ms: u32,
     pub act: Act,
+    /// A fault waits, after its gap, for this and falls exactly there; other acts ignore it. If it does not come before the story settles the
+    /// step is skipped. The lane does not wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Door>,
+}
+
+/// The `nth` time (1: the next) from the step's start that `node` does `what`. `node == Plan::nodes`: the collector, which has no disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Door {
+    pub node: NodeId,
+    pub what: DoorKind,
+    pub nth: u32,
+    pub side: Side,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DoorKind {
+    Sync,
+    Rename,
+    Unlink,
+    Truncate,
+    /// A write of a file of the node's disk.
+    Write,
+    /// A request leaves for the object store or the table.
+    StoreSent,
+    /// Its answer arrives.
+    StoreAnswered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Before,
+    After,
 }
 
 /// Steps of one lane run in order; lanes race.

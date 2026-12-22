@@ -47,6 +47,8 @@ struct Line {
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
     let world = Arc::new(World::start(plan.seed, plan.nodes, plan.setup));
     lanes::run(&world, &plan.steps);
+    // A fault still waiting for its door is skipped: the settle is of a world left alone.
+    simos::disarm();
     world.settle(plan);
     world.history.push(What::Multipart { uploads: world.cloud.multipart_uploads() });
     world.history.events()
@@ -88,7 +90,10 @@ impl World {
                 Some(node) => self.guest(node, s.id, *vol, *io),
                 None => self.history.push(What::Skipped { step: s.id }),
             },
-            Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
+            Act::Chaos(fault) => match s.at {
+                None => chaos::inject(self, s.id, *fault),
+                Some(door) => chaos::at_door(self, s.id, *fault, door),
+            },
             Act::Stale(vol, op) => stale::act(self, s.id, *vol, *op),
             Act::Gc { grace_ms } => {
                 if let Some(answer) = gc::pass(self, s.id, Duration::from_millis(u64::from(*grace_ms))) {

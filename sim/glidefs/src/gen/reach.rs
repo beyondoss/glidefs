@@ -509,7 +509,7 @@ mod tests {
     fn what_was_asked_and_not_built_is_named() {
         let setup = Setup { heads: Heads::S3, path: GuestPath::ZeroCopy, flush_blocks: Some(2) };
         let acts = [Act::Gc { grace_ms: 0 }, Act::Chaos(Fault::Kill { node: 1, down_ms: 1 }), Act::Chaos(Fault::Handoff { node: 0 })];
-        let steps = acts.into_iter().zip(1..).map(|(act, id)| Step { id, gap_ms: 0, act }).collect();
+        let steps = acts.into_iter().zip(1..).map(|(act, id)| Step { id, gap_ms: 0, act, at: None }).collect();
         let plan = Plan { seed: 0, nodes: 1, setup, steps };
         let history = told(vec![
             What::Built(Setup { heads: Heads::S3, ..Setup::default() }),

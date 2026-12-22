@@ -11,7 +11,8 @@ mod reach;
 pub use reach::{needs, reach, unbuilt};
 
 use crate::plan::{
-    Act, Control, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, StepId, Store, VOLUME_PAGES, Vol,
+    Act, Control, Door, DoorKind, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Side, Source, Stale, Step, StepId, Store,
+    VOLUME_PAGES, Vol,
 };
 use simos::Rng;
 use std::collections::BTreeMap;
@@ -133,6 +134,8 @@ struct Profile {
 
 struct Gen {
     rng: Rng,
+    /// A stream of its own, so that where faults fall does not change what else a story holds.
+    doors: Rng,
     profile: Profile,
     setup: Setup,
     nodes: NodeId,
@@ -185,7 +188,7 @@ impl Gen {
         *free = at.max(*free) + takes(&act);
         let id = self.steps.len() as u32 + 1;
         self.remember(id, &act);
-        self.steps.push(Step { id, gap_ms, act });
+        self.steps.push(Step { id, gap_ms, act, at: None });
         id
     }
 
@@ -254,12 +257,35 @@ impl Gen {
         let fault = self.fault(kind, node);
         let at = self.now + self.below(50);
         self.at(at, Act::Chaos(fault));
+        let follows = kind == Kind::Handoff && self.chance(30);
+        if !follows {
+            self.anchor(node, fault);
+        }
         // Either side of a handoff may die at any point of it: the successor alone, or the daemon, which takes the successor with it.
-        if kind == Kind::Handoff && self.chance(30) {
+        if follows {
             let then = if self.chance(60) { Fault::KillSuccessor { node } } else { self.fault(Kind::Kill, node) };
             let at = at + 1 + self.below(400);
             self.at(at, Act::Chaos(then));
         }
+    }
+
+    /// Half the faults that come of themselves fall between two things the node does, not at a time: a window of microseconds is otherwise
+    /// never hit. Every kind of door, each side and a small count, alike.
+    fn anchor(&mut self, node: NodeId, fault: Fault) {
+        if self.doors.below(2) == 0 {
+            return;
+        }
+        use DoorKind::{Rename, StoreAnswered, StoreSent, Sync, Truncate, Unlink, Write};
+        // The collector's link is node `nodes`, and it has no disk.
+        let node = match fault {
+            Fault::Link { node, .. } => node,
+            _ => node,
+        };
+        let kinds: &[DoorKind] = if node >= self.nodes { &[StoreSent, StoreAnswered] } else { &[Sync, Rename, Unlink, Truncate, Write, StoreSent, StoreAnswered] };
+        let what = kinds[self.doors.below(kinds.len())];
+        let side = [Side::Before, Side::After][self.doors.below(2)];
+        let nth = 1 + self.doors.below(4) as u32;
+        self.steps.last_mut().expect("the fault just added").at = Some(Door { node, what, nth, side });
     }
 
     /// A page range: mostly small and on a hot block, sometimes over a block edge, a whole block, or several.
@@ -769,7 +795,8 @@ pub fn plan(seed: u64) -> Plan {
     let setup = setup(&mut rng);
     let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: false };
     let (free, steps, written) = (BTreeMap::new(), Vec::new(), Vec::new());
-    let mut g = Gen { rng, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
+    let doors = Rng::new(seed ^ 0x646f_6f72);
+    let mut g = Gen { rng, doors, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
     g.call(0, Control::Create { on: 0 });
     g.settle_calls();
     while g.steps.len() < len {

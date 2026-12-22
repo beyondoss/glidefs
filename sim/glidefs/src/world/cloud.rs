@@ -16,6 +16,7 @@ mod tests;
 #[allow(dead_code)]
 mod mem_ddb;
 
+use super::chaos::{ANSWERED, SENT};
 use crate::plan::{Heads, LinkFault, Store};
 use async_trait::async_trait;
 use glidefs::config::StorageConfig;
@@ -194,6 +195,7 @@ impl Cloud {
             return Some(land(cloud, sent).await);
         };
         let (reply, answered) = tokio::sync::oneshot::channel();
+        simos::pass(SENT, false);
         self.runtime.spawn(async move {
             let sent = lock(&cloud.bucket).seq();
             let from = cloud.line(who);
@@ -240,6 +242,7 @@ impl Cloud {
             // The sender may have given up, or died.
             let _ = reply.send(answer);
         });
+        simos::pass(SENT, true);
         let answer = async {
             match answered.await {
                 Ok(a) => a,
@@ -247,7 +250,12 @@ impl Cloud {
                 Err(_) => std::future::pending().await,
             }
         };
-        tokio::time::timeout(bound, answer).await.ok()
+        let answer = tokio::time::timeout(bound, answer).await.ok();
+        if answer.is_some() {
+            simos::pass(ANSWERED, false);
+            simos::pass(ANSWERED, true);
+        }
+        answer
     }
 }
 

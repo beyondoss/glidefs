@@ -12,7 +12,7 @@ fn history(name: &str, seed: u64, steps: &[Value]) -> (Vec<Value>, Vec<u8>) {
 }
 
 fn history_of(nodes: u8, name: &str, seed: u64, steps: &[Value]) -> (Vec<Value>, Vec<u8>) {
-    let steps: Vec<Value> = steps.iter().zip(1..).map(|(s, id)| json!({"id": id, "gap_ms": s[0], "act": s[1]})).collect();
+    let steps: Vec<Value> = steps.iter().zip(1..).map(|(s, id)| json!({"id": id, "gap_ms": s[0], "act": s[1], "at": s[2]})).collect();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let file = dir.join(format!("{name}-{seed}.json"));
     std::fs::write(&file, json!({"seed": seed, "nodes": nodes, "steps": steps}).to_string()).expect("a plan file");
@@ -66,6 +66,30 @@ fn downs(events: &[Value]) -> Vec<&str> {
 
 fn boots(events: &[Value]) -> Vec<u64> {
     events.iter().filter(|e| e["what"]["Up"]["node"] == 0).filter_map(|e| e["what"]["Up"]["boot"].as_u64()).collect()
+}
+
+/// A kill of node 0 just before the `nth` sync it makes from here on.
+fn kill_at_sync(nth: u32) -> Value {
+    let door = json!({"node": 0, "what": "Sync", "nth": nth, "side": "Before"});
+    json!([5_000, {"Chaos": {"Kill": {"node": 0, "down_ms": 1000}}}, door])
+}
+
+#[test]
+fn a_fault_at_a_door_falls_when_it_is_come_to() {
+    // Armed five seconds after the write, when the node has nothing to sync; the flush, five seconds later, is what it next syncs for.
+    let h = history("door", 1, &[create(), write(10_000), kill_at_sync(1), flush(5_000), read(40_000)]).0;
+    assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "{}", Value::from(h.clone()));
+    let fault = h.iter().find(|e| e["what"]["Fault"]["step"] == 3).expect("it fell");
+    let flushed = sent(&h, 4).expect("the flush was sent");
+    assert!(seconds(&fault["at"]) >= seconds(flushed), "fell at {}, the flush was sent at {flushed}", fault["at"]);
+    assert!(answer(&h, 4).is_none_or(|(a, _)| *a != "Ok"), "the flush was answered: {:?}", answer(&h, 4));
+}
+
+#[test]
+fn a_fault_whose_door_never_comes_is_skipped() {
+    let h = history("no-door", 1, &[create(), kill_at_sync(100_000), write(10_000), flush(10)]).0;
+    assert!(h.iter().any(|e| e["what"]["Skipped"]["step"] == 2), "{h:?}");
+    assert_eq!(downs(&h), Vec::<&str>::new());
 }
 
 /// A crash of `kind` after a flush, then a read.

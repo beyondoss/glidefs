@@ -2,7 +2,7 @@
 //! off, stopped or full, and the last to end heals.
 use super::World;
 use crate::history::{DiskLeft, What};
-use crate::plan::{Fault, Heads, LinkFault, NodeId, READS_FAIL, StepId, Store};
+use crate::plan::{Door, DoorKind, Fault, Heads, LinkFault, NodeId, READS_FAIL, Side, StepId, Store};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -104,6 +104,40 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
             });
         }
     }
+}
+
+/// The store's two doors, of those a node says for itself ([`simos::Door::Own`]).
+pub const SENT: simos::Door = simos::Door::Own(0);
+pub const ANSWERED: simos::Door = simos::Door::Own(1);
+
+/// [`inject`] when `door` is next come to, on a thread of the world's, with the thread that came to it held there meanwhile.
+pub fn at_door(world: &Arc<World>, step: StepId, fault: Fault, door: Door) {
+    let what = match door.what {
+        DoorKind::Sync => simos::Door::Sync,
+        DoorKind::Rename => simos::Door::Rename,
+        DoorKind::Unlink => simos::Door::Unlink,
+        DoorKind::Truncate => simos::Door::Truncate,
+        DoorKind::Write => simos::Door::Write,
+        DoorKind::StoreSent => SENT,
+        DoorKind::StoreAnswered => ANSWERED,
+    };
+    let node = u32::from(door.node);
+    let procs = match world.nodes.len() {
+        nodes if usize::from(door.node) < nodes => node * 1000..(node + 1) * 1000,
+        nodes if usize::from(door.node) == nodes => super::gc::PROC..u32::MAX,
+        _ => return world.history.push(What::Skipped { step }),
+    };
+    let trap = simos::arm(procs, what, door.side == Side::After, door.nth);
+    let theirs = Arc::clone(world);
+    let waits = std::thread::spawn(move || {
+        if trap.wait() {
+            inject(&theirs, step, fault);
+            trap.release();
+        } else {
+            theirs.history.push(What::Skipped { step });
+        }
+    });
+    world.healers.lock().expect("the world's threads do not die").push(waits);
 }
 
 impl World {

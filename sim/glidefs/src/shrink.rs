@@ -7,7 +7,7 @@
 //! The answer does not depend on how many run at once: of the trials of a round, the first that fails in their fixed order wins, and every trial
 //! before it has run.
 use crate::check::Violation;
-use crate::plan::{Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Step};
+use crate::plan::{Act, Control, Door, Fault, Fill, Io, LinkFault, NodeId, Plan, Step};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -157,7 +157,12 @@ impl<T: Fn(&Plan) -> Option<Violation> + Sync> Shrinker<'_, T> {
                 }
                 let gaps = down(step.gap_ms).map(|gap_ms| Step { gap_ms, ..step.clone() });
                 let acts = smaller(&step.act).into_iter().map(|act| Step { act, ..step.clone() });
-                for new in gaps.chain(acts) {
+                // A door made a plain time, or an earlier one of its kind.
+                let doors = step.at.into_iter().flat_map(|door| {
+                    let earlier = down(door.nth).filter(|&n| n > 0).chain((door.nth > 2).then_some(door.nth - 1));
+                    std::iter::once(None).chain(earlier.map(move |nth| Some(Door { nth, ..door }))).map(|at| Step { at, ..step.clone() })
+                });
+                for new in gaps.chain(acts).chain(doors) {
                     let mut steps = steps.clone();
                     steps[i] = new;
                     candidates.push(self.with(steps));
@@ -210,6 +215,7 @@ fn without_node(plan: &Plan, gone: NodeId) -> Plan {
             }
             *n -= u8::from(*n > gone);
         }
+        s.at = s.at.filter(|d| d.node != gone).map(|d| Door { node: d.node - u8::from(d.node > gone), ..d });
         Some(s)
     });
     Plan { nodes: plan.nodes - 1, steps: steps.collect(), ..*plan }
@@ -290,7 +296,7 @@ mod tests {
                 25 => Act::Chaos(Fault::Kill { node: 2, down_ms: 900 }),
                 _ => Act::Guest((id % 2) as u8, Io::Write { page: id, pages: 8, fua: true, fill: Fill::Own }),
             };
-            Step { id, gap_ms: 7, act }
+            Step { id, gap_ms: 7, act, at: None }
         });
         Plan { seed: 1, nodes: 3, setup: Setup::default(), steps: steps.collect() }
     }
@@ -335,7 +341,7 @@ mod tests {
         let kill = |p: &Plan| broken(p.steps.iter().any(|s| matches!(s.act, Act::Chaos(Fault::Kill { node, .. }) if node < p.nodes)));
         let got = shrink(&long(), &OPTIONS, kill).ok().expect("it fails");
         assert_eq!(got.plan.nodes, 1);
-        assert_eq!(got.plan.steps, [Step { id: 25, gap_ms: 0, act: Act::Chaos(Fault::Kill { node: 0, down_ms: 0 }) }]);
+        assert_eq!(got.plan.steps, [Step { id: 25, gap_ms: 0, act: Act::Chaos(Fault::Kill { node: 0, down_ms: 0 }), at: None }]);
     }
 
     /// Fails only under some seeds, and which depends on the plan, as a schedule does.

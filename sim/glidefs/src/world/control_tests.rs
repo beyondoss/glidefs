@@ -23,7 +23,7 @@ impl Stage {
     fn run(&self, control: &Control, vol: Vol, op: Op) -> Calls {
         self.step.set(self.step.get() + 1);
         let id = self.step.get();
-        control.step(&self.world, &plan::Step { id, gap_ms: 0, act: plan::Act::Control(vol, op) }, vol, op);
+        control.step(&self.world, &plan::Step { id, gap_ms: 0, act: plan::Act::Control(vol, op), at: None }, vol, op);
         let events: Vec<Event> = self.world.history.events();
         events
             .iter()

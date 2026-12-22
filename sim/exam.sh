@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # sim/exam.sh [bug ...]: puts each old bug back, one build each, and asks random stories to find it. All bugs by default. See EXAM.md.
 #   SEEDS=1000   the budget of each bug, in stories          CHUNK=200   how often it looks, and stops
+#   CONTROL=file the failures without any bug, from an earlier run of the same tree (saves that run)
 # A bug is found by a seed that breaks one of its promises and that breaks nothing without the bug, and whose plan, under 20 other schedules,
 # the build without the bug does not break that way either: a mutant reorders a story, so one seed alone can land on a bug both builds have.
 # Exits 0 only if every bug asked for is found.
@@ -86,8 +87,12 @@ failed() { # directory: "seed rule/kind" of every saved failure, lowest seed fir
 rm -rf "$OUT" && mkdir -p "$OUT/control"
 build "" "$OUT/sim-control" || { cat "$OUT/build.log"; exit 2; }
 SECONDS=0
-stories "$OUT/sim-control" "$OUT/control" 0 "$SEEDS"
-failed "$OUT/control" >"$OUT/control.failed"
+if [[ -n ${CONTROL:-} ]]; then # an earlier run's answer for the same tree and SEEDS: "seed rule/kind", one a line
+  cp "$CONTROL" "$OUT/control.failed"
+else
+  stories "$OUT/sim-control" "$OUT/control" 0 "$SEEDS"
+  failed "$OUT/control" >"$OUT/control.failed"
+fi
 echo "control: $(wc -l <"$OUT/control.failed") of $SEEDS seeds fail without any bug, in $SECONDS s on $(nproc) cores: $(cut -d' ' -f2 "$OUT/control.failed" | sort | uniq -c | xargs)"
 
 # Whether the build without the bug keeps those promises through this failure's plan, whatever the schedule.
@@ -113,6 +118,7 @@ while IFS='|' read -r name features keys; do
   for ((from = 0; from < SEEDS; from += CHUNK)); do
     to=$((from + CHUNK < SEEDS ? from + CHUNK : SEEDS))
     stories "$dir/sim" "$dir" "$from" "$to"
+    echo "$name: $to stories at $SECONDS s, $(failed "$dir" | wc -l) failed" >&2
     # Failures at seeds the control passes are the bug's doing.
     new=$(failed "$dir" | awk 'NR == FNR { control[$1]; next } !($1 in control)' "$OUT/control.failed" -)
     while read -r seed key; do
@@ -122,6 +128,7 @@ while IFS='|' read -r name features keys; do
         break
       fi
       shared=$((shared + 1))
+      echo "$name: seed $seed $key set aside at $SECONDS s: the build without the bug fails its plan too" >&2
     done < <(awk -v keys="^($keys)" '$2 ~ keys' <<<"$new")
     [[ -n $found ]] && break
   done
