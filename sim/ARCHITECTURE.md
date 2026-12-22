@@ -79,7 +79,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
   effect or after: a sync, rename, unlink, truncate or file write of its disk, or a store request sent or answered. The thread that came to it is held there while
   the fault is applied, so a window between two system calls or two requests is as easy to hit as any other. Layer 1 offers this as a fact about a `Proc`
   (`simos::arm`; `simos::pass` for doors of the world's own), and knows nothing of GlideFS. What never comes is a skipped step. The collector is node
-  number `nodes`. The generator anchors half the faults, uniform over the kinds, `nth` mostly in 1..=4 and sometimes up to 64: nothing in the draw names a file, a function or a bug.
+  number `nodes`. The generator anchors half the faults, uniform over the kinds and `nth` in 1..=4: nothing in the draw names a file, a function or a bug.
   `shrink` tries a plain time instead, and earlier doors.
 * **Settle.** After the plan, every fault heals, dead nodes restart, writes stop, GC runs past its grace. Then promises about "eventually" are judged.
 

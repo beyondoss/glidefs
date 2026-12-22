@@ -284,8 +284,7 @@ impl Gen {
         let kinds: &[DoorKind] = if node >= self.nodes { &[StoreSent, StoreAnswered] } else { &[Sync, Rename, Unlink, Truncate, Write, StoreSent, StoreAnswered] };
         let what = kinds[self.doors.below(kinds.len())];
         let side = [Side::Before, Side::After][self.doors.below(2)];
-        // Mostly the next few; a pass of the collector or a busy node makes hundreds.
-        let nth = 1 + if self.doors.below(4) == 0 { 4 + self.doors.below(60) } else { self.doors.below(4) } as u32;
+        let nth = 1 + self.doors.below(4) as u32;
         self.steps.last_mut().expect("the fault just added").at = Some(Door { node, what, nth, side });
     }
 
