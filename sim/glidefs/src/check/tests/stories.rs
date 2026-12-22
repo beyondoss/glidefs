@@ -404,6 +404,16 @@ fn a_lost_disk_must_be_refused() {
     .illegal("served_a_lost_cache");
 }
 
+/// Seed 6010: the answer of a machine that was being replaced arrived just after it.
+#[test]
+fn an_answer_of_the_machine_that_was_replaced_is_not_its_successors() {
+    let mut h = H::new();
+    let s = h.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true });
+    h.down(0, DiskLeft::Nothing);
+    h.answer(s, Answer::Ok);
+    h.legal();
+}
+
 #[test]
 fn a_clean_detach_moves_everything() {
     let mut h = H::new();

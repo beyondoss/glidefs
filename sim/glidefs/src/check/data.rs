@@ -72,7 +72,7 @@ struct Hit {
 
 /// `reign`: [`Owner::reign`] when it was sent.
 enum Call {
-    Io { vol: Vol, on: Boot, io: Io, at: Time, reign: u32 },
+    Io { vol: Vol, on: Boot, disk: Disk, io: Io, at: Time, reign: u32 },
     Control { vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32 },
 }
 
@@ -112,7 +112,9 @@ impl Rule for Data {
             What::Io { step, vol, on, io } => self.io(*step, *vol, *on, *io),
             What::Control { step, call, vol, on, op, request, token } => self.control((*step, *call), *vol, *on, *op, *request, *token),
             What::Answer { step, call, answer } => match self.calls.remove(&(*step, *call)) {
-                Some(Call::Io { vol, on, io, at, reign }) => self.io_answered(*step, vol, on, io, at, reign, answer)?,
+                // The machine that was asked is gone with its disk: its last words prove nothing of the one in its place, and the request stays one without an answer.
+                Some(Call::Io { on, disk, .. }) if disk != self.disk(on.node) => {}
+                Some(Call::Io { vol, on, io, at, reign, .. }) => self.io_answered(*step, vol, on, io, at, reign, answer)?,
                 Some(Call::Control { vol, on, op, request, token, at, reign }) => {
                     self.control_answered((*step, *call), vol, on, op, request, token, at, reign, answer)?
                 }
@@ -175,7 +177,7 @@ impl Data {
     fn io(&mut self, step: StepId, vol: Vol, on: Boot, io: Io) {
         let (now, disk) = (self.now, self.disk(on.node));
         let reign = self.volumes.get(&vol).map_or(0, |v| v.owner.reign);
-        self.calls.insert((step, 0), Call::Io { vol, on, io, at: now, reign });
+        self.calls.insert((step, 0), Call::Io { vol, on, disk, io, at: now, reign });
         let (page, pages, value) = match io {
             Io::Write { page, pages, fill, .. } => (page, pages, holds(step, fill)),
             Io::Zero { page, pages, .. } => (page, pages, Page::Zero),
