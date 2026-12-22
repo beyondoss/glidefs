@@ -9,10 +9,12 @@
 //!   resolves or the deadline passes (then the write fails); the write never proceeds past a `CLEAN` block ([`thm_a_write_never_proceeds_past_a_clean_block`]).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv12_today` (a pack that names the block counts as lacking it
-//! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out), `mut_zc6_clean_wait_proceeds_at_deadline` (it goes on past a CLEAN block at the deadline).
+//! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out), `mut_zc6_clean_wait_proceeds_at_deadline` (it goes on past a CLEAN block at the deadline), `mut_fill1_unfilled_lands` ([`fill_verdict`]
+//! lets a writer go on over another writer's unfilled `CLEAN` block), `mut_fill2_part_is_whole` ([`covers_whole`] takes a part-covered block for a whole one; `kernels/tests/backfill_slot_wait.rs`).
 
 #[cfg(verus_only)]
 use crate::read_locate::{cold_location_spec, Cold};
+use crate::flush_kernel::Phase;
 use vstd::prelude::*;
 
 verus! {
@@ -317,6 +319,82 @@ pub proof fn thm_a_wait_on_a_clean_block_ends(waited_ms: u64, deadline_ms: u64)
         slot_wait_spec(false, waited_ms, deadline_ms) is Go,
         waited_ms >= deadline_ms ==> slot_wait_spec(true, waited_ms, deadline_ms) is TimedOut,
 {
+}
+
+// ---- when a write that covers part of a block may land ----
+
+/// What a writer does with the block it just observed, before it may land bytes that do not cover all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    /// The block's other bytes are in the cache file, or are the writer's own claim's to hold: go on.
+    Ready,
+    /// Another writer's `CLEAN` block, not filled yet: wait for its commit or release ([`clean_wait`]), then observe again.
+    Wait,
+    /// `NOT_PRESENT`: claim the block and fill it. Whether the claim is won or lost, observe again: a lost claim fills nothing.
+    Claim,
+}
+
+#[cfg(not(feature = "mut_fill1_unfilled_lands"))]
+pub open spec fn fill_spec(st: Phase, mine: bool) -> Fill {
+    match st {
+        Phase::Dirty | Phase::Syncing => Fill::Ready,
+        Phase::Clean => if mine { Fill::Ready } else { Fill::Wait },
+        Phase::NotPresent => Fill::Claim,
+    }
+}
+
+/// Mutation (unfilled lands): a writer goes on over another writer's `CLEAN` block, whose other bytes are not there yet.
+#[cfg(feature = "mut_fill1_unfilled_lands")]
+pub open spec fn fill_spec(st: Phase, mine: bool) -> Fill {
+    match st {
+        Phase::Dirty | Phase::Syncing => Fill::Ready,
+        Phase::Clean => Fill::Ready,
+        Phase::NotPresent => Fill::Claim,
+    }
+}
+
+/// `st`: the block's phase; `mine`: the writer's own claim made it `CLEAN`. The handler's write, WRITE_ZEROES, trim and zero-copy preparation
+/// reach a block they cover only in part through this verdict alone: none goes on over a `NOT_PRESENT` block or another writer's `CLEAN` one.
+pub fn fill_verdict(st: Phase, mine: bool) -> (r: Fill)
+    ensures
+        r == fill_spec(st, mine),
+        r == Fill::Ready ==> (st == Phase::Dirty || st == Phase::Syncing || (st == Phase::Clean && mine)),
+{
+    match st {
+        Phase::Dirty | Phase::Syncing => Fill::Ready,
+        #[cfg(not(feature = "mut_fill1_unfilled_lands"))]
+        Phase::Clean => if mine { Fill::Ready } else { Fill::Wait },
+        #[cfg(feature = "mut_fill1_unfilled_lands")]
+        Phase::Clean => Fill::Ready,
+        Phase::NotPresent => Fill::Claim,
+    }
+}
+
+// ---- which blocks a write brings whole ----
+
+pub open spec fn whole_spec(offset: u64, len: u64, block_start: u64, block_size: u64) -> bool {
+    offset <= block_start && offset + len >= block_start + block_size
+}
+
+/// Whether the write of `len` bytes at `offset` brings every byte of the block at `block_start`. Only such a block may be made `CLEAN` with
+/// nothing filled into it (the fill's claim, the write path's full-block claim, `WriteCache::pre_write`'s claim): a part-written one keeps
+/// bytes the write does not bring.
+pub fn covers_whole(offset: u64, len: u64, block_start: u64, block_size: u64) -> (r: bool)
+    requires
+        offset + len <= u64::MAX,
+        block_start + block_size <= u64::MAX,
+    ensures
+        r == whole_spec(offset, len, block_start, block_size),
+{
+    #[cfg(not(feature = "mut_fill2_part_is_whole"))]
+    {
+        offset <= block_start && offset + len >= block_start + block_size
+    }
+    // Mutation: any block the write touches is taken for one it brings whole.
+    #[cfg(feature = "mut_fill2_part_is_whole")]
+    {
+        offset < block_start + block_size && offset + len > block_start
+    }
 }
 
 } // verus!

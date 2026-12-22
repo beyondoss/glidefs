@@ -1,0 +1,18 @@
+{
+  "seed": 3987746897534595425,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"lost_flushed_write","text":"step 25 read page 65505 of volume 0 and found Zero, never written; it could hold {Written(4)}; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | step 7 Drain on node 0: Ok | step 21 Attach on node 1: Refused { status: 409, code: \"cache_lost\" } | step 21 Rollback on node 1: Ok | step 21 Attach on node 1: Ok"},
+  "plan": {
+    "seed": 3987746897534595425,
+    "nodes": 2,
+    "setup": {"heads":"Dynamo","path":"Handler","flush_blocks":null},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":4,"gap_ms":399,"act":{"Guest":[0,{"Write":{"page":65504,"pages":32,"fua":false,"fill":"Own"}}]}},
+      {"id":7,"gap_ms":500,"act":{"Control":[0,"Drain"]}},
+      {"id":14,"gap_ms":599,"act":{"Guest":[0,{"Write":{"page":65504,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":15,"gap_ms":0,"act":{"Guest":[0,{"Zero":{"page":65508,"pages":1,"trim":false}}]}},
+      {"id":21,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}}
+    ]
+  }
+}
