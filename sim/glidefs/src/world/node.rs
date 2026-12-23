@@ -17,7 +17,8 @@
 //! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
 //! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
 //! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
-//! * ublk devices, which this build has no driver for. What the kernel does with one in a handoff is done here ([`Node::io`]): a request the guest
+//! * ublk devices, which this build has no driver for. Removing one waits for the requests it holds ([`InFlight`]). What the kernel does with one in a
+//!   handoff is done here ([`Node::io`]): a request the guest
 //!   has sent and no daemon has answered is given to the successor, once, as `UBLK_F_USER_RECOVERY_REISSUE` (`block/ublk/device.rs`) and a
 //!   reconfigured NBD device (`block/nbd/mod.rs`) give it. A request sent between the two daemons waits. A daemon that crashes or stops takes its
 //!   guests' requests with it here, though a kernel would hold those for the next one too.
@@ -49,7 +50,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 /// What an HTTP call came to.
@@ -231,6 +232,68 @@ struct Daemon {
     handoff: tokio::sync::Mutex<()>,
     /// Once stopping, what the guests' devices hold: the router forgets its exports as it drains them, and ublk goes on calling them.
     held: Mutex<Option<BTreeMap<String, Arc<BlockHandler>>>>,
+    in_flight: Arc<InFlight>,
+}
+
+/// The requests the kernel has given a zero-copy device and has no answer to. Removing a ublk device (`UBLK_CMD_STOP_DEV`, `del_gendisk`) waits for
+/// them, and the device takes no other. An NBD device is only disconnected: nothing waits.
+#[derive(Default)]
+struct InFlight {
+    of: Mutex<Devs>,
+    answered: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Devs {
+    busy: BTreeMap<String, u32>,
+    /// The handler each removed device had: what is sent to it now has no device to go to.
+    gone: BTreeMap<String, Weak<BlockHandler>>,
+}
+
+struct Sent(Arc<InFlight>, String);
+
+impl InFlight {
+    fn devs(&self) -> std::sync::MutexGuard<'_, Devs> {
+        self.of.lock().expect("no thread dies holding the requests")
+    }
+
+    /// `None`: the device this handler had is gone.
+    fn send(self: &Arc<Self>, name: &str, h: &Arc<BlockHandler>) -> Option<Sent> {
+        let mut devs = self.devs();
+        if devs.gone.get(name).is_some_and(|g| g.as_ptr() == Arc::as_ptr(h)) {
+            return None;
+        }
+        *devs.busy.entry(name.to_string()).or_default() += 1;
+        Some(Sent(Arc::clone(self), name.to_string()))
+    }
+
+    async fn remove(&self, name: &str, h: Option<Arc<BlockHandler>>) {
+        if let Some(h) = h {
+            self.devs().gone.insert(name.to_string(), Arc::downgrade(&h));
+        }
+        loop {
+            let mut answered = std::pin::pin!(self.answered.notified());
+            answered.as_mut().enable();
+            if !self.devs().busy.contains_key(name) {
+                return;
+            }
+            answered.await;
+        }
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut devs = self.0.devs();
+        if let std::collections::btree_map::Entry::Occupied(mut n) = devs.busy.entry(std::mem::take(&mut self.1)) {
+            *n.get_mut() -= 1;
+            if *n.get() == 0 {
+                n.remove();
+            }
+        }
+        drop(devs);
+        self.0.answered.notify_waiters();
+    }
 }
 
 impl Daemon {
@@ -746,7 +809,21 @@ impl Node {
         let devices = Devices::open(self.dir.join(DEVICE_MAP));
         devices.sync(&router, || false).await;
         let transport = dispatch.map_or(Transport::Handler, Transport::ZeroCopy);
-        Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default() })
+        let in_flight = Arc::new(InFlight::default());
+        if matches!(transport, Transport::ZeroCopy(_)) {
+            let (of, requests) = (Arc::downgrade(&router), Arc::clone(&in_flight));
+            router.on_device_removal(Arc::new(move |name: &str| {
+                let (router, requests, name) = (of.upgrade(), Arc::clone(&requests), name.to_string());
+                Box::pin(async move {
+                    let handler = match router {
+                        Some(r) => r.get_handler(&name).await,
+                        None => None,
+                    };
+                    requests.remove(&name, handler).await;
+                })
+            }));
+        }
+        Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default(), in_flight })
     }
 
     /// Deliver a signal to the serving daemon and wait until what it began is over, or the process is.
@@ -861,7 +938,14 @@ impl Node {
             requests(&p, true);
             let answer = self.call_on(&p, within, move |d| async move {
                 Some(match d.handler(&name(vol)).await {
-                    Some(h) => Some(d.transport.io(h, step, io).await),
+                    Some(h) => match d.in_flight.send(&name(vol), &h) {
+                        Some(_sent) => Some(d.transport.io(h, step, io).await),
+                        // Sent to a device that is going: nobody answers it, and the daemon never sees it.
+                        None => {
+                            drop(h);
+                            std::future::pending().await
+                        }
+                    },
                     None => None,
                 })
             });

@@ -42,6 +42,10 @@ use tracing::{debug, error, info, trace, warn};
 use crate::handoff::gate::WriteGate;
 use glidefs_kernels::handoff_phase::WritesEnded;
 
+/// See [`ExportRouter::on_device_removal`].
+#[cfg(any(test, feature = "test-utils"))]
+pub type DeviceRemoval = Arc<dyn Fn(&str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// How long a teardown waits for the writes admitted before it closed the gate. Past it the teardown still drains, and keeps the writer mark.
 /// Under the 30 s default shutdown timeout, so a stop with a write that never ends still drains what it can.
 const END_WRITES_WAIT: Duration = Duration::from_secs(10);
@@ -1029,6 +1033,9 @@ pub struct ExportRouter {
     /// Test seam (`test-utils` and unit tests only): every kernel device removal and shutdown fails while set.
     #[cfg(any(test, feature = "test-utils"))]
     device_fault: std::sync::atomic::AtomicBool,
+    /// Test seam: awaited where a removal waits for the kernel to let the device go, for a harness whose devices are not the kernel's.
+    #[cfg(any(test, feature = "test-utils"))]
+    device_removal: parking_lot::Mutex<Option<DeviceRemoval>>,
     /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
     local_file_remove_failures: AtomicU64,
 
@@ -1557,6 +1564,8 @@ impl ExportRouter {
             ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-utils"))]
+            device_removal: parking_lot::Mutex::new(None),
             local_file_remove_failures: AtomicU64::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
             node_holder: parking_lot::Mutex::new(node_holder),
@@ -5926,10 +5935,23 @@ impl ExportRouter {
     /// lock, letting concurrent DELETEs proceed in parallel instead of
     /// queuing one-by-one behind the mutex.
     #[cfg(target_os = "linux")]
+    /// Test seam: what every device removal waits for from now on.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn on_device_removal(&self, gone: DeviceRemoval) {
+        *self.device_removal.lock() = Some(gone);
+    }
+
     async fn remove_device(&self, name: &str, transport: &str) -> Result<(), RouterError> {
         #[cfg(any(test, feature = "test-utils"))]
         if self.device_fault.load(Ordering::Relaxed) {
             return Err(RouterError::Io(std::io::Error::other("injected device fault")));
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let removal = self.device_removal.lock().clone();
+            if let Some(gone) = removal {
+                gone(name).await;
+            }
         }
         match transport {
             "nbd" => {

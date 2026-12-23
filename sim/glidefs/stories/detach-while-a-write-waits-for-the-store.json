@@ -1,0 +1,44 @@
+{
+  "seed": 2725933645042680729,
+  "commit": "unknown",
+  "violation": {"rule":"progress","kind":"unexplained_error","text":"step 47, Detach of volume 0 on node 0: 500 unnamed on a healthy node: {\"success\":false,\"error\":\"Drain incomplete for 'vol-0': 1 dirty blocks after 100 iterations\"}"},
+  "plan": {
+    "seed": 2725933645042680729,
+    "nodes": 1,
+    "setup": {"heads":"S3","path":"ZeroCopy","flush_blocks":8},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":2,"gap_ms":0,"act":{"Control":[0,{"Attach":{"on":0}}]}},
+      {"id":3,"gap_ms":403,"act":{"Guest":[0,{"Zero":{"page":65508,"pages":2,"trim":true}}]}},
+      {"id":4,"gap_ms":0,"act":{"Guest":[0,{"Read":{"page":32743,"pages":4}}]}},
+      {"id":5,"gap_ms":0,"act":{"Guest":[0,{"Zero":{"page":32738,"pages":3,"trim":true}}]}},
+      {"id":21,"gap_ms":190,"act":{"Guest":[0,{"Read":{"page":65509,"pages":3}}]}},
+      {"id":22,"gap_ms":5,"act":{"Guest":[0,{"Write":{"page":65508,"pages":2,"fua":false,"fill":"Own"}}]}},
+      {"id":23,"gap_ms":0,"act":{"Gc":{"grace_ms":0}}},
+      {"id":24,"gap_ms":601270,"act":{"Chaos":{"Kill":{"node":1,"down_ms":2419}}}},
+      {"id":25,"gap_ms":0,"act":{"Gc":{"grace_ms":0}}},
+      {"id":32,"gap_ms":0,"act":{"Guest":[0,{"Zero":{"page":47392,"pages":4,"trim":true}}]}},
+      {"id":33,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":47393,"pages":4,"fua":false,"fill":"Own"}}]}},
+      {"id":34,"gap_ms":3,"act":{"Guest":[0,{"Write":{"page":47397,"pages":4,"fua":false,"fill":"Own"}}]}},
+      {"id":35,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":65504,"pages":32,"fua":false,"fill":"Own"}}]}},
+      {"id":36,"gap_ms":2,"act":{"Guest":[0,{"Write":{"page":32740,"pages":4,"fua":false,"fill":"Own"}}]}},
+      {"id":42,"gap_ms":0,"act":{"Control":[0,"Drain"]}},
+      {"id":43,"gap_ms":1240,"act":{"Guest":[0,{"Write":{"page":47398,"pages":3,"fua":false,"fill":"Own"}}]}},
+      {"id":44,"gap_ms":2,"act":{"Guest":[0,{"Write":{"page":57634,"pages":6,"fua":false,"fill":"Own"}}]}},
+      {"id":45,"gap_ms":1007,"act":{"Control":[0,"Drain"]}},
+      {"id":46,"gap_ms":0,"act":{"Gc":{"grace_ms":0}}},
+      {"id":47,"gap_ms":1000,"act":{"Control":[0,"Detach"]}},
+      {"id":48,"gap_ms":0,"act":{"Gc":{"grace_ms":0}}},
+      {"id":49,"gap_ms":1109,"act":{"Control":[0,"Purge"]}},
+      {"id":50,"gap_ms":0,"act":{"Gc":{"grace_ms":0}}},
+      {"id":51,"gap_ms":1002,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":52,"gap_ms":5259,"act":{"Bless":{"base":0,"image":2,"kill_ms":139}}},
+      {"id":53,"gap_ms":252,"act":{"Bless":{"base":0,"image":2,"kill_ms":null}}},
+      {"id":54,"gap_ms":5874,"act":{"Control":[1,{"Create":{"on":0}}]}},
+      {"id":55,"gap_ms":3945,"act":{"Guest":[0,{"Write":{"page":32766,"pages":4,"fua":false,"fill":"Own"}}]}},
+      {"id":56,"gap_ms":6091,"act":{"Guest":[1,{"Write":{"page":58090,"pages":5,"fua":false,"fill":"Own"}}]}},
+      {"id":57,"gap_ms":8,"act":{"Guest":[0,{"Read":{"page":32736,"pages":32}}]}}
+    ]
+  }
+}
+
