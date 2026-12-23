@@ -1661,6 +1661,8 @@ fn unix_names() -> String {
 
 /// Two nodes make, write and bind the same absolute paths, and each sees its own. No path of theirs leads out of their root.
 fn own_roots() -> String {
+    std::fs::create_dir("shared").unwrap();
+    simos::share("/mnt/shared", Path::new("shared"));
     let nodes = [1u32, 2].map(|n| {
         let dir = format!("node{n}");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1691,6 +1693,13 @@ fn own_roots() -> String {
                 assert_eq!(std::fs::read_to_string("/link/who").unwrap(), who);
                 assert_eq!(std::fs::canonicalize("/link/who").unwrap(), Path::new("/run/app/who"));
             }
+            std::fs::create_dir_all("/mnt/shared/from").unwrap();
+            std::fs::write(format!("/mnt/shared/from/{n}"), &who).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let other = 3 - n;
+            assert_eq!(std::fs::read_to_string(format!("/mnt/shared/from/{other}")).unwrap(), format!("node {other}"));
+            assert_eq!(std::fs::canonicalize("/mnt/shared/from").unwrap(), Path::new("/mnt/shared/from"));
+            assert_eq!(std::fs::read_dir("/mnt/shared/from").unwrap().map(|e| e.unwrap().metadata().unwrap().len()).count(), 2);
             std::fs::create_dir("/run/gone").unwrap();
             std::fs::write("/run/gone/f", b"").unwrap();
             std::fs::remove_dir_all("/run/gone").unwrap();

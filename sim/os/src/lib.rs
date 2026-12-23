@@ -115,6 +115,12 @@ pub fn set_root(node: u32, dir: &std::path::Path) {
     paths::set_root(node, dir);
 }
 
+/// Every node with a root sees the directory `dir` at `at`, an absolute path with no trailing slash, as each sees one network mount's files.
+/// Once, before the run.
+pub fn share(at: &'static str, dir: &std::path::Path) {
+    paths::share(at, dir);
+}
+
 /// A number from the run's seed.
 pub fn random() -> u64 {
     sched::random()

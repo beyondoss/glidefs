@@ -87,6 +87,9 @@ struct Root {
     real: Buf,
 }
 
+/// The one directory every rooted node sees, and the path they see it at.
+static SHARE: OnceLock<(&'static str, &'static Root)> = OnceLock::new();
+
 /// By node. Locked only around code that makes no hooked call.
 static ROOTS: Mutex<Vec<(u32, &'static Root)>> = Mutex::new(Vec::new());
 
@@ -97,15 +100,38 @@ fn roots() -> MutexGuard<'static, Vec<(u32, &'static Root)>> {
 pub(crate) fn set_root(node: u32, dir: &Path) {
     let ran = enter(|c| c.ran_on(node)).unwrap_or(false);
     assert!(node != 0 && !ran, "node {node} has run already: a root is set before its first process");
+    let opened = open(dir);
+    let mut roots = roots();
+    assert!(roots.iter().all(|r| r.0 != node), "node {node} has a root");
+    roots.push((node, opened));
+}
+
+pub(crate) fn share(at: &'static str, dir: &Path) {
+    assert!(at.starts_with('/') && !at.ends_with('/'), "{at} is not where a directory can be");
+    assert!(SHARE.set((at, open(dir))).is_ok(), "one directory is shared");
+}
+
+fn open(dir: &Path) -> &'static Root {
     let name = CString::new(dir.as_os_str().as_bytes()).expect("a path holds no nul");
     let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
     let fd = sys(libc::SYS_openat, [i64::from(libc::AT_FDCWD), name.as_ptr() as i64, i64::from(flags), 0, 0, 0]) as c_int;
     assert!(fd >= 0, "{} is not a directory", dir.display());
     let prefix = Buf::of_fd(fd);
     let real = Buf::link(prefix.ptr()).expect("an open directory has a path");
-    let mut roots = roots();
-    assert!(roots.iter().all(|r| r.0 != node), "node {node} has a root");
-    roots.push((node, Box::leak(Box::new(Root { prefix, real }))));
+    Box::leak(Box::new(Root { prefix, real }))
+}
+
+/// `rest` if `path` is `dir` or under it.
+fn under<'a>(path: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
+    path.strip_prefix(dir).filter(|r| matches!(r.first(), None | Some(b'/')))
+}
+
+/// Where the absolute `path` of a node with `root` lies: the directory holding it, and its path in there.
+fn mounted<'a>(root: &'static Root, path: &'a [u8]) -> (&'static Root, &'a [u8]) {
+    match SHARE.get().and_then(|(at, shared)| Some((*shared, under(path, at.as_bytes())?))) {
+        Some(found) => found,
+        None => (root, path),
+    }
 }
 
 fn root_of(node: u32) -> Option<&'static Root> {
@@ -133,11 +159,12 @@ impl Root {
     /// The node's path of what `fd` is open on, empty for the root itself; `None` if nothing is open there.
     fn path_of(&self, fd: c_int) -> Option<Buf> {
         let real = Buf::link(Buf::of_fd(fd).ptr())?;
-        let Some(under) = real.bytes().strip_prefix(self.real.bytes()).filter(|r| matches!(r.first(), None | Some(b'/'))) else {
+        let shared = SHARE.get().and_then(|(at, shared)| Some((*at, under(real.bytes(), shared.real.bytes())?)));
+        let Some((at, rest)) = shared.or_else(|| Some(("", under(real.bytes(), self.real.bytes())?))) else {
             unsimulated(format_args!("a path from descriptor {fd}, which is not under its node's root"));
         };
         let mut path = Buf::new();
-        path.push(under).expect("shorter than the whole");
+        path.push(at.as_bytes()).and_then(|()| path.push(rest)).expect("shorter than the whole");
         Some(path)
     }
 }
@@ -221,17 +248,28 @@ pub(crate) unsafe fn on(node: u32, dirfd: c_int, path: *const c_char, how: How) 
     if bytes.is_empty() {
         return Ok(Seen::Asked(path));
     }
-    let mut out = root.prefix;
-    let floor = out.len;
-    match self_fd(bytes) {
+    // The node's path of the directory `bytes` starts from, if it does not name the whole.
+    let from = match self_fd(bytes) {
         // The kernel follows its own link to what the descriptor is on.
         Some((_, b"")) if how.follow => return Ok(Seen::Asked(path)),
         Some((fd, rest)) if !rest.is_empty() => {
-            out.push(root.path_of(fd).ok_or(libc::ENOENT)?.bytes())?;
             bytes = &rest[rest.iter().position(|b| *b != b'/').unwrap_or(rest.len())..];
+            Some(root.path_of(fd).ok_or(libc::ENOENT)?)
         }
-        _ if bytes[0] != b'/' && dirfd != libc::AT_FDCWD => out.push(root.path_of(dirfd).ok_or(libc::EBADF)?.bytes())?,
-        _ => {}
+        _ if bytes[0] != b'/' && dirfd != libc::AT_FDCWD => Some(root.path_of(dirfd).ok_or(libc::EBADF)?),
+        _ => None,
+    };
+    let (mut out, floor);
+    match &from {
+        Some(from) => {
+            let (holds, rest) = mounted(root, from.bytes());
+            (out, floor) = (holds.prefix, holds.prefix.len);
+            out.push(rest)?;
+        }
+        None => {
+            let (holds, rest) = mounted(root, bytes);
+            (out, floor, bytes) = (holds.prefix, holds.prefix.len, rest);
+        }
     }
     resolve(&mut out, floor, bytes, how.follow)?;
     if kept(&out.bytes()[floor..]) {
