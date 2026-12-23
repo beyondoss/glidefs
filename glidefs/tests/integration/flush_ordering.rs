@@ -16,7 +16,7 @@ use object_store::memory::InMemory;
 use object_store::ObjectStore;
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
 use glidefs::block::router::{ExportRouter, RouterConfig};
@@ -314,7 +314,7 @@ async fn test_flush_concurrent_with_pressure_flush() {
     let reader_cache = WriteCache::open_fresh_active(reader_config).unwrap();
     let reader_pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let reader_vm = Arc::new(parking_lot::RwLock::new(vm));
-    let reader_clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let reader_clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let reader_metrics = Arc::new(ExportMetrics::new());
 
     for i in 0..30 {
@@ -322,7 +322,7 @@ async fn test_flush_concurrent_with_pressure_flush() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_vm,
                 &cs,
@@ -562,7 +562,7 @@ async fn test_manifest_consistency_after_partial_drain() {
                 .read(
                     block_idx as u64 * BLOCK_SIZE as u64,
                     BLOCK_SIZE,
-                    clean_cache.as_ref(),
+                    &clean_cache,
                     &pack_index_cache,
                     &volume_manifest,
                     &content_store,

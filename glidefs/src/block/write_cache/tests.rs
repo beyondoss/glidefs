@@ -544,7 +544,7 @@ struct V2Harness {
     content_store: crate::block::content_store::ContentStore,
     pack_index_cache: Arc<PackIndexCache>,
     volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
-    clean_cache: crate::block::cache::SimpleBlockCache,
+    clean_cache: Arc<dyn crate::block::cache::BlockCache>,
     #[allow(dead_code)]
     dir: TempDir,
 }
@@ -576,7 +576,7 @@ impl V2Harness {
             device_size,
             block_size as u32,
         )));
-        let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+        let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
         // The volume's head, created blank and held at token 0 (a writer that has attached with no token): V_own and V_a.
@@ -1622,7 +1622,7 @@ async fn test_concurrent_flush_and_writes() {
         1024 * 1024,
         4096,
     )));
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
@@ -1786,7 +1786,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
         1024 * 1024,
         4096,
     )));
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
@@ -1850,7 +1850,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
     // Verify reads through S3 return the correct final data.
     // After flush, all blocks are NOT_PRESENT (evicted). Use a fresh
     // clean_cache to force resolution through S3 packs.
-    let verify_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let verify_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let metrics = crate::block::metrics::ExportMetrics::new();
 
     // Writer blocks (0,2,4,6,8) should have their final write value.
@@ -2041,7 +2041,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         1024 * 1024,
         4096,
     )));
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
@@ -2177,7 +2177,7 @@ struct BottomlessHarness {
     content_store: crate::block::content_store::ContentStore,
     pack_index_cache: Arc<PackIndexCache>,
     volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
-    clean_cache: crate::block::cache::SimpleBlockCache,
+    clean_cache: Arc<dyn crate::block::cache::BlockCache>,
     #[allow(dead_code)]
     dir: TempDir,
 }
@@ -2203,7 +2203,7 @@ impl BottomlessHarness {
             device_size,
             block_size as u32,
         )));
-        let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+        let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
         cache.hold_blank_head(&content_store, &volume_manifest).await;
@@ -2828,7 +2828,7 @@ async fn test_bottomless_clean_cache_warming() {
             .read(
                 i as u64 * 4096,
                 4096,
-                clean_cache.as_ref(),
+                &clean_cache,
                 &pack_index_cache,
                 &volume_manifest,
                 &content_store,
@@ -4155,7 +4155,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
-    let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let metrics = crate::block::metrics::ExportMetrics::new();
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
@@ -4468,7 +4468,7 @@ async fn a_short_block_fails_the_ublk_read() {
     entries[0].hash = crate::block::block_map::blake3_128(&short);
     h.pack_index_cache.insert_entries(pack, &entries);
     let V2Harness { cache, content_store, pack_index_cache, volume_manifest, dir: _dir, .. } = h;
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(1024 * 1024));
     crate::block::cache::BlockCache::insert(clean_cache.as_ref(), entries[0].hash, short);
     let handler = crate::block::handler::BlockHandler::new(
         Arc::new(cache),

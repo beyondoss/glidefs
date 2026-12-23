@@ -21,7 +21,7 @@ use object_store::{
 };
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::volume_manifest::VolumeManifest;
@@ -289,7 +289,7 @@ async fn test_pressure_flush_concurrent_with_drain() {
         .unwrap();
     let reader_pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let reader_vm = Arc::new(parking_lot::RwLock::new(vm));
-    let reader_clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let reader_clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let reader_metrics = Arc::new(glidefs::block::metrics::ExportMetrics::new());
 
     for i in 0..20 {
@@ -297,7 +297,7 @@ async fn test_pressure_flush_concurrent_with_drain() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_vm,
                 &cs,
@@ -755,7 +755,7 @@ async fn test_failed_drain_preserves_data_for_retry() {
         .unwrap();
     let reader_pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let reader_vm = Arc::new(parking_lot::RwLock::new(vm));
-    let reader_clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let reader_clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let reader_metrics = Arc::new(glidefs::block::metrics::ExportMetrics::new());
 
     for i in 0..10 {
@@ -763,7 +763,7 @@ async fn test_failed_drain_preserves_data_for_retry() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_vm,
                 &cs,
@@ -890,7 +890,7 @@ async fn test_sub_block_write_to_syncing_block_preserves_data() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_cc.as_ref(),
+            &reader_cc,
             &reader_pic,
             &reader_vm,
             &reader_cs,

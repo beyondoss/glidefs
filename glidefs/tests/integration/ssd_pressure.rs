@@ -233,7 +233,7 @@ async fn test_ssd_full_flush_frees_dirty_count() {
             .read(
                 (i * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,

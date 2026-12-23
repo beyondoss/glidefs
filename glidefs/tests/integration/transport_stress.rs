@@ -55,7 +55,7 @@ async fn test_client_storm_concurrent_reads() {
                 .read(
                     (block_idx * BLOCK_SIZE) as u64,
                     BLOCK_SIZE,
-                    cc.as_ref(),
+                    &cc,
                     &pic,
                     &vm,
                     &cs,
@@ -111,7 +111,7 @@ async fn test_concurrent_write_stress() {
             .read(
                 (writer_id * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                cc.as_ref(),
+                &cc,
                 &pic,
                 &vm,
                 &cs,
@@ -171,7 +171,7 @@ async fn test_concurrent_read_write_same_block() {
         let metrics = Arc::clone(&metrics);
         read_handles.push(tokio::spawn(async move {
             let data = cache
-                .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &metrics)
+                .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &metrics)
                 .await
                 .unwrap();
             assert_eq!(data.len(), BLOCK_SIZE, "read returned wrong length");

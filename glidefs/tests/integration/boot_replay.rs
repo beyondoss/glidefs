@@ -308,7 +308,7 @@ async fn prewarm_index(
     let metrics = ExportMetrics::new();
     for &b in blocks {
         cache
-            .read(b * BLOCK as u64, BLOCK, clean.as_ref(), pic, &vm, &content_store, &metrics)
+            .read(b * BLOCK as u64, BLOCK, &clean, pic, &vm, &content_store, &metrics)
             .await
             .unwrap();
     }
@@ -367,7 +367,7 @@ async fn read_blocks_content(
     let mut out = Vec::with_capacity(blocks.len());
     for &b in blocks {
         let bytes = cache
-            .read(b * block_size as u64, block_size as usize, clean.as_ref(), pic, &vm, &content_store, &metrics)
+            .read(b * block_size as u64, block_size as usize, &clean, pic, &vm, &content_store, &metrics)
             .await
             .unwrap();
         out.push(bytes.to_vec());
@@ -500,7 +500,7 @@ async fn run_trial(
 
     let read_block = |b: u64| {
         let cache = &cache;
-        let clean = clean.as_ref();
+        let clean = &clean;
         let vm = &vm;
         let cs = &content_store;
         let metrics = &metrics;
@@ -616,7 +616,7 @@ async fn run_trial_real(
     let start = Instant::now();
     for &b in trace {
         cache
-            .read(b * block_size as u64, block_size as usize, clean.as_ref(), pic, &vm, &content_store, &metrics)
+            .read(b * block_size as u64, block_size as usize, &clean, pic, &vm, &content_store, &metrics)
             .await
             .unwrap();
     }
@@ -672,7 +672,7 @@ async fn run_warm_parallel(
     futures::stream::iter(trace.iter().copied())
         .map(|b| {
             let cache = &cache;
-            let clean = clean.as_ref();
+            let clean = &clean;
             let vm = &vm;
             let cs = &content_store;
             let metrics = &metrics;
@@ -862,7 +862,7 @@ async fn prefetch_warm_real() {
     // Tier 2: the new data warm — measure ONLY its GETs.
     latency.reset();
     cache
-        .prefetch_data_range(prefetch_len, clean.as_ref(), &pic, &vm, &content_store, &metrics)
+        .prefetch_data_range(prefetch_len, &clean, &pic, &vm, &content_store, &metrics)
         .await;
     let warm_gets = latency.gets();
     let warm_mib = latency.bytes() as f64 / (1024.0 * 1024.0);
@@ -873,7 +873,7 @@ async fn prefetch_warm_real() {
     let mut off = 0u64;
     while off < prefetch_len {
         let n = (4 * 1024 * 1024).min(prefetch_len - off) as usize;
-        cache.read(off, n, clean.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+        cache.read(off, n, &clean, &pic, &vm, &content_store, &metrics).await.unwrap();
         off += n as u64;
     }
     let reread_gets = latency.gets();
@@ -908,7 +908,7 @@ async fn prefetch_warm_real() {
         cache_a.set_readahead_window_bytes(win);
         latency.reset();
         for &b in &trace {
-            cache_a.read(b * bs, block_size as usize, clean_a.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache_a.read(b * bs, block_size as usize, &clean_a, &pic, &vm, &content_store, &metrics).await.unwrap();
         }
         let (base_gets, base_mib) = (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
 
@@ -925,9 +925,9 @@ async fn prefetch_warm_real() {
         let clean_b: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
         cache_b.set_readahead_window_bytes(win);
         latency.reset();
-        cache_b.prefetch_data_range(prefetch_len, clean_b.as_ref(), &pic, &vm, &content_store, &metrics).await;
+        cache_b.prefetch_data_range(prefetch_len, &clean_b, &pic, &vm, &content_store, &metrics).await;
         for &b in &trace {
-            cache_b.read(b * bs, block_size as usize, clean_b.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache_b.read(b * bs, block_size as usize, &clean_b, &pic, &vm, &content_store, &metrics).await.unwrap();
         }
         let (warm_total_gets, warm_total_mib) = (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
         let covered = trace.iter().filter(|&&b| b * bs < prefetch_len).count();
@@ -1018,7 +1018,7 @@ async fn prefetch_precise_warm_real() {
         cache.set_readahead_window_bytes(32 * 1024 * 1024);
         latency.reset();
         for &b in &blocks {
-            cache.read(b * block_size as u64, block_size as usize, clean.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache.read(b * block_size as u64, block_size as usize, &clean, &pic, &vm, &content_store, &metrics).await.unwrap();
         }
         (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0))
     };
@@ -1044,12 +1044,12 @@ async fn prefetch_precise_warm_real() {
         let chunk_indices: Vec<u64> = vm.read().chunks.keys().map(|&c| u64::from(c)).collect();
         cache.prefetch_chunks(&chunk_indices, &pic, &vm, &content_store).await;
         latency.reset();
-        cache.prefetch_data_blocks(&blocks, clean.as_ref(), &pic, &vm, &content_store, &metrics).await;
+        cache.prefetch_data_blocks(&blocks, &clean, &pic, &vm, &content_store, &metrics).await;
         let after = (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
         // Every boot block must now be hot: replaying them costs ZERO GETs.
         latency.reset();
         for &bk in &blocks {
-            cache.read(bk * block_size as u64, block_size as usize, clean.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache.read(bk * block_size as u64, block_size as usize, &clean, &pic, &vm, &content_store, &metrics).await.unwrap();
         }
         (after.0, after.1, latency.gets())
     };
@@ -1100,10 +1100,10 @@ async fn prefetch_precise_warm_real() {
                 cache.set_readahead_window_bytes(win);
                 latency.reset();
                 if warm {
-                    cache.prefetch_data_blocks(&blocks, clean.as_ref(), &pic, &vm, &cs, &metrics).await;
+                    cache.prefetch_data_blocks(&blocks, &clean, &pic, &vm, &cs, &metrics).await;
                 }
                 for &bk in &trace {
-                    cache.read(bk * block_size as u64, block_size as usize, clean.as_ref(), &pic, &vm, &cs, &metrics).await.unwrap();
+                    cache.read(bk * block_size as u64, block_size as usize, &clean, &pic, &vm, &cs, &metrics).await.unwrap();
                 }
                 (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0))
             }

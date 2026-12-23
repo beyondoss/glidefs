@@ -420,7 +420,7 @@ async fn test_write_after_recovery_overwrites() {
             .read(
                 0,
                 BLOCK_SIZE,
-                clean_cache.as_ref(),
+                &clean_cache,
                 &pack_index_cache,
                 &volume_manifest,
                 &content_store,
@@ -523,7 +523,7 @@ async fn test_wal_recovery_without_metadata_save() {
             .read(
                 0,
                 BLOCK_SIZE,
-                clean_cache.as_ref(),
+                &clean_cache,
                 &pack_index_cache,
                 &volume_manifest,
                 &content_store,
@@ -541,7 +541,7 @@ async fn test_wal_recovery_without_metadata_save() {
             .read(
                 BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                clean_cache.as_ref(),
+                &clean_cache,
                 &pack_index_cache,
                 &volume_manifest,
                 &content_store,
@@ -647,13 +647,13 @@ async fn test_wal_recovery_multiple_crash_cycles() {
             create_cold_reader(&cold_dir, "wal_multi_crash", Arc::clone(&s3_backend)).await;
 
         let s3_data_0 = cold_cache
-            .read(0, BLOCK_SIZE, cc.as_ref(), &cmc, &vm, &cs, &m)
+            .read(0, BLOCK_SIZE, &cc, &cmc, &vm, &cs, &m)
             .await
             .unwrap();
         assert_eq!(s3_data_0.as_ref(), &data_session_1[..], "block 0 in S3");
 
         let s3_data_1 = cold_cache
-            .read(BLOCK_SIZE as u64, BLOCK_SIZE, cc.as_ref(), &cmc, &vm, &cs, &m)
+            .read(BLOCK_SIZE as u64, BLOCK_SIZE, &cc, &cmc, &vm, &cs, &m)
             .await
             .unwrap();
         assert_eq!(s3_data_1.as_ref(), &data_session_2[..], "block 1 in S3");
@@ -764,7 +764,7 @@ async fn test_flush_truncates_wal_before_crash() {
             *volume_manifest.write() =
                 VolumeManifest::deserialize(&data).expect("deserialize manifest");
         }
-        let clean_cache = glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+        let clean_cache: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let metrics = Arc::new(glidefs::block::metrics::ExportMetrics::new());
 
         let data_0 = cache
@@ -1104,7 +1104,7 @@ async fn a_dropped_unflushed_write_does_not_return_with_a_neighbouring_write() {
     let store = glidefs::block::content_store::ContentStore::new_for_test(s3, "test");
     let packs = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume = parking_lot::RwLock::new(VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32));
-    let clean = SimpleBlockCache::new(64 * 1024 * 1024);
+    let clean: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let metrics = glidefs::block::metrics::ExportMetrics::new();
     let page4 = async || cache.read(4 * 4096, 4096, &clean, &packs, &volume, &store, &metrics).await.unwrap();
     assert!(page4().await.iter().all(|&b| b == 0), "the unflushed write is dropped");

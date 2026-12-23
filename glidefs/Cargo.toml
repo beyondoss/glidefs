@@ -858,6 +858,10 @@ mut_promote_trailer_source_ignores_move = ["glidefs-kernels/mut_promote_trailer_
 
 mut_promote_retries_forever = ["glidefs-kernels/mut_promote_retries_forever"]
 mut_exists_retries_put = ["glidefs-kernels/mut_exists_retries_put"]
+# A read-ahead window (`block/read_window.rs`) hands its blocks over only once all of it has arrived: `a_read_waits_for_its_own_block_and_not_for_the_window` must fail.
+mut_window_handed_over_whole = []
+# A read waits for a read-ahead window however slow the link is: `a_read_asks_for_its_own_block_when_the_link_cannot_carry_the_window` must fail.
+mut_window_never_too_slow = []
 
 [dependencies]
 glidefs-kernels = { path = "../kernels" }

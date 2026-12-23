@@ -4141,7 +4141,7 @@ impl ExportRouter {
                             cache_clone
                                 .prefetch_data_blocks(
                                     &blocks,
-                                    clean_cache_clone.as_ref(),
+                                    &clean_cache_clone,
                                     &cmc,
                                     &vm,
                                     &cs,
@@ -4156,7 +4156,7 @@ impl ExportRouter {
                     cache_clone
                         .prefetch_data_range(
                             plen,
-                            clean_cache_clone.as_ref(),
+                            &clean_cache_clone,
                             &cmc,
                             &vm,
                             &cs,
