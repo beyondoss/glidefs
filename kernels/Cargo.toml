@@ -728,6 +728,8 @@ mut_debt_never_taken_up = []
 mut_dir_opens_as_any_volume = []
 mut_rollback_over_owed = []
 mut_id_gone_unacked = []
+# A teardown that sent no clear forgets the attach id anyway: the directory no longer owns the mark that stands.
+mut_id_gone_unsent = []
 # A create or attach is admitted over a cache that is still open: the same theorem.
 mut_c2_create_over_strand = []
 # A purge of a stranded export leaves the record: the same theorem.

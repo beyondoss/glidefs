@@ -71,6 +71,8 @@ fn nothing_owed_needs_no_head() {
 fn the_id_goes_only_after_an_acknowledged_clear() {
     assert!(id_cleared(ClearAnswer::Acked).is_some());
     assert!(id_cleared(ClearAnswer::Failed).is_none());
+    // `mut_id_gone_unsent`: a clear that never reached the head answers nothing.
+    assert!(id_cleared(ClearAnswer::Unsent).is_none());
     assert!(id_done(Debt::Nothing).is_some());
     assert!(id_done(Debt::Owed).is_none() && id_done(Debt::Unknown).is_none());
 }
