@@ -523,6 +523,18 @@ impl Node {
         p.bell.wait(within, || p.up.load(Ordering::Relaxed).then_some(())).is_ok()
     }
 
+    /// Wait until the machine is on and its daemon serves.
+    pub fn back(&self, within: Duration) -> bool {
+        let end = simos::now() + within;
+        while !self.wait_up(end.saturating_sub(simos::now())) {
+            if simos::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
     /// The machine goes off: every process dies as by `SIGKILL`, and the disk is left as `disk` says. Until [`Self::power_on`] nothing starts.
     pub fn power_off(&self, disk: DiskLeft) {
         let (procs, last) = {

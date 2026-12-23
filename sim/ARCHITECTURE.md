@@ -84,6 +84,10 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
   * instd dies for good, or the row is deleted (`GiveUp`): an unfinished create, cut, detach or purge is never asked again.
   * A failed detach is asked again later, by the next detach or a restarted instd's recovery (`compute/instd/src/volume/recovery.rs`).
 
+  What it does without being asked: a guest whose disk is not there waits while the act under way ends, or while instd replays a create or attaches the
+  volume again on a machine that restarted (`Control::sweep`, at once and then every 30 s); an order for a machine that is off waits until it is back.
+  Before this, two guest steps in three met no volume and did nothing.
+
   A late or repeated request is judged by the API contract (`../ARCHITECTURE.md`, "Management API"): a stale token is refused, a purge of a name that is
   not there is Ok, an attach never creates, a cut under a closed tag cuts nothing. Left out, as neither instd nor a network does it: a request changed on
   the way, one sent to another node, one never sent.
@@ -127,6 +131,7 @@ that a small, polite story would not. `gen::reach` counts each one in every run,
 | Collects garbage while guests write | Draw the grace of each `Act::Gc`, from zero up. The collector can be killed in the middle | storage |
 | Stores equal content once | Write the same bytes twice, so an upload meets a deletion of the same content | generator, data rule |
 | Replaces a node whose guest is still running | Let the old holder's guest keep writing and flushing after a takeover, and the old node's calls overlap the new one's | control, ownership rule |
+| Loses power between emptying the WAL and syncing it | Write past one sector of the log, flush twice, publish, cut the power. The disk (`os/src/disk.rs`) may keep the zeros of a cut inside a page under the old length | disk, generator |
 | Restarts the daemon under running guests: upgrade (handoff), stop (SIGTERM), crash | Do all three, and re-attach only when Beyond's instd would | node, control |
 | Uploads many parts at once over a slow uplink (the lab, v0.12.0) | Send a big volume's first snapshot over a narrow link shared by all its parts | cloud, progress rule |
 | Uses DynamoDB heads on AWS and S3 heads elsewhere | Draw the head store. S3 and DynamoDB fail separately | cloud |

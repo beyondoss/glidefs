@@ -24,6 +24,8 @@ use std::time::Duration;
 const DB: &str = "sim";
 /// How long a caller waits for any one answer.
 const DEADLINE: Duration = Duration::from_secs(120);
+/// Longer than any fault keeps a machine off, with the time a start takes.
+const COMES_BACK: Duration = Duration::from_secs(10);
 /// How long the settle waits for a daemon that is starting. A start's request on a link that was cut waits out the object store client's whole
 /// timeout (`parse_object_store.rs`, `DEFAULT_REQUEST_TIMEOUT`, 300 s) though the link has healed; instd's sweep waits for as long as it takes.
 const BOOT_DEADLINE: Duration = Duration::from_secs(900);
@@ -89,7 +91,7 @@ impl World {
 
     fn step(self: &Arc<Self>, s: &Step) {
         match &s.act {
-            Act::Guest(vol, io) => match self.control.attached(*vol).and_then(|id| self.node(id)) {
+            Act::Guest(vol, io) => match self.guests_node(*vol) {
                 Some(node) => self.guest(node, s.id, *vol, *io),
                 None => self.history.push(What::Skipped { step: s.id }),
             },
@@ -104,6 +106,20 @@ impl World {
             Act::Bless { base, image, kill_ms } => bless::bless(self, s.id, *base, *image, *kill_ms),
             Act::AbandonBless { base } => bless::abandon(self, s.id, *base),
         }
+    }
+
+    /// Where the volume's guest runs, once it does. A guest whose daemon died waits for the next one, as its device keeps what it asked
+    /// (`UBLK_F_USER_RECOVERY`); one whose machine died runs again when instd has attached its volume there, and one of a volume being made when it
+    /// is. `None`: the volume has no guest.
+    fn guests_node(&self, vol: Vol) -> Option<&Node> {
+        let running = || {
+            let (id, restarts) = self.control.running(vol)?;
+            self.node(id).filter(|n| n.back(COMES_BACK) && n.restarts() == restarts)
+        };
+        running().or_else(|| {
+            self.control.sweep(self, vol);
+            running()
+        })
     }
 
     fn guest(&self, node: &Node, step: StepId, vol: Vol, io: Io) {

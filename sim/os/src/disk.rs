@@ -16,6 +16,8 @@
 //!   sector as it is then, with every earlier write to it: a write that survives in a sector is never there without the ones before it.
 //! * A file's size changes also reach the disk in order, apart from its data: a size that survived without its data reads zeros, and data beyond the
 //!   size that survived is gone (delayed allocation, ext4 `delalloc`).
+//! * A cut inside a page keeps the page and zeros it behind the new end. That is data, and it may be on the disk while the shorter size is not
+//!   (ext4 `data=ordered` writes a file's data, then commits the transaction): the old length over zeros. GlideFS #502 was that.
 //! * A failed sync answers `EIO`, and the data it covered is no longer dirty: it stays readable and no later sync writes it (the PostgreSQL
 //!   "fsyncgate" reports). Its size change is still journaled. The error is the file's, not the caller's: every open file description that was open
 //!   when it happened is told once, at its next sync (Linux 6.12 `file_check_and_advance_wb_err`: "report wb error (if any) that was previously"
@@ -39,7 +41,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-const PAGE: u64 = 4096;
+pub(crate) const PAGE: u64 = 4096;
 const SECTOR: u64 = 512;
 
 /// A table keyed by numbers the machine chose: a device and an inode. A `BTreeMap` or a `HashMap` of them allocates by their values (where a node

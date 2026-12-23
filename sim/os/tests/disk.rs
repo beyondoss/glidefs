@@ -21,6 +21,7 @@ const STORIES: &[(&str, Story)] = &[
     ("name_needs_its_directory", name_needs_its_directory),
     ("rename_over", rename_over),
     ("size_without_data", size_without_data),
+    ("a_cut_inside_a_page", a_cut_inside_a_page),
     ("directory_order", directory_order),
     ("failed_sync", failed_sync),
     ("failed_sync_is_told_to_every_open_file", failed_sync_is_told_to_every_open_file),
@@ -36,6 +37,7 @@ const STORIES: &[(&str, Story)] = &[
     ("kill_between_writes", kill_between_writes),
     ("random_operations", random_operations),
     ("production_wal", production_wal),
+    ("production_wal_cut", production_wal_cut),
     ("story", story),
 ];
 
@@ -264,6 +266,29 @@ fn size_without_data() -> String {
         }
     });
     assert_eq!(seen, set(["empty", "holes", "whole", "zeros"]));
+    String::new()
+}
+
+/// A cut inside a page may leave the old size over the zeros it put behind the new end; one at a page's edge writes nothing.
+fn a_cut_inside_a_page() -> String {
+    let cut = |to: u64| {
+        over_disks(128, move |dir, disk| {
+            let f = durable(&dir.join("f"), &[7; 8192]);
+            f.set_len(to).expect("truncates");
+            disk.power_loss();
+            let got = read(&dir.join("f")).expect("a synced name");
+            assert!(got[..to as usize].iter().all(|b| *b == 7), "what was kept is whole");
+            match got.len() as u64 {
+                n if n == to => "cut",
+                8192 if got.iter().all(|b| *b == 7) => "old",
+                8192 if got[4096..].iter().all(|b| *b == 7) && to < 4096 => "zeros under the old size",
+                n => panic!("a size it never had, or a page that was given back: {n}"),
+            }
+        })
+    };
+    assert_eq!(cut(16), set(["cut", "old", "zeros under the old size"]));
+    assert_eq!(cut(4096), set(["cut", "old"]));
+    assert_eq!(cut(0), set(["cut", "old"]));
     String::new()
 }
 
@@ -725,6 +750,35 @@ fn production_wal() -> String {
         Wal::open(&path).expect("the dead writer's lock is free");
     }
     assert!(shorter > 0 && longer > 0, "unsynced records are sometimes lost ({shorter}) and sometimes kept ({longer})");
+    String::new()
+}
+
+/// A checkpoint empties the WAL and the power goes: the next boot reads the whole old log or an empty one, never a damaged one.
+fn production_wal_cut() -> String {
+    use glidefs::block::local_sync::LocalSync;
+    use glidefs::block::wal::{Wal, serialize_entry};
+    let seen = over_disks(200, |dir, disk| {
+        let path = dir.join("vol.wal");
+        let n = 1 + simos::random() % 200;
+        {
+            let wal = Wal::open(&path).expect("opens");
+            let door = LocalSync::new("vol", dir.join("vol.boot"));
+            sync_dir(dir);
+            let mut batch = Vec::new();
+            (0..n).for_each(|i| serialize_entry(&mut batch, i, i + 1));
+            wal.append_batch(&mut batch).expect("appends");
+            wal.append_marker(n + 1).expect("marks");
+            wal.sync(&door).expect("syncs");
+            wal.truncate().expect("empties");
+        }
+        disk.power_loss();
+        match Wal::replay(&path, 0).unwrap_or_else(|e| panic!("{n} records: {e}")).len() as u64 {
+            0 => "empty",
+            m if m == n => "whole",
+            m => panic!("{m} of {n} records"),
+        }
+    });
+    assert_eq!(seen, set(["empty", "whole"]));
     String::new()
 }
 

@@ -88,6 +88,25 @@ fn a_power_loss_keeps_what_was_flushed() {
     assert_eq!(answer(&h, 4).expect("a read").0, &written(2));
 }
 
+/// The checkpoint emptied the log, and the power went before the shorter log was synced: the volume opens, with every flushed write.
+#[test]
+fn a_power_loss_after_a_checkpoint_keeps_what_was_flushed() {
+    for seed in 0..12 {
+        let write = |n: u32| json!([1, {"Guest": [0, {"Write": {"page": n * 32, "pages": 1, "fua": false, "fill": "Own"}}]}]);
+        let mut steps = vec![create()];
+        steps.push(json!([10_000, {"Guest": [0, {"Write": {"page": 0, "pages": 1, "fua": false, "fill": "Own"}}]}]));
+        steps.extend((1..30).map(write));
+        steps.push(flush(10));
+        steps.extend((30..60).map(write));
+        steps.push(flush(10));
+        steps.push(json!([12_000, {"Control": [0, "Snapshot"]}]));
+        steps.push(chaos(13_000 + seed as u32 * 250, json!({"PowerLoss": {"node": 0, "down_ms": 1000}})));
+        steps.push(json!([40_000, {"Guest": [0, {"Read": {"page": 59 * 32, "pages": 1}}]}]));
+        let (h, _) = history("cut-after-checkpoint", seed, &steps);
+        assert_eq!(answer(&h, 66).expect("a read").0, &json!({"Pages": [{"Written": 62}]}), "seed {seed}");
+    }
+}
+
 #[test]
 fn a_lost_disk_takes_the_volume_with_it() {
     let h = crash_after_flush("LoseDisk");

@@ -100,9 +100,10 @@ enum Shape {
     PromoteAndPurge,
     Parts,
     NarrowUpload,
+    CutAfterCheckpoint,
 }
 
-const SHAPES: [Shape; 15] = [
+const SHAPES: [Shape; 16] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -118,6 +119,7 @@ const SHAPES: [Shape; 15] = [
     Shape::PromoteAndPurge,
     Shape::Parts,
     Shape::NarrowUpload,
+    Shape::CutAfterCheckpoint,
 ];
 
 /// What one story switches on.
@@ -787,6 +789,31 @@ impl Gen {
                 self.after(vol);
                 self.read_back(vol, &[(0, pages)]);
             }
+            // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
+            // log. More blocks than one sector of the log has records for (14), and a flush among them, so that the
+            // records behind it say what a completed sync covered: a torn cut shows. Early flushes would leave nothing to checkpoint.
+            Shape::CutAfterCheckpoint => {
+                if self.setup.flush_blocks.is_some() {
+                    return;
+                }
+                let blocks = 20 + self.below(60);
+                for n in 0..blocks {
+                    self.put(vol, n * BLOCK_PAGES, 1);
+                    if n == blocks / 2 {
+                        self.emit(Act::Guest(vol, Io::Flush));
+                    }
+                }
+                self.emit(Act::Guest(vol, Io::Flush));
+                let fault = self.fault(Kind::PowerLoss, node);
+                // Past the last flush, whose sync would make the shorter log durable.
+                self.now += 1_500;
+                self.call(vol, Control::Snapshot);
+                let at = self.now + 300 + self.below(4_000);
+                self.at(at, Act::Chaos(fault));
+                self.now = at + 3_500;
+                let ranges: Vec<_> = (0..blocks).step_by(7).map(|n| (n * BLOCK_PAGES, 1)).collect();
+                self.read_back(vol, &ranges);
+            }
         }
     }
 }
@@ -833,9 +860,13 @@ pub fn plan(seed: u64) -> Plan {
     let mut g = Gen { rng, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
     g.call(0, Control::Create { on: 0 });
     g.settle_calls();
-    // Picked per beat like the other shapes, it came up in one story of a hundred, too few to find the bug it is for.
-    if setup.flush_blocks.is_none() && g.chance(33) {
-        g.shape(Shape::NarrowUpload);
+    // Picked per beat like the other shapes, these came up in one story of a hundred, too few to find the bugs they are for.
+    if setup.flush_blocks.is_none() {
+        match g.below(3) {
+            0 => g.shape(Shape::NarrowUpload),
+            1 => g.shape(Shape::CutAfterCheckpoint),
+            _ => {}
+        }
     }
     while g.steps.len() < len {
         // Nothing is drawn for this in a story that blesses nothing.

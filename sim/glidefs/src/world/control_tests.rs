@@ -87,7 +87,7 @@ fn refused(calls: &Calls, request: Request, code: &str) -> bool {
 
 /// A second caller that knows what `of` knows, to do to GlideFS what `of` has not heard about.
 fn rival(of: &Control) -> Control {
-    Control { state: Mutex::new(of.state().clone()), flying: Mutex::default(), lose: Mutex::default() }
+    Control { state: Mutex::new(of.state().clone()), rows: Mutex::default(), flying: Mutex::default(), lose: Mutex::default() }
 }
 
 fn lose(control: &Control, requests: &[Request]) {

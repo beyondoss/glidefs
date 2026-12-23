@@ -398,9 +398,13 @@ impl Wal {
     /// block, and a freed block is not written again until the cut is committed (ext4 and XFS), so a power loss leaves the whole old log or the new one.
     fn reset_locked(&self) -> io::Result<()> {
         self.marker_below.store(0, std::sync::atomic::Ordering::Release);
+        let keeps_header = cfg!(feature = "mut_wal_reset_keeps_the_header");
         // SAFETY: `fd` is a valid open descriptor; appends are excluded by the caller's write guard.
-        if unsafe { libc::ftruncate(self.fd(), 0) } != 0 {
+        if unsafe { libc::ftruncate(self.fd(), if keeps_header { WAL_HEADER_BYTES as libc::off_t } else { 0 }) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        if keeps_header {
+            return Ok(());
         }
         self.headless.store(true, std::sync::atomic::Ordering::Release);
         self.write_all_at_once(&WAL_HEADER)?;

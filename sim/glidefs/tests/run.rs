@@ -66,10 +66,7 @@ fn a_wrong_rule_is_saved_replayed_and_shrunk() {
     let small: serde_json::Value = serde_json::from_str(&small).expect("JSON");
     let steps = small["plan"]["steps"].as_array().expect("steps");
     assert_eq!(steps.len(), 2, "create and one write: {small}");
-    // The write keeps a gap: without one its lane beats the create's and there is nothing to write to.
-    // It is as long as creating the volume takes across the network.
     assert_eq!(steps[0]["gap_ms"], 0, "{small}");
-    assert!(steps[1]["gap_ms"].as_u64() > Some(0), "{small}");
     assert_eq!(steps[1]["act"]["Guest"][1]["Write"]["pages"], 1, "{small}");
     run(&dir, Some("rule"), &["replay", "failures/selftest-wrote-1.min.json"], 1);
     let gone = run(&dir, None, &["shrink", file], 2);

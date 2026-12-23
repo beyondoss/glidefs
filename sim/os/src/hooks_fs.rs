@@ -7,7 +7,7 @@
 //! These are the file symbols the binary imports (`nm -D`). `rustix` is built with `use-libc` so that `tempfile`'s renames and `fs4`'s locks are
 //! among them and not raw syscalls.
 #![allow(clippy::missing_safety_doc)]
-use crate::disk::{At, Change, DirChange, Numbered, state};
+use crate::disk::{At, Change, DirChange, Numbered, PAGE, state};
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
@@ -627,9 +627,14 @@ fn truncate_fd(fd: c_int, len: off_t) -> c_int {
     let call = || sys(libc::SYS_ftruncate, [i64::from(fd), len, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
         c.preempt(Event::Data, len as u64);
+        let old = real_fstat(fd).st_size as u64;
         let r = call();
         if r == 0 {
-            state().file_change(at, Change::Resize(len as u64));
+            let (len, page_end) = (len as u64, (len as u64).next_multiple_of(PAGE));
+            if len < old && len < page_end {
+                state().file_change(at, Change::Zero { off: len, len: page_end - len, grow: false });
+            }
+            state().file_change(at, Change::Resize(len));
         }
         r
     });

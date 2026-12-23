@@ -57,6 +57,8 @@ const SNAPSHOT: Duration = Duration::from_secs(900);
 /// How often the sweep comes, and how often a settle waits for it.
 const SWEEP: Duration = Duration::from_secs(30);
 const SWEEPS: u32 = 4;
+/// Steps of the caller's own while the story runs are numbered from here: past any plan's.
+const OWN_STEPS: StepId = 1 << 20;
 
 /// The size of a new volume.
 const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
@@ -64,6 +66,8 @@ const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
 pub struct Control {
     /// Locked only to read or write it: never around a call.
     state: Mutex<State>,
+    /// One act of a volume at a time, as instd has one actor for each: held around its calls.
+    rows: Mutex<BTreeMap<Vol, Arc<Mutex<()>>>>,
     /// The deliveries on their way beside the caller's own requests.
     flying: Mutex<Vec<JoinHandle<()>>>,
     /// Requests whose next reply is lost after the node has handled them.
@@ -85,6 +89,9 @@ struct State {
     refused: BTreeMap<Vol, String>,
     /// The requests sent about each volume that the network can still deliver, oldest first, and no more than [`REMEMBERED`].
     sent: BTreeMap<Vol, Vec<Sent>>,
+    /// When instd last looked after each volume on its own, and how often the machine had restarted.
+    swept: BTreeMap<Vol, (Duration, u32)>,
+    sweeps: u32,
     /// How many more requests about a volume leave before the one the network keeps.
     holding: BTreeMap<Vol, u8>,
     /// What the network delivers as the next request about the volume leaves.
@@ -342,6 +349,7 @@ impl Control {
     pub fn new() -> Control {
         Control {
             state: Mutex::default(),
+            rows: Mutex::default(),
             flying: Mutex::default(),
             #[cfg(test)]
             lose: Mutex::default(),
@@ -415,12 +423,20 @@ impl Control {
 
     pub fn step(&self, world: &World, step: &plan::Step, vol: Vol, op: plan::Control) {
         let mut run = Run { world, step: step.id, vol, op, calls: 0 };
+        let row = self.row(vol);
+        let _mine = row.lock().expect("no thread dies in an act");
         // The network's and the caller's own end: nothing of instd's sweep comes first.
         match op {
             plan::Control::Hold { nth } => return drop(self.state().holding.insert(vol, nth)),
             plan::Control::Deliver { back, with_next } => return self.deliver(&mut run, back, with_next),
             plan::Control::GiveUp => return self.give_up(&mut run),
             _ => {}
+        }
+        // An order for a machine that is off waits on the message bus until its instd is back.
+        if let plan::Control::Create { on } | plan::Control::Fork { on, .. } | plan::Control::Attach { on } | plan::Control::Takeover { to: on, .. } = op
+            && let Some(node) = world.node(on)
+        {
+            node.back(super::COMES_BACK);
         }
         let mut v = self.volume(vol);
         self.resume(&mut run, &mut v);
@@ -430,6 +446,39 @@ impl Control {
         if run.calls == 0 {
             world.history.push(What::Skipped { step: step.id });
         }
+    }
+
+    fn row(&self, vol: Vol) -> Arc<Mutex<()>> {
+        Arc::clone(self.rows.lock().expect("no thread dies holding it").entry(vol).or_default())
+    }
+
+    /// Once the act under way of the volume has ended: what instd does for one that is not served, without being asked ([`Self::resume`]). At once
+    /// after a restart of the machine, and then as often as its sweep.
+    pub fn sweep(&self, world: &World, vol: Vol) {
+        let row = self.row(vol);
+        let _mine = row.lock().expect("no thread dies in an act");
+        let mut v = self.volume(vol);
+        let home = if let Life::Attached { on, restarts } = v.life {
+            if world.node(on).is_none_or(|n| n.restarts() == restarts) {
+                return;
+            }
+            on
+        } else {
+            v.home
+        };
+        let (now, restarts) = (simos::now(), world.node(home).map_or(0, |n| n.restarts()));
+        let step = {
+            let mut state = self.state();
+            if state.swept.get(&vol).is_some_and(|&(at, seen)| seen == restarts && now < at + SWEEP) {
+                return;
+            }
+            state.swept.insert(vol, (now, restarts));
+            state.sweeps += 1;
+            OWN_STEPS + state.sweeps
+        };
+        let mut run = Run { world, step, vol, op: plan::Control::Drain, calls: 0 };
+        self.resume(&mut run, &mut v);
+        self.save(vol, &v);
     }
 
     /// instd dies for good, or the volume's row goes: every unfinished thing stays as it is.
