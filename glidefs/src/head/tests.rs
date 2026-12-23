@@ -522,7 +522,7 @@ async fn a_pack_named_under_an_older_token_is_slot_lost_not_a_refusal_for_good()
     let h = created(&r, "vol", 10).await;
     let (head, _) = h.current().await;
     let keys = vec![PackKey { vol: head.vol, inc: head.inc, tok: 9, seq: 1 }];
-    let Err(Error::SlotLost(read)) = h.commit(Commit { manifest: b("m1"), held: 10, cut: false, keys }).await else { panic!("slot lost") };
+    let Err(Error::SlotLost(read)) = h.commit(Commit { manifest: b("m1"), held: 10, cut: false, keys, ahead_of_disk: false }).await else { panic!("slot lost") };
     assert_eq!(read.body.manifest, b("m0"), "rebuild from the head as it stands");
     h.commit(commit("m1", 10)).await.unwrap();
 }
