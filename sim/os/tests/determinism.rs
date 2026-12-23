@@ -3,6 +3,7 @@
 //! a run that must not go on must end with the verdict that says why; and each schedule must find the order bugs it is there to find.
 use simos::{Config, Disk, Proc, Schedule};
 use std::cell::UnsafeCell;
+use std::fs::File;
 use std::io::{ErrorKind, IoSlice, IoSliceMut, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -35,7 +36,7 @@ const SCENARIOS: &[Scenario] = scenarios![
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
     detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
     machine_facts: false,
-    tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true, tcp_rebind: false,
+    tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true, tcp_rebind: false, tcp_abort: false, kill_closes_files: false,
     unix_echo: true, unix_names: false,
     process_table: false, process_ends: false, own_roots: false, proc_self_fd: false,
     c_condvar: true, c_timedwait: false, rocks: false,
@@ -1439,6 +1440,45 @@ fn tcp_large() -> String {
 fn tcp_refused() -> String {
     node(2, || async { assert_eq!(TcpStream::connect(local()).await.unwrap_err().kind(), ErrorKind::ConnectionRefused) }).join();
     "refused".into()
+}
+
+fn tcp_abort() -> String {
+    node(1, || async {
+        let listener = TcpListener::bind(local()).await.unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        // Or the reset may find the other end still connecting.
+        s.read_exact(&mut [0; 1]).await.unwrap();
+        #[allow(deprecated)]
+        s.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(s);
+        std::future::pending::<()>().await;
+    });
+    let client = node(2, || async {
+        let mut s = dial().await;
+        s.write_all(&[1]).await.unwrap();
+        s.read(&mut [0; 1]).await.map_err(|e| e.kind())
+    });
+    let got: Result<usize, ErrorKind> = client.join();
+    assert_eq!(got, Err(ErrorKind::ConnectionReset), "a close that does not linger resets");
+    format!("{got:?}")
+}
+
+/// A killed process's files are closed: a lock it held is free.
+fn kill_closes_files() -> String {
+    let path = std::env::temp_dir().join(format!("simos-killed-{}", std::process::id()));
+    let held = File::create(&path).unwrap();
+    let theirs = path.clone();
+    simos::spawn_in(Proc(1), move || {
+        let file = File::create(theirs).unwrap();
+        file.try_lock().unwrap();
+        std::thread::sleep(Duration::from_secs(3600));
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(held.try_lock().is_err(), "the lock is the other process's");
+    simos::kill(Proc(1));
+    held.try_lock().expect("a dead process holds no lock");
+    std::fs::remove_file(path).unwrap();
+    "freed".into()
 }
 
 /// The server dies at a random moment of a transfer, having read what it was sent or not: the client learns it, by end of file or reset.

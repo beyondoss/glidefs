@@ -12,7 +12,7 @@ use crate::hooks_net;
 use crate::paths::{self, How, seen_or};
 use crate::pids;
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
+use crate::sched::{Proc, Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -391,6 +391,9 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         fd
     });
     let r = r.unwrap_or_else(open);
+    if r >= 0 {
+        enter(|c| opened().insert(r as c_int, c.proc()));
+    }
     door(|say| say(format_args!("open {name:?} {flags:#o} = {r}")));
     errno_result(r) as c_int
 }
@@ -425,9 +428,35 @@ fn next(name: &CStr) -> *mut c_void {
     p
 }
 
+/// The descriptors each process opened by name, and their copies. Only the baton's holder looks.
+static OPENED: std::sync::Mutex<std::collections::BTreeMap<c_int, Proc>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn opened() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<c_int, Proc>> {
+    OPENED.lock().expect("the open files are whole")
+}
+
 fn forget(fd: c_int) {
     hooks_net::close(fd);
-    enter(|c| state().close(fd, c.proc()));
+    enter(|c| {
+        opened().remove(&fd);
+        state().close(fd, c.proc())
+    });
+}
+
+/// `proc` died: the kernel closes its files, and their `flock`s go with them.
+pub(crate) fn release(proc: Proc) {
+    enter(|_| {
+        opened().retain(|&fd, owner| {
+            if *owner != proc {
+                return true;
+            }
+            state().close(fd, proc);
+            // Unlocked first: a mapping of the file would keep the lock past the close.
+            sys(libc::SYS_flock, [i64::from(fd), i64::from(libc::LOCK_UN), 0, 0, 0, 0]);
+            sys(libc::SYS_close, [i64::from(fd), 0, 0, 0, 0, 0]);
+            false
+        });
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -457,7 +486,10 @@ fn duplicated(old: c_int, new: i64) -> i64 {
     hooks_net::refuse_socket(old, "dup");
     hooks_net::refuse_socket(new as c_int, "dup");
     if new >= 0 {
-        enter(|c| state().duplicate(old, new as c_int, c.proc()));
+        enter(|c| {
+            opened().insert(new as c_int, c.proc());
+            state().duplicate(old, new as c_int, c.proc())
+        });
     }
     new
 }

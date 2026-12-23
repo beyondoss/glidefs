@@ -78,6 +78,7 @@ pub fn kill(proc: Proc) {
     disk::release(proc);
     proc::died(proc);
     hooks_net::release(proc);
+    hooks_fs::release(proc);
     sched::enter(|c| pids::ended(c, proc));
     sched::kill(proc);
 }

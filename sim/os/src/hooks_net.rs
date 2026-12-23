@@ -46,6 +46,8 @@ struct Sock {
     file: Option<(u64, u64)>,
     /// When the last thing it sent arrives: nothing sent after may arrive before.
     sent: u64,
+    /// `SO_LINGER` of no time: its close resets the connection.
+    abort: bool,
     role: Role,
 }
 
@@ -150,7 +152,7 @@ impl Net {
     }
 
     fn add(&mut self, proc: Proc, local: Addr, role: Role) -> usize {
-        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, role });
+        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, abort: false, role });
         self.socks.len() - 1
     }
 
@@ -292,7 +294,7 @@ impl Net {
             let i = self.fds.binary_search_by_key(&fd, |e| e.0).expect("an open socket is listed");
             self.fds.remove(i);
         }
-        let unix = self.is_unix(id);
+        let (unix, reset) = (self.is_unix(id), reset || self.socks[id].abort);
         match std::mem::replace(&mut self.socks[id].role, Role::Closed) {
             Role::Listener { queue, .. } => queue.into_iter().for_each(|q| self.close(c, q, true)),
             Role::Stream(Stream { peer: Some(peer), rx, arrived, write_shut, .. }) => {
@@ -831,9 +833,17 @@ unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mu
 /// The options accepted change nothing here: there is no Nagle delay, no `TIME_WAIT`, and no silent peer to probe.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: socklen_t) -> c_int {
-    let r = on_socket(fd, |_, _, _| {
+    let r = on_socket(fd, |net, _, id| {
         match (level, name) {
             (libc::SOL_SOCKET, libc::SO_REUSEADDR | libc::SO_KEEPALIVE) => {}
+            (libc::SOL_SOCKET, libc::SO_LINGER) if len as usize >= size_of::<libc::linger>() => {
+                // SAFETY: the caller's `linger`, as libc's contract.
+                let linger = unsafe { std::ptr::read_unaligned(value.cast::<libc::linger>()) };
+                if linger.l_onoff != 0 && linger.l_linger != 0 {
+                    unsimulated(format_args!("a close that lingers"));
+                }
+                net.socks[id].abort = linger.l_onoff != 0;
+            }
             (libc::IPPROTO_TCP, libc::TCP_NODELAY | libc::TCP_KEEPIDLE | libc::TCP_KEEPINTVL | libc::TCP_KEEPCNT | libc::TCP_USER_TIMEOUT) => {}
             _ => unsimulated(format_args!("setsockopt {level} {name} of a socket")),
         }
