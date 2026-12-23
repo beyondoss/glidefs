@@ -18,6 +18,7 @@ pub mod cut_plan;
 pub mod snapshot_delete;
 pub mod cut_publish;
 pub mod detach_handoff;
+pub mod local_debt;
 pub mod device_map_kernel;
 pub mod nbd_queue;
 pub mod device_teardown;

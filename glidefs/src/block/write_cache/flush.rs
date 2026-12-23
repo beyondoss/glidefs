@@ -663,6 +663,14 @@ impl WriteCache<Active> {
         }
     }
 
+    /// Remove the directory's attach id (`{name}.attach`), once its mark is cleared. A file already gone is done.
+    pub(crate) fn forget_attach_id(&self, _gone: glidefs_kernels::local_debt::IdGone) -> std::io::Result<()> {
+        match std::fs::remove_file(self.inner.config.attach_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Test fixture: create the volume's head blank and Live at this cache's held token, and hold it (what a router's first attach of a new
     /// volume does). Idempotent: a head that exists is attached instead.
     #[cfg(any(test, feature = "test-utils"))]
