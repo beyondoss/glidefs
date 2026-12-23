@@ -2012,8 +2012,9 @@ impl ExportRouter {
     }
 
     /// What a damaged file does to the open of `name` (`local_record::damaged_open`): `Ok` when the directory was removed and the open is tried
-    /// again, `e` for anything that is not a damaged file of this export, `cache_lost` when the head holds a writer mark.
-    fn drop_damaged(&self, name: &str, e: RouterError, stored: Option<&crate::head::Read>, passive: bool, dropped: bool) -> Result<(), RouterError> {
+    /// again, `e` for anything that is not a damaged file of this export or an open with no token to write under, `cache_lost` when the head
+    /// holds a writer mark.
+    fn drop_damaged(&self, name: &str, e: RouterError, stored: Option<&crate::head::Read>, config: &WriteCacheConfig, passive: bool, brought: bool, dropped: bool) -> Result<(), RouterError> {
         let RouterError::Cache(CacheError::LocalDamaged { path, .. }) = &e else { return Err(e) };
         let ours = path.file_name().and_then(|f| f.to_str()).and_then(|f| glidefs_kernels::local_files::own_file(name, f)).is_some();
         let Some(read) = stored else { return Err(e) };
@@ -2021,10 +2022,17 @@ impl ExportRouter {
             return Err(e);
         }
         let head = read.head();
-        match glidefs_kernels::local_record::damaged_open(head.mark, passive) {
-            glidefs_kernels::local_record::Damaged::Discard => {
+        let reads = match crate::block::local_record::read(&config.token_path(), Some(16), "the held token") {
+            Ok(token) => token.is_some(),
+            Err(CacheError::LocalDamaged { .. }) => false,
+            Err(e) => return Err(e.into()),
+        };
+        match glidefs_kernels::local_record::damaged_open(head.mark, passive, reads, brought, head.tok) {
+            glidefs_kernels::local_record::Damaged::Discard { keep_grant } => {
                 error!(export = %name, error = %e, "a damaged directory of a volume with no writer mark is dropped: the store has every write");
-                self.remove_local_files(name)
+                let kept = keep_grant.then(|| config.token_path());
+                self.remove_local_data(name, kept.as_deref())?.finish()?;
+                Ok(())
             }
             glidefs_kernels::local_record::Damaged::Lost if head.mark == 0 => Err(e),
             glidefs_kernels::local_record::Damaged::Lost => {
@@ -3884,7 +3892,8 @@ impl ExportRouter {
                 match self.open_kept(&name, &cache_config, stored.as_ref(), passive).await {
                     Ok(opened) => break opened,
                     Err(e) => {
-                        self.drop_damaged(&name, e, stored.as_ref(), passive, dropped)?;
+                        // A `PUT` carries its own token (`who`); a restart writes under the one the directory holds or not at all.
+                        self.drop_damaged(&name, e, stored.as_ref(), &cache_config, passive, who.is_some(), dropped)?;
                         dropped = true;
                     }
                 }
@@ -7354,7 +7363,7 @@ impl ExportRouter {
     /// an error naming it, so a purge is not reported while a deleted volume's cache or WAL remains for the next create of the name to replay.
     /// Idempotent: a retry removes what is left.
     fn remove_local_files(&self, name: &str) -> Result<(), RouterError> {
-        self.remove_local_data(name)?.finish()?;
+        self.remove_local_data(name, None)?.finish()?;
         Ok(())
     }
 
@@ -7373,7 +7382,7 @@ impl ExportRouter {
     /// An absent map entry does not imply the previous cache is gone.
     /// Before unlinking anything exclude other processes, other routers,
     /// and held references from a teardown that has timed out.
-    fn remove_local_data(&self, name: &str) -> Result<WalPurge, RouterError> {
+    fn remove_local_data(&self, name: &str, keep: Option<&std::path::Path>) -> Result<WalPurge, RouterError> {
         let guard = self.lock_local(name)?;
         let mut failed = 0u64;
         let mut first: Option<std::io::Error> = None;
@@ -7408,7 +7417,7 @@ impl ExportRouter {
         let boot_record = format!("{name}.boot");
         let mut owned: Vec<_> = candidates.iter().filter_map(|f| glidefs_kernels::local_files::own_file(name, f)).filter(|own| !own.is_wal_lock()).collect();
         owned.sort_by_key(|own| own.file_name() == boot_record);
-        for own in owned {
+        for own in owned.into_iter().filter(|own| keep.and_then(|k| k.file_name()) != Some(own.file_name().as_ref())) {
             if own.file_name() == boot_record && failed > 0 {
                 break;
             }
@@ -7831,7 +7840,7 @@ impl ExportRouter {
     /// the name goes live under it and no other teardown or purge runs on it, and only once the head has accepted the purge
     /// (`purge_plan::Accepted`), so a refused purge has discarded nothing.
     async fn purge_swept(&self, name: &str, pool: &str, cs: &ContentStore, _sweep: &glidefs_kernels::detach_handoff::SweepHeld, _accepted: glidefs_kernels::purge_plan::Accepted, run: PurgeRun) -> Result<(), RouterError> {
-        let guard = self.remove_local_data(name)?;
+        let guard = self.remove_local_data(name, None)?;
         // The files a boot withheld are gone: nothing of it is retried.
         self.withheld.remove(name);
         self.finish_purge(name, pool, cs, run).await?;

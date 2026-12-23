@@ -1117,7 +1117,7 @@ Every small file GlideFS writes for itself carries a CRC32C and is checked befor
 
 | damaged file | what happens | way out |
 |---|---|---|
-| `.wal` (header, or a record of a whole WAL), `.meta`, `.token`, `.rotation`, `.attach`, `.boot` | The head's writer mark decides (`damaged_open`). No mark and no predecessor: the store holds every write, the export's local files are removed and it is read from the store. Otherwise nothing is touched and the answer is `409 cache_lost:` | `POST /api/exports/{name}/rollback` with the `mark` and `since` the answer names, then attach |
+| `.wal` (header, or a record of a whole WAL), `.meta`, `.token`, `.rotation`, `.attach`, `.boot` | The head's writer mark decides (`damaged_open`). No mark and no predecessor: the store holds every write, the export's local files are removed, all but the held token (the node's grant, not data), and it is read from the store. A restart over a damaged or absent `.token` under a fenced head has no token to write under: nothing is removed and the volume is withheld until a `PUT`, which brings one. Under a mark nothing is touched and the answer is `409 cache_lost:` | No mark: the next `PUT`. Mark: `POST /api/exports/{name}/rollback` with the `mark` and `since` the answer names, then attach |
 | `.pool` | The volume is withheld | An attach names the pool and writes it again |
 | `.node-holder` | The volume is withheld; the node does not guess who it is | An attach names the holder and writes it again |
 | `ublk_devices.json`, `nbd_devices.json` | The boot fails: the set of exports it names is unknown. The file stays | Move it aside, start, attach each volume again |
