@@ -321,7 +321,9 @@ fork's head being `Creating` marks the hold going-live, and then every route of 
 
 An export's `flush_lock` is held across its uploads, snapshot and manifest writes, and an attach takes it (the new head handle must not swap under a commit, and two attaches must not interleave their token writes). So no request the daemon makes is waited for by a fixed long timeout. `block::bounded_store::BoundedStore` wraps the daemon's data store and the S3 head reads; `glidefs_kernels::request_bound` (Verus) decides how long a try is waited for:
 
-`min(300 s, (10 s + 1 s per started MiB) << level)`
+`bound(load) = min(300 s, (10 s + 1 s per started MiB) << level)`
+
+Requests in flight together share the link, so `load` is the bytes of all of them, not of the one that waits: 16 parts of 8 MiB on a 37 Mbit/s uplink are all answered after 29 s and none sooner. A try is given up at the first of `bound(the largest load since it was sent)` and, counted from when a request last left the link, `bound(the load now)`. The second keeps a lost reply short: it is given up one lone bound after the rest of its flush is done.
 
 | Request | Given up | Then |
 |---|---|---|
@@ -329,7 +331,7 @@ An export's `flush_lock` is held across its uploads, snapshot and manifest write
 | GET, HEAD, delimited LIST (data store and S3 heads) | after one bound | sent again here, waiting longer, until 300 s have been spent |
 | Head write (S3), every DynamoDB request | 10 s (`metastore::HEAD_WRITE_TIMEOUT`) | ambiguous: the caller re-reads |
 
-A try given up raises the store's `level`; it comes down when a request at least as large as the one that raised it is answered, to the level that answer needed. At level 0 an 8 MiB part (the largest request) is given up after 18 s, inside instd's 30 s attach wait. A request carries at least about 0.5 MiB/s at level 0; a slower link loses tries until the level fits it, down to 8 MiB in 300 s (the store client's own limit, as before). Given-up tries are counted (`glidefs_store_requests_given_up_total`) and logged.
+A try given up raises the store's `level`; it comes down when a request is answered at a rate that would carry the load that raised it in time, so a small or lone success takes nothing back. At level 0 an 8 MiB part (the largest request) alone on the link is given up after 18 s, inside instd's 30 s attach wait. While others are in flight, a link that stops answering altogether is waited for by its load: up to 138 s for 16 parts, 300 s at most. A link that carries 1 MiB/s in all loses no try at level 0, however many share it; a slower one loses tries until the level fits it, down to the load in 300 s (the store client's own limit). Given-up tries are counted (`glidefs_store_requests_given_up_total`) and logged.
 
 ### Circuit Breaker (S3 Resilience)
 
