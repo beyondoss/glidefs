@@ -470,12 +470,23 @@ pub proof fn lemma_a_node_that_lost_its_own_cache_is_not_replaced(me: u128, head
 {
 }
 
+/// Safety: whenever the head names another node than this one, a restart that does not own the mark is a replaced node's.
+pub proof fn thm_a_volume_another_node_holds_is_a_replacement(head_holder: u128, me: u128, head_tok: u128, held: u128)
+    requires
+        head_holder != me,
+    ensures
+        replaced_spec(head_holder, Some(me), head_tok, held),
+{
+}
+
 /// [`superseded`] where the answer does not turn on who this node is (`None`: it does). Its identity record may be damaged, and then only an
 /// open that needs it is refused: a cache that holds its own mark is never superseded, and a head above the held token supersedes without it.
 /// `mut_holder_always_read`: every judgement waits on the record.
 pub fn superseded_whoever(head: Head, inc: Option<u128>, local: Local, held: u128) -> (r: Option<bool>)
     ensures
         r is Some ==> forall|me: Option<u128>| r->Some_0 == #[trigger] superseded_spec(head, inc, local, me, held),
+        // It does not answer only where two identities disagree.
+        r is None ==> exists|me: Option<u128>| superseded_spec(head, inc, local, None, held) != #[trigger] superseded_spec(head, inc, local, me, held),
 {
     if cfg!(feature = "mut_holder_always_read") {
         return None;
@@ -484,7 +495,12 @@ pub fn superseded_whoever(head: Head, inc: Option<u128>, local: Local, held: u12
     // Any identity but the head's holder: the most a known identity could add.
     let other: u128 = if head.holder == 0 { 1 } else { 0 };
     let another = superseded(head, inc, local, Some(other), held);
-    if unknown == another { Some(unknown) } else { None }
+    if unknown == another {
+        Some(unknown)
+    } else {
+        assert(superseded_spec(head, inc, local, None, held) != superseded_spec(head, inc, local, Some(other), held));
+        None
+    }
 }
 
 /// Whether a purge has the volume a resident writer holds: its head is claimed (`Purging`, which admits no write and is never left), or the head
@@ -508,6 +524,14 @@ pub fn purged(life: Option<hk::Life>, held_head: bool) -> (b: bool)
         Some(l) => matches!(l, hk::Life::Purging),
         None => held_head,
     }
+}
+
+/// Safety: a claimed head, and a head gone from under its writer, both release it.
+pub proof fn thm_a_claimed_or_removed_head_is_purged(held_head: bool)
+    ensures
+        purged_spec(Some(hk::Life::Purging), held_head),
+        purged_spec(None, true),
+{
 }
 
 /// What `purged` rests on: a claimed head refuses every write of every writer.
