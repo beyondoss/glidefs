@@ -1023,6 +1023,8 @@ pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
     let written = match n {
         // SAFETY: the caller's arguments, unchanged.
         libc::SYS_statx => return Some(unsafe { statx(a[0] as c_int, a[1] as *const c_char, a[2] as c_int, a[3] as c_uint, a[4] as *mut libc::statx) }),
+        // SAFETY: the caller's arguments, unchanged.
+        libc::SYS_fcntl => return Some(unsafe { fcntl(a[0] as c_int, a[1] as c_int, a[2]) }),
         libc::SYS_renameat2 => return Some(rename_at(a[0] as c_int, a[1] as *const c_char, a[2] as c_int, a[3] as *const c_char, a[4] as c_uint)),
         libc::SYS_copy_file_range | libc::SYS_splice => a[2],
         libc::SYS_sendfile => a[0],

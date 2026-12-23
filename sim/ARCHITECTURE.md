@@ -41,7 +41,7 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
   who is next. Tokio runs its normal multi-threaded runtime on top.
 * **Time** is virtual: it creeps at each hooked call and jumps to the next deadline when every thread sleeps. Hours of leases and backoff cost milliseconds.
 * **Processes.** `exec` gives a `Proc` a program: its machine's `/proc` lists it, and `pidfd_open` names it, until it is killed or its last thread
-  returns. `poll` answers only "has this pidfd's process ended".
+  returns. `poll` answers only "has this pidfd's process ended". A machine holds no programs: `posix_spawnp` answers that the file is not there.
 * **Locks of C and C++** (`hooks_sync.rs`: the pthread calls RocksDB and libstdc++ make; other waits are refused by name). A mutex or reader-writer
   lock stays glibc's and a simulated thread only tries it, sleeping in the scheduler between tries; a condition variable is the scheduler's alone.
   libstdc++ is a shared library: the linker exports the hooks to it, so its calls land on them too.
@@ -54,14 +54,14 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
   by name. Cutting or slowing a link is the world's job, not this layer's.
 * **A `Proc`** is what a crash kills together, with its own wall-clock skew. `kill` never schedules its threads again: no destructor runs, like `SIGKILL`.
 * **A root per node** (`paths.rs`). `set_root` gives a node a directory of its own, so daemons with fixed absolute paths do not collide. Paths resolve
-  under it as under `chroot`, in our code: the kernel is asked about `/proc/self/fd/<root>/<resolved>`. `/proc`, `/sys` and `/dev` stay the
-  simulation's, and a call with a path that no hook resolves ends a rooted node's run. `reboot` keeps the files; nothing is a tmpfs.
+  under it as under `chroot`, in our code: the kernel is asked about `/proc/self/fd/<root>/<resolved>`. `/sys` is under it too (a daemon's
+  cgroups are its node's files); `/proc` and `/dev` stay the simulation's. A rooted node has no file to watch (`inotify_add_watch` fails), and a call with a path that no hook resolves ends a rooted node's run. `reboot` keeps the files; nothing is a tmpfs.
 * **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded
   subset of the unsynced ones (torn at 512 bytes, in order within a sector), and a directory entry only if its directory was synced or the seed says it survived.
 
 **What a run may learn from the machine is simulated, constant or refused.** A leak here shows as two plays of one seed that differ, and only when the
 machine differs between them: the kernel's process number goes into a lockfile, so stories differed when the numbers gained a digit. So: a process
-number is its `Proc`'s; processors and memory are a fixed machine's (`/proc/meminfo` too); `/sys` is not there, and of `/proc` only what the simulation knows; file times are the run's first moment and
+number is its `Proc`'s; processors and memory are a fixed machine's (`/proc/meminfo` too); `/sys` is not there (a rooted node has its own), and of `/proc` only what the simulation knows; file times are the run's first moment and
 inode numbers count from 1 in the order seen (and a file the run makes is numbered anew, though the filesystem may hand it a deleted one's); free space is a disk's (all or none), and a full real filesystem ends the run; a story works in its own
 directory, which `getcwd` calls `.`, with an environment of its own and one malloc arena. Devices are not there either, and a real path cannot be
 asked for (`realpath`, `readlink`).

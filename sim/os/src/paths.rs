@@ -1,8 +1,8 @@
 //! Where a simulated thread's paths lead.
 //!
 //! A node may have a root directory, as `chroot(2)` gives a process ([`crate::set_root`]): every path its threads name resolves under it, `..` does
-//! not climb out, an absolute symlink is followed inside, its working directory is that root, and a path handed back is the node's. `/proc`, `/sys`
-//! and `/dev` are not under it: they stay the simulation's. The kernel is asked about `/proc/self/fd/<root>/<resolved>`, so each hook does with a
+//! not climb out, an absolute symlink is followed inside, its working directory is that root, and a path handed back is the node's. `/sys` is under
+//! it too: what a daemon reads and writes there (cgroups) is its node's files. `/proc` and `/dev` are not: they stay the simulation's. The kernel is asked about `/proc/self/fd/<root>/<resolved>`, so each hook does with a
 //! rooted path what it does with any other.
 //!
 //! These resolve: `stat`, `lstat`, `fstatat` (and `64`), `statx`, `open`, `openat` (and `64`), `fopen`, `opendir`, `statvfs`, `access`, `chmod`,
@@ -210,7 +210,7 @@ pub(crate) unsafe fn on(node: u32, dirfd: c_int, path: *const c_char, how: How) 
         _ => {}
     }
     resolve(&mut out, floor, bytes, how.follow)?;
-    if machines(&out.bytes()[floor..]) {
+    if kept(&out.bytes()[floor..]) {
         if how.change {
             return Err(libc::ENOENT);
         }
@@ -222,6 +222,11 @@ pub(crate) unsafe fn on(node: u32, dirfd: c_int, path: *const c_char, how: How) 
         out.push(b"/")?;
     }
     Ok(Seen::Rooted(out))
+}
+
+/// Whether a node with a root still sees the simulation's: [`machines`] but for `/sys`, which its root holds.
+fn kept(path: &[u8]) -> bool {
+    machines(path) && !(path == b"/sys" || path.starts_with(b"/sys/"))
 }
 
 /// Append `path` to `out`, whose first `floor` bytes are the root, as the kernel resolves under a `chroot`.
@@ -240,7 +245,7 @@ fn resolve(out: &mut Buf, floor: usize, path: &[u8], follow: bool) -> Result<(),
             b"" | b"." => {}
             b".." if out.len == floor => {}
             b".." => {
-                if !machines(&out.bytes()[floor..]) {
+                if !kept(&out.bytes()[floor..]) {
                     directory(out)?;
                 }
                 out.cut(out.bytes().iter().rposition(|b| *b == b'/').expect("under the root"));
@@ -250,7 +255,7 @@ fn resolve(out: &mut Buf, floor: usize, path: &[u8], follow: bool) -> Result<(),
                 out.push(b"/")?;
                 out.push(name)?;
                 if (slash || follow)
-                    && !machines(&out.bytes()[floor..])
+                    && !kept(&out.bytes()[floor..])
                     && let Some(mut to) = Buf::link(out.ptr())
                 {
                     links += 1;
@@ -438,6 +443,16 @@ unsafe extern "C" fn realpath(path: *const c_char, out: *mut c_char) -> *mut c_c
     }
 }
 
+/// A node with a root has no file to watch: the call fails, as on a system without inotify, and its caller has to ask instead.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int {
+    if rooted() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    errno_result(sys(libc::SYS_inotify_add_watch, [i64::from(fd), path as i64, i64::from(mask), 0, 0, 0])) as c_int
+}
+
 /// libc's function, unless the calling thread's node has a root: what it does with a path is not resolved under it.
 macro_rules! unrooted_only {
     ($($name:ident)*) => {
@@ -460,6 +475,7 @@ macro_rules! unrooted_only {
                 $($name as *const ()),*,
                 access as *const (), chmod as *const (), chown as *const (), lchown as *const (), fchownat as *const (),
                 utimensat as *const (), mknod as *const (), mknodat as *const (), readlink as *const (), realpath as *const (),
+                inotify_add_watch as *const (),
             ]);
         }
     };
@@ -467,5 +483,5 @@ macro_rules! unrooted_only {
 
 unrooted_only!(faccessat eaccess euidaccess fchmodat readlinkat symlinkat truncate truncate64 creat creat64 mkfifo mkfifoat utime utimes lutimes
     futimesat statfs statfs64 getxattr lgetxattr listxattr llistxattr removexattr lremovexattr scandir scandir64 ftw nftw mkstemp mkstemp64 mkostemp
-    mkostemps mkstemps mkdtemp freopen freopen64 remove pathconf inotify_add_watch canonicalize_file_name __open_2 __open64_2 __openat_2
+    mkostemps mkstemps mkdtemp freopen freopen64 remove pathconf canonicalize_file_name __open_2 __open64_2 __openat_2
     __openat64_2 __realpath_chk __readlink_chk name_to_handle_at acct);
