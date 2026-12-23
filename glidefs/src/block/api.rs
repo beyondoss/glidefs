@@ -619,6 +619,14 @@ async fn create_or_attach_volume(
     // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
     let mut looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
+    // A create is a new volume: an export kept of a volume that is gone never answers it.
+    if intent == Intent::Create && looked_up.is_some() {
+        match router.close_gone_resident(name).await {
+            Ok(true) => looked_up = None,
+            Ok(false) => {}
+            Err(e) => return refusal(name, e),
+        }
+    }
     if let Some(export) = looked_up.take() {
         if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
             // An older incarnation than the caller's current record is superseded, not a stale record: closed here, opened again below.
@@ -831,7 +839,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant }, attempt.as_ref(), Some(who), &hold)
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false }, attempt.as_ref(), Some(who), &hold)
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -3387,6 +3395,38 @@ mod tests {
         let q = attach_q(&router, "wake1", &pool).await;
         let resp = request(&router, Method::PUT, &format!("/api/exports/wake1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 3}"#)).await;
         assert!(resp.status().is_success(), "the second wake's re-attach: {} {:?}", resp.status(), body_json(resp).await);
+    }
+
+    /// An attach that seizes the head and then cannot keep its token (the write of `.token` fails) leaves this directory's mark under a token the
+    /// directory does not hold. A late detach of the attach before it opens the directory fenced and can clear nothing: it must keep the id the mark
+    /// names, or every later attach on this node is `cache_lost` over writes that never existed. Red under `mut_id_gone_unsent`.
+    #[tokio::test]
+    async fn a_late_detach_after_a_failed_attach_keeps_the_marks_owner() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_with_store(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        let body = |lease: u64| format!(r#"{{"size_gb": 0.01, "generation": 1, "lease_revision": {lease}}}"#);
+        assert_eq!(request(&router, Method::PUT, "/api/exports/vol1", Some(&body(1))).await.status(), StatusCode::CREATED);
+        let pool = router.get_export_info("vol1").await.expect("attached").pool;
+        let detach = "/api/exports/vol1?generation=1&lease_revision=1";
+        assert_eq!(request(&router, Method::DELETE, detach, None).await.status(), StatusCode::OK);
+        let attach = format!("/api/exports/vol1?{}", attach_q(&router, "vol1", &pool).await);
+
+        // The attach at lease 2 cannot write its token: a directory holds the temporary file's name.
+        let blocked = temp.path().join("vol1.token.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let failed = request(&router, Method::PUT, &attach, Some(&body(2))).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        std::fs::remove_dir(&blocked).unwrap();
+
+        assert_eq!(request(&router, Method::DELETE, detach, None).await.status(), StatusCode::OK);
+        for lease in [2, 3] {
+            let resp = request(&router, Method::PUT, &attach, Some(&body(lease))).await;
+            assert!(resp.status().is_success(), "lease {lease}: {} {:?}", resp.status(), body_json(resp).await);
+            let own = format!("/api/exports/vol1?generation=1&lease_revision={lease}");
+            assert_eq!(request(&router, Method::DELETE, &own, None).await.status(), StatusCode::OK);
+        }
+        // A detach that could clear did: the directory owns no mark.
+        assert!(!temp.path().join("vol1.attach").exists(), "the last detach cleared its mark");
     }
 
     /// A create PUT that finds its own head on another node (its reply was lost, or it is redelivered) adopts it: the same `{pool, inc}`, 200,
@@ -6500,7 +6540,7 @@ mod tests {
         let pool = config.s3_prefix.clone().unwrap_or_else(|| "vol1".to_string());
         let hold = router.hold_attach("vol1").unwrap();
         let a = router.begin_unsaved("vol1", &pool, 1, 1);
-        let intake = crate::block::router::Intake { base: src.base, head: None, grant: None };
+        let intake = crate::block::router::Intake { base: src.base, ..Default::default() };
         let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
         router.stamp_writer("vol1", &a);
         assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);

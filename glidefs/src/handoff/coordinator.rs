@@ -222,7 +222,7 @@ impl HandoffCoordinator {
                         Ok(None) => return Err("it has no head".to_string()),
                         Err(e) => return Err(format!("its head could not be read: {e}")),
                     };
-                    router.create_export(config, snap.readonly, None, None).await.map_err(|e| format!("it could not be attached: {e}"))
+                    router.reopen_export(config, snap.readonly).await.map_err(|e| format!("it could not be attached: {e}"))
                 };
                 attach.await.err().map(|cause| (snap.name.clone(), cause))
             })

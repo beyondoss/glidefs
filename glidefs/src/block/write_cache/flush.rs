@@ -649,15 +649,18 @@ impl WriteCache<Active> {
     }
 
     /// The drain published every dirty block and the export is quiesced: the head's writer mark goes (`HeadHandle::clear_mark`), so a later fresh attach
-    /// proceeds. A writer superseded in the meantime (a newer token owns the volume) has nothing to clear: the mark is the new owner's.
+    /// proceeds. A writer with no head handle, or refused by a newer token, sends none and says so
+    /// (`ClearAnswer::Unsent`): the mark that stands may be this directory's own, so its id stays (`local_debt::id_cleared`).
     /// The [`ClearGo`](glidefs_kernels::cache_loss::ClearGo) is the kernel's decision to clear (`cache_loss::clear_go`, or `clear_go_failed_create` for a failed
     /// create's unwind): no caller clears without one.
-    pub async fn clear_writer_mark(&self, _go: glidefs_kernels::cache_loss::ClearGo) -> Result<(), CacheError> {
-        let Some(handle) = self.head_handle() else { return Ok(()) };
+    pub async fn clear_writer_mark(&self, _go: glidefs_kernels::cache_loss::ClearGo) -> Result<glidefs_kernels::local_debt::ClearAnswer, CacheError> {
+        use glidefs_kernels::local_debt::ClearAnswer;
+        let Some(handle) = self.head_handle() else { return Ok(ClearAnswer::Unsent) };
         let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
         match handle.clear_mark(held).await {
-            Ok(()) | Err(crate::head::Error::Refused(crate::head::Refusal::Fenced)) => Ok(()),
+            Ok(()) => Ok(ClearAnswer::Acked),
+            Err(crate::head::Error::Refused(crate::head::Refusal::Fenced)) => Ok(ClearAnswer::Unsent),
             Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
