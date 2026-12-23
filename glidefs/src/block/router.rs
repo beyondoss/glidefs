@@ -9040,11 +9040,12 @@ mod tests {
         }
     }
 
-    /// Liveness: a write that never ends (its backfill's GET is never answered) holds the stop for a bounded time, and the mark stays, so a
-    /// fresh cache is refused rather than served without what the stop could not account for.
+    /// Liveness: a write that never ends holds the stop for a bounded time, and the mark stays, so a fresh cache is refused rather than served
+    /// without what the stop could not account for. The write is one held at the gate: a write whose backfill hangs fails at its own deadline
+    /// (`ZC_SLOT_WAIT_DEADLINE_MS`), which is as long as [`END_WRITES_WAIT`], so it may end just before the stop gives up on it.
     #[tokio::test]
     async fn a_stop_with_a_write_that_never_ends_finishes_and_keeps_the_mark() {
-        let store = Arc::new(StallStore::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
         let a = create_test_router_on(&da, store.clone()).await;
         a.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap();
@@ -9054,15 +9055,12 @@ mod tests {
         b.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap();
         let marked = head_of(&b, "vol-hung").await.mark;
         assert_ne!(marked, 0);
-        let guest = b.get_handler("vol-hung").await.unwrap();
-        *store.stall.lock() = Some(Stall { verb: "get", needle: "/p/", times: u32::MAX, for_secs: None });
-        let hung = tokio::spawn(async move { guest.write(0, &[0xB1; 512], false).await });
-        store.stalled.notified().await;
+        let gate = b.get_handler("vol-hung").await.unwrap().write_gate();
+        let _running = gate.enter().unwrap();
 
         tokio::time::pause();
         let stopped = tokio::time::timeout(Duration::from_secs(25), b.shutdown()).await.expect("the stop is bounded");
         assert!(stopped.is_err(), "the stop says what it could not finish");
-        assert!(!hung.is_finished() || hung.await.unwrap().is_err(), "the write that never ended is not acknowledged");
         assert_eq!(head_of(&b, "vol-hung").await.mark, marked, "the mark stays");
         let c = create_test_router_on(&dc, store.clone()).await;
         let err = c.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap_err();
