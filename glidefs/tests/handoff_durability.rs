@@ -478,24 +478,9 @@ fn write_test_config(
     config_path: &Path,
     cache_dir: &Path,
     store: &MinioFixture,
-    profile: &TestProfile,
     api_port: u16,
-    run_id: &str,
 ) -> anyhow::Result<()> {
     use std::io::Write;
-
-    let mut exports_toml = String::new();
-    for i in 0..profile.device_count {
-        exports_toml.push_str(&format!(
-            r#"
-[[servers.nbd.exports]]
-name = "handoff_test_{run_id}_{i}"
-size_gb = {size}
-transport = "ublk"
-"#,
-            size = profile.device_size_gb
-        ));
-    }
 
     // The store outlives the daemon: the successor must read what the predecessor wrote.
 
@@ -523,7 +508,6 @@ nbd_dead_conn_timeout = 30
 max_connections = 64
 api_max_connections = 16
 max_exports = 100
-{exports_toml}
 
 [servers.ublk]
 nr_queues = 1
@@ -609,7 +593,7 @@ impl DaemonHandle {
         let api_addr = std::net::SocketAddr::new("127.0.0.1".parse()?, api_port);
 
         let run_id = unique_run_id();
-        write_test_config(&config_path, &cache_dir, &store, profile, api_port, &run_id)?;
+        write_test_config(&config_path, &cache_dir, &store, api_port)?;
 
         let mut cmd = tokio::process::Command::new(&binary);
         cmd.arg("run")
@@ -634,30 +618,34 @@ impl DaemonHandle {
             api_addr,
         };
 
+        handle.wait_for_api(Duration::from_secs(30)).await?;
+        for i in 0..profile.device_count {
+            handle.create_volume_of(&format!("handoff_test_{run_id}_{i}"), profile.device_size_gb).await?;
+        }
         handle.wait_for_ready(Duration::from_secs(30)).await?;
-        handle.attach_with_tokens(profile).await?;
         Ok(handle)
     }
 
-    /// Poll the HTTP API until /api/exports responds with a non-empty
-    /// JSON body containing all expected exports. Bounded by `timeout`.
-    /// Returns the device path of the first export (used for fio).
+    /// Poll the HTTP API until `/api/exports` answers. Bounded by `timeout`.
+    async fn wait_for_api(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.wait_for_exports(timeout, |_| true).await
+    }
+
+    /// Poll the HTTP API until `/api/exports` lists an export with a device path. Bounded by `timeout`.
     async fn wait_for_ready(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.wait_for_exports(timeout, |body| body.contains("\"device\"") && body.contains("/dev/ublk")).await
+    }
+
+    async fn wait_for_exports(&self, timeout: Duration, ready: impl Fn(&str) -> bool) -> anyhow::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
             if Instant::now() > deadline {
-                anyhow::bail!(
-                    "daemon pid {} did not become ready within {:?}",
-                    self.pid,
-                    timeout
-                );
+                anyhow::bail!("daemon pid {} did not become ready within {:?}", self.pid, timeout);
             }
-            if let Ok(body) = self.http_get("/api/exports").await {
-                // Daemon's API is responding. Confirm it has at least
-                // one export with a device path.
-                if body.contains("\"device\"") && body.contains("/dev/ublk") {
-                    return Ok(());
-                }
+            if let Ok(body) = self.http_get("/api/exports").await
+                && ready(&body)
+            {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1508,28 +1496,17 @@ impl DaemonHandle {
         Ok((code.trim().parse().unwrap_or(0), body.to_string()))
     }
 
-    /// Attach every configured export with a fence token, as instd does: a handoff of an unfenced volume proves nothing about a real node.
-    async fn attach_with_tokens(&self, profile: &TestProfile) -> anyhow::Result<()> {
-        let (code, body) = self.api("GET", "/api/exports", None).await?;
-        anyhow::ensure!(code == 200, "GET /api/exports: HTTP {code}: {body}");
-        let v: serde_json::Value = serde_json::from_str(&body)?;
-        for e in v["exports"].as_array().ok_or_else(|| anyhow::anyhow!("no exports array in {body}"))? {
-            let name = e["name"].as_str().ok_or_else(|| anyhow::anyhow!("an export with no name in {body}"))?;
-            let path = format!("/api/exports/{name}?intent=attach&holder=1:1&class=instance&{}", record_query(e)?);
-            let request = format!(r#"{{"size_gb":{},"transport":"ublk","generation":1,"lease_revision":1}}"#, profile.device_size_gb);
-            let (code, body) = self.api("PUT", &path, Some(&request)).await?;
-            anyhow::ensure!(code == 200 || code == 201, "attach {name}: HTTP {code}: {body}");
-            let now = self.listed(name).await?.ok_or_else(|| anyhow::anyhow!("{name} is gone after its attach"))?;
-            anyhow::ensure!(now["generation"] == 1, "{name} is not attached at the token: {now}");
-        }
-        Ok(())
+    async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
+        self.create_volume_of(name, 1).await
     }
 
-    async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
-        let (code, body) = self
-            .api("PUT", &format!("/api/exports/{name}?{CREATE_QUERY}"), Some(r#"{"size_gb":1,"transport":"ublk","generation":1,"lease_revision":1}"#))
-            .await?;
+    /// Create a volume attached at a fence token, as instd does: a handoff of an unfenced volume proves nothing about a real node.
+    async fn create_volume_of(&self, name: &str, size_gb: u64) -> anyhow::Result<PathBuf> {
+        let request = format!(r#"{{"size_gb":{size_gb},"transport":"ublk","generation":1,"lease_revision":1}}"#);
+        let (code, body) = self.api("PUT", &format!("/api/exports/{name}?{CREATE_QUERY}"), Some(&request)).await?;
         anyhow::ensure!(code == 200 || code == 201, "PUT {name}: HTTP {code}: {body}");
+        let now = self.listed(name).await?.ok_or_else(|| anyhow::anyhow!("{name} is gone after its create"))?;
+        anyhow::ensure!(now["generation"] == 1, "{name} is not attached at the token: {now}");
         device_of(&body)
     }
 
@@ -1563,7 +1540,7 @@ impl DaemonHandle {
     /// Purge the export. One the daemon no longer serves is already gone (the 404 of an absent export).
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()> {
         let Some(record) = self.record(name).await? else { return Ok(()) };
-        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true&{record}"), None).await?;
+        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true&generation=1&lease_revision=1&{record}"), None).await?;
         anyhow::ensure!(code == 200 || code == 404, "DELETE {name}: HTTP {code}: {body}");
         Ok(())
     }
@@ -1777,7 +1754,7 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
         .stdout(Stdio::null())
         .spawn()?;
     let mut remove = tokio::process::Command::new("curl")
-        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true&{doomed_record}", url("doomed"))])
+        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true&generation=1&lease_revision=1&{doomed_record}", url("doomed"))])
         .stdout(Stdio::null())
         .spawn()?;
     tokio::time::sleep(Duration::from_secs(3)).await;

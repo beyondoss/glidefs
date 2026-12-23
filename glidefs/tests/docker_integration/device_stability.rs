@@ -199,7 +199,7 @@ async fn test_ublk_device_stable_after_crash() {
         .await
         .expect("first registration should succeed");
     // The map is written off the server mutex: await its flush, as the router does before it reports the device (router.rs register).
-    phase("first map flush", ublk1.flush().wait()).await;
+    phase("first map flush", ublk1.flush().wait()).await.expect("the map is written");
 
     let map_path = cache_dir.path().join("ublk_devices.json");
     assert!(map_path.exists(), "ublk_devices.json must exist after add_device");
@@ -303,7 +303,7 @@ async fn test_ublk_taken_id_hint_adds_at_any_id_and_leaves_live_device_alone() {
     let intruder_cache = tempfile::TempDir::new().unwrap();
     std::fs::write(
         intruder_cache.path().join("ublk_devices.json"),
-        format!("{{\"intruder\": {owner_id}}}"),
+        glidefs::block::local_record::seal(format!("{{\"intruder\": {owner_id}}}").as_bytes()),
     )
     .unwrap();
     let mut ublk_intruder =

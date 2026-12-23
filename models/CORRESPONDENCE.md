@@ -98,8 +98,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:828` |
 | `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again; this attacher carries no writer mark; the cache-loss verdict over each re-read is modelled by `HoAttDecide` (`handoff.rs`) | `glidefs/src/head.rs:856` |
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:98` |
-| `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:414` |
-| `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:484` |
+| `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:440` |
+| `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:514` |
 | `HoPackEnter` | a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter) | `glidefs/src/block/write_cache/flush.rs:1780` |
 | `HoPackCommit` | the flush cycle commits the head with a conditional PUT on the etag of the version the writer holds: a stale holder is refused (the store's If-Match, `metastore::Cas::Precondition`; the compare is the store's, not a decision of ours) | `glidefs/src/head.rs:425` |
 | `HoProcessDies` | environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry) | `glidefs/src/cli/server.rs:985` |
@@ -187,8 +187,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpUnlink` | flush cycle: the flushing file is unlinked (a directory change) | `glidefs/src/block/write_cache/flush.rs:2046` |
 | `WpFloor` | recovery: the WAL sequence from which replay starts (durability::replay_floor) | `glidefs/src/block/write_cache/init.rs:149` |
 | `WpReplay` | recovery: the WAL is replayed after a power loss; every record is judged and only those below a durable marker mark their block | `glidefs/src/block/write_cache/init.rs:510` |
-| `WpRecordVerdict` | recovery: one WAL record's verdict, torn or corrupt (durability::wal_record_verdict) | `glidefs/src/block/wal.rs:694` |
-| `WpReplayAction` | recovery: whether a replayed record marks its block (durability::replay_action) | `glidefs/src/block/wal.rs:748` |
+| `WpRecordVerdict` | recovery: one WAL record's verdict, torn or corrupt (durability::wal_record_verdict) | `glidefs/src/block/wal.rs:724` |
+| `WpReplayAction` | recovery: whether a replayed record marks its block (durability::replay_action) | `glidefs/src/block/wal.rs:778` |
 | `WpRecoverPlan` | recovery: the plan (durability::recover_plan): refuse a corrupt WAL, copy back and sync before the unlink | `glidefs/src/block/write_cache/init.rs:172` |
 | `WpWalMark` | recovery: a block the WAL names after the `.meta` is DIRTY (flushing_file::recovered_phase) | `glidefs/src/block/write_cache/init.rs:207` |
 | `WpRewrite` | recovery: the WAL is rewritten with the records recovery trusts, over a marker, once their data is synced | `glidefs/src/block/write_cache/init.rs:243` |

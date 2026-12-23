@@ -9016,8 +9016,9 @@ mod tests {
                             break;
                         }
                         acked.store(n, Ordering::SeqCst);
-                        // A gap between writes, so the detach's drain before the device goes can find the export clean.
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        // A gap longer than a drain pass, so the detach's drain before the device goes finds the export clean: under writes
+                        // that never pause it gives up (`DrainIncomplete`) and the mark stays, which is not the race this test is about.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             });
@@ -10525,8 +10526,7 @@ mod tests {
                     assert!(heads.delete_clean("v", inc, 0).await.unwrap());
                 }
                 if restarted {
-                    drop(router);
-                    router = create_test_router_on(&dir, Arc::clone(&s3)).await;
+                    router = crashed_and_restarted(router, &dir, &s3).await;
                 }
                 router.purge_export("v", 0, 0).await.unwrap_or_else(|e| panic!("claimed {claimed}, restarted {restarted}: {e}"));
                 assert!(router.get_handler("v").await.is_none());

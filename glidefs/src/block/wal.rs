@@ -290,6 +290,8 @@ pub struct Wal {
     _owner: LockFd,
     /// RwLock: read = append (concurrent), write = truncate (exclusive).
     guard: RwLock<()>,
+    /// The file was cut to nothing and its header is not written back (the write failed: a full disk). The next append writes it first or fails.
+    headless: std::sync::atomic::AtomicBool,
     /// The highest `trusted_below` this open appended since the WAL was last emptied (reset under the write guard, with the markers it empties).
     marker_below: std::sync::atomic::AtomicU64,
     /// Names this open: the records it appends carry it, so counters of different opens are never compared.
@@ -349,6 +351,7 @@ impl Wal {
             marker_below: std::sync::atomic::AtomicU64::new(0),
             _owner: owner,
             guard: RwLock::new(()),
+            headless: std::sync::atomic::AtomicBool::new(false),
             session: {
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -387,14 +390,37 @@ impl Wal {
         Ok(slot_verdict(held.min(WAL_HEADER_BYTES as u64), WAL_HEADER_BYTES as u64, zero, sector[..WAL_HEADER_BYTES] == WAL_HEADER))
     }
 
-    /// Empty the WAL (under the write guard): the header stays.
+    /// Empty the WAL, under the write guard: cut the file to nothing and write its header again.
+    ///
+    /// Never to the header's length. That keeps the first block, now zeros behind the header, and a filesystem writes a block it keeps before it
+    /// commits the shorter length (ext4 `data=ordered`: a file's data, then the transaction). A power loss between the two leaves the old length
+    /// over a first page of zeros: records a completed sync covered read as damaged and the volume is withheld. A cut to nothing frees the
+    /// block, and a freed block is not written again until the cut is committed (ext4 and XFS), so a power loss leaves the whole old log or the new one.
     fn reset_locked(&self) -> io::Result<()> {
         self.marker_below.store(0, std::sync::atomic::Ordering::Release);
         // SAFETY: `fd` is a valid open descriptor; appends are excluded by the caller's write guard.
-        if unsafe { libc::ftruncate(self.fd(), WAL_HEADER_BYTES as libc::off_t) } != 0 {
+        if unsafe { libc::ftruncate(self.fd(), 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        self.headless.store(true, std::sync::atomic::Ordering::Release);
+        self.write_all_at_once(&WAL_HEADER)?;
+        self.headless.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    /// The read guard an append holds, over a file that has its header.
+    fn append_guard(&self) -> io::Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        loop {
+            let guard = self.guard.read();
+            if !self.headless.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(guard);
+            }
+            drop(guard);
+            let _guard = self.guard.write();
+            if self.headless.load(std::sync::atomic::Ordering::Acquire) {
+                self.reset_locked()?;
+            }
+        }
     }
 
     /// Append a pre-serialized batch of WAL entries to the log.
@@ -419,7 +445,7 @@ impl Wal {
         if self.fail_appends.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::other("injected WAL append failure"));
         }
-        let _guard = self.guard.read();
+        let _guard = self.append_guard()?;
         self.write_sealed_locked(buf)
     }
 
@@ -433,14 +459,18 @@ impl Wal {
         for rec in buf.chunks_exact_mut(WAL_RECORD_BYTES) {
             seal_record(rec, self.session, started, done);
         }
+        self.write_all_at_once(buf)
+    }
 
+    /// Append `buf` in one `write`, under the guard the caller holds.
+    fn write_all_at_once(&self, buf: &[u8]) -> io::Result<()> {
         // O_APPEND write: single syscall, no retry loop.
         // Short writes cannot be retried with O_APPEND because each write()
         // atomically seeks to EOF — a retry would append at the new EOF,
         // leaving a gap of partial data. For regular files, write() of
         // small buffers (< page size) should never short-write.
         // SAFETY: `self.fd` is a valid open O_APPEND descriptor owned by
-        // `Wal` for its entire lifetime (closed only in `Drop`). The read
+        // `Wal` for its entire lifetime (closed only in `Drop`). The
         // guard the caller holds excludes concurrent `truncate`. `buf`/`buf.len()`
         // describe a live, initialized slice; the kernel only reads from it.
         let written =
@@ -466,7 +496,7 @@ impl Wal {
     /// Call it after the data syncs, before [`sync`](Self::sync).
     pub fn append_marker(&self, next_seq: u64) -> io::Result<()> {
         use glidefs_kernels::durability::flush_marker;
-        let _guard = self.guard.read();
+        let _guard = self.append_guard()?;
         let Some(below) = flush_marker(next_seq, self.marker_below.load(std::sync::atomic::Ordering::Acquire)) else {
             return Ok(());
         };
@@ -526,7 +556,7 @@ impl Wal {
         Ok(u64::try_from(st.st_size).unwrap_or(0))
     }
 
-    /// Truncate the WAL to zero length.
+    /// Empty the WAL ([`Self::reset_locked`]).
     ///
     /// Takes an exclusive write guard, blocking all concurrent appends.
     /// This is called by the checkpoint path (~every 5 seconds).
@@ -1040,6 +1070,24 @@ mod tests {
         assert_eq!(entries[0].sequence, 10);
         assert_eq!(entries[1].sequence, 11);
         assert_eq!(entries[2].sequence, 12);
+    }
+
+    /// The header write after a cut failed: the next append writes the header first, so no record ever starts the file.
+    #[test]
+    fn an_append_behind_a_cut_that_lost_its_header_writes_the_header_first() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("test.wal");
+        let wal = Wal::open(&wal_path).unwrap();
+        append_test_entry(&wal, 1);
+        // What `reset_locked` leaves when its header write fails.
+        wal.file.set_len(0).unwrap();
+        wal.headless.store(true, std::sync::atomic::Ordering::Release);
+        assert!(Wal::replay(&wal_path, 0).unwrap().is_empty(), "a file cut to nothing holds no record");
+        append_test_entry(&wal, 2);
+        append_test_entry(&wal, 3);
+        drop(wal);
+        assert_eq!(std::fs::read(&wal_path).unwrap()[..WAL_HEADER_BYTES], WAL_HEADER);
+        assert_eq!(Wal::replay(&wal_path, 0).unwrap().iter().map(|e| e.sequence).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]
