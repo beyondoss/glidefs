@@ -22,6 +22,8 @@ mut_attach_dir_ahead_refused	-	glidefs:a_directory_ahead_of_the_head_recovers_an
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_attach_keeps_deviceless	y	kernels	-
 mut_delta_any_longer_list_is_appended	y	kernels+glidefs:a_delta_skips_only_what_both_manifests_hold	-
+mut_detach_ignores_inc	y	kernels+glidefs:a_late_detach_of_a_purged_volume_is_refused	-
+mut_detach_ignores_token	y	kernels+glidefs:a_late_detach_of_an_older_attach_is_refused	-
 mut_discard_before_accept	y	kernels+glidefs:a_refused_purge_discards_nothing	-
 mut_failed_recover_deletes	y	kernels	-
 mut_gc_coverage_unchecked	y	glidefs:a_pool_with_an_unreadable_root_makes_the_run_incomplete	-

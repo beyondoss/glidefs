@@ -172,6 +172,8 @@ mut_token_revision_dominates = []
 mut_attach_refuses_caught_up = []
 # A granted attach leaves the stored (lower) token as the volume's holder: Verus only (`attach_seize`).
 mut_seize_stamps_the_lower = []
+mut_detach_ignores_token = []
+mut_detach_ignores_inc = []
 # `detach_kernel`: a detach reports before the device is drained (the remaining count is taken as 0): Verus only.
 mut_detach_reports_before_flush = []
 # A drain pass with blocks still syncing ends the drain; a failed final manifest sync owes nothing: Verus only (`detach_kernel`).
