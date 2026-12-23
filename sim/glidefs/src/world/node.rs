@@ -940,11 +940,8 @@ impl Node {
                 Some(match d.handler(&name(vol)).await {
                     Some(h) => match d.in_flight.send(&name(vol), &h) {
                         Some(_sent) => Some(d.transport.io(h, step, io).await),
-                        // Sent to a device that is going: nobody answers it, and the daemon never sees it.
-                        None => {
-                            drop(h);
-                            std::future::pending().await
-                        }
+                        // Sent to a device that is going: the kernel fails it (`del_gendisk`), and the daemon never sees it.
+                        None => Some(Answer::IoError(format!("errno {}", libc::EIO))),
                     },
                     None => None,
                 })
