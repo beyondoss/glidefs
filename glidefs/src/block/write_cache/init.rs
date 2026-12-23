@@ -384,6 +384,8 @@ impl WriteCache<Initializing> {
 
         let inner = Arc::new(CacheInner {
             local_sync,
+            published_ahead: AtomicBool::new(false),
+            renewed: AtomicBool::new(false),
             config,
             // Default codec: zstd-1, or GLIDEFS_COMPRESSION_LEVEL if set. bless
             // overrides to a high level via WriteCache::set_compression_level.
@@ -691,6 +693,8 @@ impl WriteCache<Initializing> {
 
         let inner = Arc::new(CacheInner {
             local_sync,
+            published_ahead: AtomicBool::new(false),
+            renewed: AtomicBool::new(true),
             config,
             // Default codec: zstd-1, or GLIDEFS_COMPRESSION_LEVEL if set. bless
             // overrides to a high level via WriteCache::set_compression_level.

@@ -5176,7 +5176,7 @@ mod tests {
             crate::head::Created::Created(h, _) => h,
             _ => panic!("fresh volume"),
         };
-        let commit = |vm: &VolumeManifest| crate::head::Commit { manifest: vm.serialize().unwrap().into(), held: tok1, cut: false, keys: vec![] };
+        let commit = |vm: &VolumeManifest| crate::head::Commit { manifest: vm.serialize().unwrap().into(), held: tok1, cut: false, keys: vec![], ahead_of_disk: false };
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "a pack with a live holder's marker is not deleted, at any grace");

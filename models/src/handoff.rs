@@ -532,7 +532,7 @@ fn commit_cond(man: u8) -> u64 {
     let held = Held(hk::decode(&w, hk::WIRE_LEN, true).expect("a valid head decodes"));
     let mut read = std::pin::pin!(hk::attach(&held));
     let Poll::Ready(Ok(Some(own))) = read.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { unreachable!("an in-memory read is ready and finds the head") };
-    let ev = hk::OwnedEvent::Commit { inc: 1, held: 1, manifest: hk::Manifest::Inline(0), content_stored: true, cut: false, keys: vec![] };
+    let ev = hk::OwnedEvent::Commit { inc: 1, held: 1, manifest: hk::Manifest::Inline(0), content_stored: true, cut: false, keys: vec![], ahead_of_disk: false };
     hk::step_owned(&own, &ev).expect("a commit by the holder is admitted").cond()
 }
 

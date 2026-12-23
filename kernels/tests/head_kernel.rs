@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 
 use glidefs_kernels::head_kernel::{
     owes_restamp, Cas, Checked, Class, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
-    attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, was_sent, write,
+    attach as adopt_read, commit_needed, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, was_sent, write,
 };
 
 const VOL: u128 = 1;
@@ -114,7 +114,7 @@ fn key(h: &Head, tok: u128, seq: u64) -> PackKey {
 }
 
 fn commit(h: &Head, held: u128, keys: Vec<PackKey>) -> OwnedEvent {
-    OwnedEvent::Commit { inc: h.inc, held, manifest: Manifest::Inline(2), content_stored: true, cut: false, keys }
+    OwnedEvent::Commit { inc: h.inc, held, manifest: Manifest::Inline(2), content_stored: true, cut: false, keys, ahead_of_disk: false }
 }
 
 fn ok(r: Result<Checked, Refusal>) -> Checked {
@@ -170,7 +170,7 @@ fn a_seize_needs_a_strictly_higher_token_and_keeps_the_incarnation() {
 fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost() {
     let h = head();
     let o = [
-        OwnedEvent::Commit { inc: 8, held: 10, manifest: Manifest::Inline(2), content_stored: true, cut: false, keys: vec![] },
+        OwnedEvent::Commit { inc: 8, held: 10, manifest: Manifest::Inline(2), content_stored: true, cut: false, keys: vec![], ahead_of_disk: false },
         OwnedEvent::Live { inc: 8 },
     ];
     for e in o {
@@ -238,7 +238,7 @@ fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
 /// T2.2a: a cut is named by its commit's `published`, whatever the WAL counter reads; red under `mut_cut_names_by_wal_counter`.
 #[test]
 fn a_cuts_slot_is_its_commits_published_not_the_wal_counter() {
-    let cut = |h: &Head| OwnedEvent::Commit { inc: h.inc, held: 10, manifest: h.manifest, content_stored: true, cut: true, keys: vec![] };
+    let cut = |h: &Head| OwnedEvent::Commit { inc: h.inc, held: 10, manifest: h.manifest, content_stored: true, cut: true, keys: vec![], ahead_of_disk: false };
     let h = Head { cut_hw: 2, ..head() };
     let g = *ok(step_owned(&attach(&h), &cut(&h))).head();
     for wal in [0, 1, g.published, u64::MAX] {
@@ -249,7 +249,7 @@ fn a_cuts_slot_is_its_commits_published_not_the_wal_counter() {
 
 #[test]
 fn a_cut_owns_its_commit_and_the_cut_high_water_merges_by_max() {
-    let cut = |h: &Head| OwnedEvent::Commit { inc: h.inc, held: 10, manifest: h.manifest, content_stored: true, cut: true, keys: vec![] };
+    let cut = |h: &Head| OwnedEvent::Commit { inc: h.inc, held: 10, manifest: h.manifest, content_stored: true, cut: true, keys: vec![], ahead_of_disk: false };
     let h = Head { cut_hw: 0, ..head() };
     let g = *ok(step_owned(&attach(&h), &cut(&h))).head();
     assert_eq!((g.published, g.cut_hw), (4, 4), "a cut with no dirty block still makes its commit");
@@ -261,7 +261,7 @@ fn a_cut_owns_its_commit_and_the_cut_high_water_merges_by_max() {
 #[test]
 fn a_commit_names_a_spill_only_after_its_content_is_stored() {
     let h = head();
-    let mk = |stored| OwnedEvent::Commit { inc: INC, held: 10, manifest: Manifest::Spill(9), content_stored: stored, cut: false, keys: vec![] };
+    let mk = |stored| OwnedEvent::Commit { inc: INC, held: 10, manifest: Manifest::Spill(9), content_stored: stored, cut: false, keys: vec![], ahead_of_disk: false };
     assert_eq!(step_owned(&attach(&h), &mk(false)), Err(Refusal::NotStored));
     assert_eq!(ok(step_owned(&attach(&h), &mk(true))).head().manifest, Manifest::Spill(9));
 }
@@ -431,8 +431,8 @@ fn every_admitted_write_keeps_the_invariants() {
                         for held in [0u128, 4, 5, 10, 11] {
                             let owned_evs = [
                                 commit(&h, held, vec![key(&h, held, published + 1)]),
-                                OwnedEvent::Commit { inc: INC, held, manifest: Manifest::Spill(3), content_stored: false, cut: true, keys: vec![] },
-                                OwnedEvent::Commit { inc: INC, held, manifest: Manifest::Inline(3), content_stored: false, cut: true, keys: vec![] },
+                                OwnedEvent::Commit { inc: INC, held, manifest: Manifest::Spill(3), content_stored: false, cut: true, keys: vec![], ahead_of_disk: false },
+                                OwnedEvent::Commit { inc: INC, held, manifest: Manifest::Inline(3), content_stored: false, cut: true, keys: vec![], ahead_of_disk: false },
                                 OwnedEvent::Live { inc: INC },
                             ];
                             let fresh_evs = [
@@ -540,10 +540,10 @@ fn marked(id: u128) -> Head {
 fn a_seize_never_overwrites_a_foreign_mark() {
     // `thm_a_seize_never_overwrites_a_foreign_mark` (red: mut_seize_overwrites_foreign_mark).
     let e = FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 9 };
-    assert_eq!(step_fresh(&fresh(&marked(8)), &e), Err(Refusal::MarkHeld));
+    assert_eq!(step_fresh(&fresh(&marked(7)), &e), Err(Refusal::MarkHeld));
     // The owner's own id, or no mark at all, is admitted.
     assert_eq!(ok(step_fresh(&fresh(&marked(9)), &e)).head().mark, 9);
-    assert_eq!(ok(step_fresh(&fresh(&marked(8)), &FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 })).head().mark, 8);
+    assert_eq!(ok(step_fresh(&fresh(&marked(7)), &FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 })).head().mark, 7);
 }
 
 #[test]
@@ -640,4 +640,25 @@ fn the_mark_survives_the_codec_and_a_commit() {
     assert_eq!(*fresh(&h).head(), h);
     let c = ok(step_owned(&attach(&h), &commit(&h, 10, vec![])));
     assert_eq!((c.head().mark, c.head().mark_since, c.head().rollbacks), (9, 5, 3));
+}
+
+/// The mark a commit leaves (`commit_mark_spec`), and the seize that takes a behind mark back. Red under `mut_publish_ahead_unmarked`.
+#[test]
+fn a_commit_ahead_of_the_disk_marks_the_writer_behind() {
+    use glidefs_kernels::head_kernel::behind_mark;
+    let h = marked(9);
+    let Manifest::Inline(cid) = h.manifest else { panic!("an inline head") };
+    let mine = attach(&h);
+    let commit = |ahead_of_disk| OwnedEvent::Commit { inc: h.inc, held: h.tok, manifest: h.manifest, content_stored: true, cut: false, keys: vec![], ahead_of_disk };
+    assert_eq!(behind_mark(9), 8);
+    assert_eq!((behind_mark(8), behind_mark(1), behind_mark(0)), (8, 1, 0));
+    assert_eq!(ok(step_owned(&mine, &commit(false))).head().mark, 9);
+    assert_eq!(ok(step_owned(&mine, &commit(true))).head().mark, 8);
+    // Marking is a change: the commit is written even over the same manifest; once marked it says nothing new.
+    assert!(commit_needed(&mine, cid, false, h.tok, true));
+    assert!(!commit_needed(&mine, cid, false, h.tok, false));
+    assert!(!commit_needed(&attach(&marked(8)), cid, false, h.tok, true));
+    let seize = FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 9 };
+    assert_eq!(ok(step_fresh(&fresh(&marked(8)), &seize)).head().mark, 9);
+    assert_eq!(step_fresh(&fresh(&marked(7)), &seize), Err(Refusal::MarkHeld));
 }
