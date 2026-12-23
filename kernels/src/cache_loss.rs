@@ -389,6 +389,7 @@ pub fn clear_go_failed_create(_ended: &WritesEnded, drained: bool, fenced_out: b
 
 /// The node identity a cache directory records (`.node-holder`), which a restart and a `DELETE` judge [`superseded`] by: `Some(id)` is the
 /// identity to write, `None` keeps the file. A caller that names no holder never erases or replaces the recorded one.
+#[allow(clippy::manual_filter)] // the match is what Verus proves
 pub fn holder_to_record(kept: u128, caller: Option<u128>) -> (r: Option<u128>)
     ensures
         r is Some <==> caller is Some && caller->Some_0 != 0 && caller->Some_0 != kept,

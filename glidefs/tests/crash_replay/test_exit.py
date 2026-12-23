@@ -1,7 +1,7 @@
 """The run's exit status (any FAIL, RECOVERY_FAIL or INVALID fails it) and which writes a crash state may hold. Run: python3 -m unittest test_exit (no root, no devices)."""
 import unittest
 
-from crash_replay import LOG_FLUSH, LOG_FUA, LOG_MARK, bad_states, rand_end
+from crash_replay import LOG_FLUSH, LOG_FUA, LOG_MARK, bad_states, rand_end, WAL_MAGIC, wal_cuts
 
 
 def row(**k):
@@ -32,6 +32,14 @@ class RandEnd(unittest.TestCase):
         self.assertEqual(rand_end(log, 1, 4), 2)
         self.assertEqual(rand_end(log, 2, 4), 4, "the commit is durable: the rest of the epoch is any half")
         self.assertEqual(rand_end([entry(0), entry(LOG_MARK | LOG_FUA, 0), entry(0)], 0, 2), 2, "a mark is no write")
+
+
+class WalCuts(unittest.TestCase):
+    def test_the_first_page_written_after_each_cut_is_a_point(self):
+        full, fresh, other = WAL_MAGIC + b"x" * 90, WAL_MAGIC + b"x" * 30, b"y" * 40
+        pages = [other, fresh, full, full, fresh, other, full, fresh]
+        log = [(0, 8, 0, i, 4096, None) for i in range(len(pages))]
+        self.assertEqual(wal_cuts(log, lambda off, n: pages[off].ljust(n, b"\0")), [4, 7])
 
 
 if __name__ == "__main__":

@@ -71,10 +71,29 @@ class DM:
 def rand_end(entries, p, epoch_end):
     """Where the writes `rand` may persist at a crash at entry `p` end: the first FUA write after `p`, or the end of the flush epoch.
 
-    A FUA write is logged when it completes, and is durable then. A write logged behind it may have been issued because it was done (ext4
-    writes a file's new page only once the journal commit of its truncate has answered), so it cannot be on the disk without it."""
+    A FUA write is logged when it completes, and is durable then. A write logged behind it may have been issued because it was done (glidefs
+    empties its WAL only once the commit of the checkpoint's rename has answered), so it cannot be on the disk without it."""
     after = (i for i in range(p + 1, epoch_end) if entries[i][2] & LOG_FUA and entries[i][4])
     return max(p, next(after, epoch_end))
+
+
+WAL_MAGIC = b"GLWAL\0"
+
+
+def wal_cuts(entries, read):
+    """The entries that write the first page of a WAL just emptied: a page that starts with the WAL's magic and holds less than the one before it.
+    The disk has the page then, and the commit of the shorter length may still be ahead: a moment random points all but never land on."""
+    cuts, before = [], 0
+    for i, (_, _, flags, off, dlen, _) in enumerate(entries):
+        if flags & (LOG_MARK | LOG_DISCARD) or not dlen:
+            continue
+        page = read(off, min(dlen, 4096))
+        if page.startswith(WAL_MAGIC):
+            held = len(page.rstrip(b"\0"))
+            if held < before:
+                cuts.append(i)
+            before = held
+    return cuts
 
 
 def parse_log(path):
@@ -574,11 +593,14 @@ def replay(a, zc):
     for p in pts:
         for pol in a.policies.split(","):
             jobs.append((p, pol))
+    lfd = os.open(f"{out}/log.img", os.O_RDONLY)
+    cuts = [i for i in wal_cuts(entries, lambda off, n: os.pread(lfd, n, off)) if base_i < i < end_i]
+    rng.shuffle(cuts)
+    jobs += [(p, "all") for p in cuts[:max(8, a.points // 4)]]
     jobs.append((synced_i, "min"))   # the control
     jobs.sort()
-    print(f"[{zc}] log: {len(entries)} entries, {nwin} rotation windows, {len(pts)} points, {len(jobs)} crash states", flush=True)
+    print(f"[{zc}] log: {len(entries)} entries, {nwin} rotation windows, {len(pts)} points, {len(cuts)} WAL cuts, {len(jobs)} crash states", flush=True)
 
-    lfd = os.open(f"{out}/log.img", os.O_RDONLY)
     bimg = f"{SHM}/B.img"
     shutil.rmtree(SHM, ignore_errors=True)
     os.makedirs(SHM)
@@ -715,7 +737,7 @@ def replay(a, zc):
             fl = entries[i][2]
             if fl & (LOG_MARK | LOG_DISCARD) or not entries[i][4]:
                 continue
-            if (fl & LOG_FUA and i <= p) or (pol == "rand" and r.random() < 0.5):
+            if (i <= p and (fl & LOG_FUA or pol == "all")) or (pol == "rand" and r.random() < 0.5):
                 apply(sfd, i)
         os.close(sfd)
         f = ex.submit(verify, k, p, pol, slot_img, jobno)
@@ -793,7 +815,7 @@ def main():
     ap.add_argument("--fs-mb", dest="fs_mb", type=int, default=2048)
     ap.add_argument("--points", type=int, default=100)
     ap.add_argument("--policies", default="min,rand",
-                    help="min: the log prefix (what the device was guaranteed to hold); rand: min plus a random half of the rest of its flush epoch")
+                    help="min: the log prefix (what the device was guaranteed to hold); rand: min plus a random half of the rest of its flush epoch (`all`, every write logged by the point, is run at the WAL's cuts)")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     a.out = os.path.abspath(a.out)

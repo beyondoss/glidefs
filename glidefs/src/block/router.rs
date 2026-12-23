@@ -10525,8 +10525,7 @@ mod tests {
                     assert!(heads.delete_clean("v", inc, 0).await.unwrap());
                 }
                 if restarted {
-                    drop(router);
-                    router = create_test_router_on(&dir, Arc::clone(&s3)).await;
+                    router = crashed_and_restarted(router, &dir, &s3).await;
                 }
                 router.purge_export("v", 0, 0).await.unwrap_or_else(|e| panic!("claimed {claimed}, restarted {restarted}: {e}"));
                 assert!(router.get_handler("v").await.is_none());

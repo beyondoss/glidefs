@@ -52,6 +52,8 @@ any FAIL or RECOVERY_FAIL, and fails (never skips) when `dm_log_writes` or `ublk
   reordering: a write logged behind a completed FUA write may depend on it; the oracle asks no more of it, so it can only find more). The image is rebuilt from the base image
   (taken, frozen, after glidefs is up) plus the log, mounted (ext4 replays its journal), and glidefs is started on it
   with the S3 state at `p`, under a new boot id (`new_boot`): a power loss is followed by a boot, and glidefs tells the two apart.
+* **WAL cuts.** The first write of the WAL's first page after each checkpoint empties it is a point of its own, under policy `all` (every write
+  logged by then is on the disk, nothing reordered): the page is there and the commit of the file's shorter length is not.
 * **Points.** All acked FLUSH and FUA marks are candidates, plus raw log entries; 30% are acked FLUSH/FUA marks,
   50% fall inside rotation windows (rotation start to `.flushing` delete: D-1's window), the rest are uniform.
   `--points` is how many; sampling, not exhaustion (a state costs about 1.3 s: restart plus a full read-back).
