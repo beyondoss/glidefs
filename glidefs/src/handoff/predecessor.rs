@@ -31,12 +31,8 @@ use crate::handoff::protocol::{
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
 use crate::spawn_gate::TokioGated;
+use crate::handoff::fdpass;
 use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, finish_not_served, gate_after, revival_ended, Abort, Ended, Failed};
-
-/// Buffer size for reading bincode-serialized HandoffMessages. Empirically
-/// the largest message (HelloAck with N exports) is ~200 bytes per export
-/// + ~50 bytes overhead. 64 KiB handles 1000 exports comfortably.
-const RECV_BUF_BYTES: usize = 64 * 1024;
 
 /// Outcome of a handoff attempt from the predecessor's perspective.
 #[derive(Debug)]
@@ -379,13 +375,19 @@ async fn run_protocol(
         protocol_version: PROTOCOL_VERSION,
         capabilities: negotiated,
         strategy: strategy_name.to_string(),
-        exports,
+        export_count: exports.len() as u64,
         predecessor_pid,
         listener_kinds,
     };
-    send_one_with_fds(sock, &ack, &dup_fds)
-        .await
-        .context("send HELLO_ACK")?;
+    let raw_fds: Vec<i32> = dup_fds.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect();
+    // Bounded: a successor that stops reading leaves the list's send waiting for room.
+    tokio::time::timeout(timeouts.ready_wait, async {
+        fdpass::send_msg(sock, &ack, &raw_fds).await?;
+        fdpass::send_exports(sock, &exports).await
+    })
+    .await
+    .map_err(|_| anyhow!("timeout sending HELLO_ACK"))?
+    .context("send HELLO_ACK")?;
     drop(dup_fds);
 
     #[cfg(feature = "test-fault-injection")]
@@ -718,34 +720,11 @@ fn bind_seqpacket(path: &Path) -> std::io::Result<UnixDatagram> {
 }
 
 async fn recv_one(sock: &UnixDatagram) -> std::io::Result<HandoffMessage> {
-    let mut buf = vec![0u8; RECV_BUF_BYTES];
-    let n = sock.recv(&mut buf).await?;
-    bincode::deserialize(&buf[..n])
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    Ok(fdpass::recv_msg(sock).await?.0)
 }
 
 async fn send_one(sock: &UnixDatagram, msg: &HandoffMessage) -> std::io::Result<()> {
-    let bytes = bincode::serialize(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    sock.send(&bytes).await?;
-    Ok(())
-}
-
-/// Like `send_one` but attaches `SCM_RIGHTS` ancillary fds. Used for
-/// `HelloAck` to ship the predecessor's listener fds to the
-/// successor.
-async fn send_one_with_fds(
-    sock: &UnixDatagram,
-    msg: &HandoffMessage,
-    fds: &[std::os::fd::OwnedFd],
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let bytes = bincode::serialize(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    sock.writable().await?;
-    let raw_fds: Vec<i32> = fds.iter().map(|f| f.as_raw_fd()).collect();
-    crate::handoff::fdpass::sendmsg_with_fds(sock, &bytes, &raw_fds)?;
-    Ok(())
+    fdpass::send_msg(sock, msg, &[]).await
 }
 
 /// accept(2) on a SEQPACKET listener and wrap the connected fd as a
@@ -917,8 +896,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let ack = recv_one(&succ_sock).await.unwrap();
-            assert!(matches!(ack, HandoffMessage::HelloAck { .. }), "got {ack:?}");
+            assert_eq!(recv_ack(&succ_sock).await, 1);
             send_one(&succ_sock, &HandoffMessage::Ready).await.unwrap();
             if let SuccessorGone::AfterCutover | SuccessorGone::AfterAlive | SuccessorGone::Completes = gone {
                 let cutover = recv_one(&succ_sock).await.unwrap();
@@ -1065,6 +1043,13 @@ mod tests {
         assert!(Successor::reap(&mut child).await, "reaping an already reaped successor is a no-op that still answers true");
     }
 
+    /// `HELLO_ACK` and the export list it announces; how many exports.
+    async fn recv_ack(sock: &UnixDatagram) -> usize {
+        let ack = recv_one(sock).await.unwrap();
+        let HandoffMessage::HelloAck { export_count, .. } = ack else { panic!("got {ack:?}") };
+        fdpass::recv_exports(sock, export_count).await.unwrap().len()
+    }
+
     async fn router_with_vol() -> (Arc<ExportRouter>, Arc<crate::handoff::HandoffCoordinator>) {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
@@ -1125,7 +1110,7 @@ mod tests {
             }).await.unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err());
             drop(mutation);
-            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            recv_ack(&succ).await;
             send_one(&succ, &HandoffMessage::Ready).await.unwrap();
             assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
         };
@@ -1141,6 +1126,30 @@ mod tests {
         assert_eq!(successor.reap_calls, 1);
         let _mutation = tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap();
         router.resize_export("resized", 0.02).await.unwrap();
+    }
+
+    /// A successor of the release before this one (protocol 4) is refused by HELLO, before the export fence or a freeze.
+    #[tokio::test]
+    async fn an_older_successor_is_refused_before_anything_is_frozen() {
+        let (router, coord) = router_with_vol().await;
+        let (pred, succ) = seqpacket_pair();
+        let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut fence = None;
+        let script = async {
+            send_one(&succ, &HandoffMessage::Hello {
+                protocol_version: 4, capabilities: Capabilities::current(), successor_pid: 1, dry_run: false,
+            }).await.unwrap();
+            let answer = recv_one(&succ).await.unwrap();
+            assert!(matches!(answer, HandoffMessage::Abort(AbortReason::VersionMismatch { ours: 5, theirs: 4 })), "{answer:?}");
+        };
+        let (result, ()) = tokio::join!(
+            run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), std::time::Instant::now(), &mut successor, &mut fence),
+            script,
+        );
+        assert!(matches!(result, Ok(HandoffOutcome::Aborted { .. })), "{result:?}");
+        assert!(fence.is_none());
+        assert!(!router.get_handler("vol").await.unwrap().is_frozen());
     }
 
     /// A restamp owed here would be forgotten by a successor: the handoff is refused and this process keeps serving.
@@ -1190,7 +1199,7 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err(),
                 "HELLO_ACK let the successor open the volume during a flush");
             drop(admitted);
-            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            recv_ack(&succ).await;
             send_one(&succ, &HandoffMessage::Ready).await.unwrap();
             assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
         };

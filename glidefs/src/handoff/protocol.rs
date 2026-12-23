@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Wire-format version. Bump when adding *non-extensible* changes.
 /// Capability-bit additions (extensible) don't require a bump.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Default handoff socket path. Configurable via CLI / config in case
 /// multiple daemons share a host. This is the `AF_UNIX SOCK_SEQPACKET`
@@ -147,7 +147,7 @@ const MISMATCH_NAMED: usize = 16;
 const MISMATCH_ENTRY_CHARS: usize = 300;
 
 impl AbortReason {
-    /// [`Self::ExportMismatch`] for `refused` (name, cause), cut to fit one `RECV_BUF_BYTES` datagram: the first
+    /// [`Self::ExportMismatch`] for `refused` (name, cause), cut to fit one `fdpass::DATAGRAM_BYTES` datagram: the first
     /// [`MISMATCH_NAMED`] exports, each entry at most [`MISMATCH_ENTRY_CHARS`] characters, then how many more.
     pub fn export_mismatch(refused: &[(String, String)]) -> Self {
         let mut named: Vec<String> =
@@ -185,9 +185,8 @@ pub enum HandoffMessage {
         capabilities: Capabilities,
         /// Negotiated strategy name (e.g., "crh"). Both sides must agree.
         strategy: String,
-        /// Predecessor's export snapshot. Successor verifies it has a
-        /// handler for every one of these.
-        exports: Vec<ExportSnapshot>,
+        /// How many exports follow, in [`Self::Exports`] messages: a node's list does not fit one datagram.
+        export_count: u64,
         /// PID of the predecessor process. Successor logs it.
         predecessor_pid: i32,
         /// Listener-fd kinds that the predecessor is shipping as
@@ -237,6 +236,9 @@ pub enum HandoffMessage {
         /// Opaque payload, strategy-deserialized.
         payload: Vec<u8>,
     },
+
+    /// A part of the predecessor's export snapshot, after `HelloAck`. Last, so an older peer still decodes [`Self::Abort`].
+    Exports(Vec<ExportSnapshot>),
 }
 
 /// Recommended timeouts for each protocol stage. Tuned generously so
@@ -301,7 +303,11 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 capabilities: Capabilities::current(),
                 strategy: "crh".to_string(),
-                exports: vec![ExportSnapshot {
+                export_count: 1,
+                predecessor_pid: 12344,
+                listener_kinds: vec![],
+            },
+            HandoffMessage::Exports(vec![ExportSnapshot {
                     name: "test".to_string(),
                     pool: "test".to_string(),
                     size_bytes: 1 << 30,
@@ -310,10 +316,7 @@ mod tests {
                     ublk_dev_id: Some(5),
                     generation: 7,
                     lease_revision: 3,
-                }],
-                predecessor_pid: 12344,
-                listener_kinds: vec![],
-            },
+            }]),
             HandoffMessage::Ready,
             HandoffMessage::Cutover,
             HandoffMessage::PredsDead,
