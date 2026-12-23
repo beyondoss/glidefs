@@ -8,8 +8,9 @@
 //! * [`slot_verdict`]: a record written in place (the WAL header, the rotation boundary, a `.boot` slot) may also be left unwritten by a crash:
 //!   short of its end, or all zeros where the length reached the disk and the bytes did not. Assumption E-sector-atomic: a record inside one
 //!   512-byte sector is otherwise written whole or not at all.
-//! * [`damaged_open`]: a directory with a damaged file holds nothing the store lacks when the head has no writer mark, and is dropped. With a
-//!   mark it may hold acknowledged writes: it is a lost cache, which only a rollback gives up.
+//! * [`damaged_open`]: a directory with a damaged file holds nothing the store lacks when the head has no writer mark, and is dropped, all but
+//!   the held token: the token is the node's grant, not data. With no token to write under (a restart over a damaged `.token`) it waits for a
+//!   `PUT`. With a mark it may hold acknowledged writes: it is a lost cache, which only a rollback gives up.
 //!
 //! Completeness (what our own code wrote, cut where a crash can cut it, is accepted): [`lemma_a_slot_a_crash_left_is_never_damaged`] and the
 //! `ensures` of [`replaced_verdict`].
@@ -22,6 +23,9 @@
 //!
 //! `mut_mark_has_no_room` (an open leaves no room for the failed-sync mark:
 //! `local_sync::tests::the_failed_sync_mark_is_written_over_bytes_the_open_made`).
+//!
+//! `mut_damaged_dir_dropped_ungranted` (a restart drops a directory it has no token for: `local_bits::a_boot_over_a_damaged_token_waits_for_an_attach`)
+//! and `mut_damaged_drop_takes_grant` (the drop removes the held token: `local_bits::a_boot_over_a_dropped_wal_keeps_the_grant`).
 //!
 //! `mut_old_record_is_unwritten` (a previous release's record is taken for one a crash left):
 //! `local_bits::an_older_releases_files_are_damaged`.
@@ -122,28 +126,45 @@ pub fn older_release(file_len: u64, old_len: u64, all_zero: bool) -> (r: bool)
 /// What an open does with a directory that holds a damaged file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Damaged {
-    /// The store holds every write: the files are removed and the volume is read from the store.
-    Discard,
-    /// The directory may hold the only copy of acknowledged writes: a lost cache (`cache_lost`), nothing touched.
+    /// The store holds every write: the files are removed and the volume is read from the store. `keep_grant`: the held token stays.
+    Discard { keep_grant: bool },
+    /// Nothing is touched. Under a writer mark the directory may hold the only copy of acknowledged writes (`cache_lost`); with none, this open
+    /// has no token to write under, and the damage is the answer until one that brings a token.
     Lost,
 }
 
-pub open spec fn damaged_open_spec(mark: u128, passive: bool) -> Damaged {
-    if mark == 0 && !passive { Damaged::Discard } else { Damaged::Lost }
-}
-
-/// `mark`: the head's writer mark; `passive`: a handoff successor, whose predecessor still holds the files. The row's text: a damaged directory
-/// is removed only when the head holds no writer mark and no predecessor holds it.
-/// Liveness partner: with no mark and no predecessor it is removed, and a rollback clears the mark (`cache_loss`), so no refusal lasts.
-pub fn damaged_open(mark: u128, passive: bool) -> (r: Damaged)
-    ensures
-        r == damaged_open_spec(mark, passive),
-{
-    if (mark == 0 || cfg!(feature = "mut_damaged_dir_dropped_under_mark")) && !passive {
-        Damaged::Discard
+pub open spec fn damaged_open_spec(mark: u128, passive: bool, grant_reads: bool, grant_brought: bool, head_tok: u128) -> Damaged {
+    if mark == 0 && !passive && (grant_reads || grant_brought || head_tok == 0) {
+        Damaged::Discard { keep_grant: grant_reads }
     } else {
         Damaged::Lost
     }
+}
+
+/// `mark`, `head_tok`: the head's writer mark and token; `passive`: a handoff successor, whose predecessor still holds the files; `grant_reads`:
+/// the directory's `.token` is there and checks; `grant_brought`: the caller is a `PUT`, which carries its own token. The row's text: a damaged
+/// directory is removed only when the head holds no writer mark, no predecessor holds it, and the open that goes on has a token to write under
+/// (the directory's, which the removal keeps, or the caller's) or needs none (the head holds token 0). So no open is left holding token 0 under a
+/// fenced head, which reads as superseded by nobody.
+/// Liveness partner: [`lemma_an_attach_drops_an_unmarked_damaged_directory`], and a rollback clears the mark (`cache_loss`), so no refusal lasts.
+pub fn damaged_open(mark: u128, passive: bool, grant_reads: bool, grant_brought: bool, head_tok: u128) -> (r: Damaged)
+    ensures
+        r == damaged_open_spec(mark, passive, grant_reads, grant_brought, head_tok),
+        r is Discard ==> (r->keep_grant || grant_brought || head_tok == 0),
+        r is Discard ==> r->keep_grant == grant_reads,
+{
+    let granted = grant_reads || grant_brought || head_tok == 0 || cfg!(feature = "mut_damaged_dir_dropped_ungranted");
+    if (mark == 0 || cfg!(feature = "mut_damaged_dir_dropped_under_mark")) && !passive && granted {
+        Damaged::Discard { keep_grant: grant_reads && !cfg!(feature = "mut_damaged_drop_takes_grant") }
+    } else {
+        Damaged::Lost
+    }
+}
+
+pub proof fn lemma_an_attach_drops_an_unmarked_damaged_directory(grant_reads: bool, head_tok: u128)
+    ensures
+        damaged_open_spec(0, false, grant_reads, true, head_tok) is Discard,
+{
 }
 
 } // verus!
@@ -184,8 +205,16 @@ mod tests {
     /// Red under `mut_damaged_dir_dropped_under_mark`: a directory is dropped only with no writer mark and no predecessor.
     #[test]
     fn a_damaged_directory_under_a_writer_mark_is_kept() {
-        assert_eq!(damaged_open(7, false), Damaged::Lost);
-        assert_eq!(damaged_open(0, true), Damaged::Lost);
-        assert_eq!(damaged_open(0, false), Damaged::Discard);
+        assert_eq!(damaged_open(7, false, true, true, 5), Damaged::Lost);
+        assert_eq!(damaged_open(0, true, true, true, 5), Damaged::Lost);
+        assert_eq!(damaged_open(0, false, false, true, 5), Damaged::Discard { keep_grant: false });
+    }
+
+    /// Red under `mut_damaged_dir_dropped_ungranted` and `mut_damaged_drop_takes_grant`: the open after the drop has a token to write under.
+    #[test]
+    fn a_drop_leaves_the_open_a_token() {
+        assert_eq!(damaged_open(0, false, true, false, 5), Damaged::Discard { keep_grant: true });
+        assert_eq!(damaged_open(0, false, false, false, 5), Damaged::Lost);
+        assert_eq!(damaged_open(0, false, false, false, 0), Damaged::Discard { keep_grant: false });
     }
 }
