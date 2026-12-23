@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 
 use glidefs_kernels::head_kernel::{
     owes_restamp, Cas, Checked, Class, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
-    attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
+    attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, was_sent, write,
 };
 
 const VOL: u128 = 1;
@@ -356,6 +356,20 @@ fn a_conflict_is_classified_by_what_moved() {
     let z = Head { tok: 0, ..a };
     assert_eq!(verdict(Some(Head { published: 4, ver: 6, ..z }), false, 0, &z, &z).0, Conflict::SlotLost);
     assert_eq!(verdict(Some(Head { def: 9, ver: 6, ..z }), false, 0, &z, &z).0, Conflict::Rebase);
+}
+
+/// Red under `mut_only_last_sent_is_ours`.
+#[test]
+fn every_unanswered_write_of_the_writers_own_is_recognised_and_no_other() {
+    let a = head();
+    let first = Head { published: 4, ver: 6, manifest: Manifest::Inline(2), ..a };
+    let second = Head { published: 4, ver: 6, manifest: Manifest::Inline(3), ..a };
+    let sent = vec![first, second];
+    assert!(was_sent(&first, &sent), "the earlier one, landing late");
+    assert!(was_sent(&second, &sent));
+    assert!(!was_sent(&Head { manifest: Manifest::Inline(4), ..first }, &sent), "a peer's write at the same token and slot");
+    assert!(!was_sent(&Head { holder: first.holder + 1, ..first }, &sent));
+    assert!(!was_sent(&first, &vec![]));
 }
 
 #[test]

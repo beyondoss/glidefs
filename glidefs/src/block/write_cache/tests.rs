@@ -894,6 +894,39 @@ impl object_store::ObjectStore for LostReplyStore {
     }
 }
 
+/// A flush whose commit never landed leaves its pack named under the token of the time. A re-attach that raises the token must not leave that ref
+/// in what a later commit offers: the writer rebuilds from the head, uploads the block again, and publishes. No acknowledged write is lost.
+#[tokio::test]
+async fn packs_named_under_an_older_token_are_uploaded_again_after_a_re_attach() {
+    let store = Arc::new(LostReplyStore {
+        inner: InMemory::new(),
+        down: std::sync::atomic::AtomicBool::new(false),
+        // Every manifest PUT of the outage is lost without landing.
+        landed_once: std::sync::atomic::AtomicBool::new(true),
+    });
+    let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
+    h.attach(1, 0).await;
+    h.cache.write(0, &[0xA1; 4096]).unwrap();
+    h.try_flush().await.expect("the first flush");
+    store.down.store(true, Ordering::SeqCst);
+    h.cache.write(4096, &[0xB2; 4096]).unwrap();
+    h.try_flush().await.expect_err("the commit is lost");
+    store.down.store(false, Ordering::SeqCst);
+    h.attach(1, 4).await;
+    let first = h.try_flush().await;
+    assert!(matches!(first, Ok(_) | Err(CacheError::SlotLost { .. })), "{first:?}");
+    h.try_flush().await.expect("the next flush publishes");
+    assert_eq!(h.cache.dirty_block_count(), 0);
+    let stored = h.stored_head().await;
+    assert_eq!(&stored.body.manifest[..], &h.manifest().serialize().unwrap()[..]);
+    for (_, pack) in h.manifest().all_pack_ids() {
+        assert!(h.content_store.head_chunk_pack(0, pack).await.unwrap(), "a committed ref names a stored pack: {pack}");
+        let crate::block::pack_ref::PackRef::Vol { src, seq, .. } = pack else { panic!("{pack}") };
+        assert!(src.tok == crate::block::fence::compose_token(1, 4) || seq == 1, "no ref of the old token but the committed one: {pack}");
+    }
+    assert_eq!(&h.read(4096, 4096).await[..], &[0xB2; 4096][..]);
+}
+
 /// A publish that found its key deleted under it ends the writer; it is never retried (retrying re-creates what a purge removed).
 /// A plain store error stays transient.
 #[test]
@@ -4390,6 +4423,70 @@ async fn test_cross_flush_dedup_cold_read_from_s3() {
     // Read must resolve through pack index → S3.
     let data = h.read(0, 128 * 1024).await;
     assert!(data.iter().all(|&b| b == 0x42), "cold read from S3 after dedup must return correct data");
+}
+
+/// A `.meta` that checks but ends early is an error: never a sequence floor of 0, never the last entry read applied again.
+#[tokio::test]
+async fn a_metadata_file_that_ends_early_is_refused() {
+    for cut in [16, 18] {
+        let dir = TempDir::new().unwrap();
+        {
+            let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+            cache.write(0, &[1; 4096]).unwrap();
+            cache.save_metadata().unwrap();
+        }
+        let path = test_config(dir.path()).metadata_path();
+        let sealed = std::fs::read(&path).unwrap();
+        let payload = &sealed[..sealed.len() - crate::block::local_record::SEAL_BYTES];
+        std::fs::write(&path, crate::block::local_record::seal(&payload[..payload.len() - cut])).unwrap();
+        let opened = WriteCache::<Initializing>::open(test_config(dir.path()));
+        assert!(opened.is_err(), "a metadata file {cut} bytes short was loaded");
+    }
+}
+
+/// After a crash of the daemon alone, an open recovers writes no marker covers yet: the count that decides whether a directory may be
+/// removed counts them too.
+#[tokio::test]
+async fn owed_blocks_counts_what_an_open_in_the_same_boot_would_recover() {
+    let dir = TempDir::new().unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1; 4096]).unwrap();
+    } // crash: no FLUSH, no checkpoint
+    assert_eq!(WriteCache::<Initializing>::owed_blocks(dir.path(), "test").unwrap(), 1);
+}
+
+/// A read over ublk answers every byte asked for or fails: its buffers are shared across devices.
+#[tokio::test]
+async fn a_short_block_fails_the_ublk_read() {
+    let h = V2Harness::new().await;
+    h.cache.write(0, &[0x11; 4096]).unwrap();
+    h.flush().await;
+    let pack = h.manifest().chunk_pack_ids(0).expect("chunk 0 has a pack")[0];
+    let mut entries = h.pack_index_cache.get_entries(pack).await.unwrap().to_vec();
+    let short = Bytes::from(vec![7u8; 100]);
+    entries[0].hash = crate::block::block_map::blake3_128(&short);
+    h.pack_index_cache.insert_entries(pack, &entries);
+    let V2Harness { cache, content_store, pack_index_cache, volume_manifest, dir: _dir, .. } = h;
+    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(1024 * 1024));
+    crate::block::cache::BlockCache::insert(clean_cache.as_ref(), entries[0].hash, short);
+    let handler = crate::block::handler::BlockHandler::new(
+        Arc::new(cache),
+        Arc::new(content_store),
+        clean_cache,
+        pack_index_cache,
+        volume_manifest,
+        1024 * 1024,
+        false,
+        Arc::new(crate::block::metrics::ExportMetrics::new()),
+        Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits())),
+        Arc::new(tokio::sync::Notify::new()),
+        0,
+        None,
+    );
+    let mut buf = vec![0xEE_u8; 4096];
+    let got = handler.read_into(0, 4096, &mut buf).await;
+    assert!(got.is_err(), "a 100-byte block answered as a whole read: {got:?}");
 }
 
 /// Block 0 of a two-version volume: `0x11` in an older pack, `0x22` in the newest, neither on the local SSD. Returns the newest pack.

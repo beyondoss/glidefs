@@ -11,7 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use crate::format::{
     self, DirEntry, ExtentHeader, ExtentIndex, ExtentLeaf, GroupDescriptor, InodeFlags,
     InodeNumber, ParsedInode, SuperBlock, BLOCK_SIZE, EXTENT_HEADER_MAGIC, EXTENT_NODE_SIZE,
-    GROUP_DESCRIPTOR_SIZE, INODE_DATA_SIZE, INODE_FIRST, INODE_ROOT, INODE_SIZE,
+    GROUP_DESCRIPTOR_SIZE, INODE_DATA_SIZE, INODE_FIRST, INODE_ROOT, INODE_SIZE, INODE_USED_SIZE,
     SMALL_SYMLINK_SIZE, TYPE_MASK, XATTR_HEADER_MAGIC,
 };
 
@@ -67,7 +67,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Read a single 4096-byte block.
-    fn read_block(&mut self, block_num: u64) -> io::Result<[u8; BLOCK_SIZE as usize]> {
+    pub(crate) fn read_block(&mut self, block_num: u64) -> io::Result<[u8; BLOCK_SIZE as usize]> {
         self.inner.seek(SeekFrom::Start(block_num * BLOCK_SIZE))?;
         let mut buf = [0u8; BLOCK_SIZE as usize];
         self.inner.read_exact(&mut buf)?;
@@ -106,8 +106,8 @@ impl<R: Read + Seek> Reader<R> {
         ParsedInode::read_from(&buf)
     }
 
-    /// Resolve an extent tree into a list of (physical_block, length) pairs.
-    fn resolve_extents(&mut self, block_data: &[u8; INODE_DATA_SIZE]) -> io::Result<Vec<(u64, u32)>> {
+    /// Resolve an extent tree into its extents, in logical order.
+    fn resolve_extents(&mut self, block_data: &[u8; INODE_DATA_SIZE]) -> io::Result<Vec<Extent>> {
         let header = ExtentHeader::read_from(block_data);
         if header.magic != EXTENT_HEADER_MAGIC {
             return Err(io::Error::new(
@@ -132,7 +132,7 @@ impl<R: Read + Seek> Reader<R> {
             for i in 0..header.entries as usize {
                 let off = EXTENT_NODE_SIZE + i * EXTENT_NODE_SIZE;
                 let leaf = ExtentLeaf::read_from(&block_data[off..]);
-                extents.push((leaf.start, u32::from(leaf.length)));
+                extents.push(Extent::from(&leaf));
             }
             Ok(extents)
         } else {
@@ -184,43 +184,42 @@ impl<R: Read + Seek> Reader<R> {
                 for j in 0..leaf_header.entries as usize {
                     let loff = EXTENT_NODE_SIZE + j * EXTENT_NODE_SIZE;
                     let leaf = ExtentLeaf::read_from(&leaf_block[loff..]);
-                    extents.push((leaf.start, u32::from(leaf.length)));
+                    extents.push(Extent::from(&leaf));
                 }
             }
             Ok(extents)
         }
     }
 
+    /// The inode's extents, `None` where its data is not in blocks of the device (empty, or in the inode).
+    pub(crate) fn extents(&mut self, inode: &ParsedInode) -> io::Result<Option<Vec<Extent>>> {
+        if inode.size == 0 || !inode.flags.contains(InodeFlags::EXTENTS) {
+            return Ok(None);
+        }
+        self.resolve_extents(&inode.block).map(Some)
+    }
+
     /// Read file data for an inode. Returns the complete file content.
     pub fn read_data(&mut self, inode: &ParsedInode) -> io::Result<Vec<u8>> {
-        if inode.size == 0 {
-            return Ok(Vec::new());
-        }
-
-        if inode.flags.contains(InodeFlags::INLINE_DATA) {
-            return self.read_inline_data(inode);
-        }
-
         let mut data = Vec::with_capacity(inode.size as usize);
-        let mut reader = self.extent_reader(inode)?;
-        reader.read_to_end(&mut data)?;
+        self.data_reader(inode)?.read_to_end(&mut data)?;
         Ok(data)
     }
 
     /// Stream file data to a writer without buffering the full file.
     pub fn read_data_to<W: Write>(&mut self, inode: &ParsedInode, w: &mut W) -> io::Result<u64> {
+        io::copy(&mut self.data_reader(inode)?, w)
+    }
+
+    /// A stream of the inode's `size` bytes.
+    pub(crate) fn data_reader<'a>(&'a mut self, inode: &ParsedInode) -> io::Result<Box<dyn Read + 'a>> {
         if inode.size == 0 {
-            return Ok(0);
+            return Ok(Box::new(io::empty()));
         }
-
         if inode.flags.contains(InodeFlags::INLINE_DATA) {
-            let data = self.read_inline_data(inode)?;
-            w.write_all(&data)?;
-            return Ok(data.len() as u64);
+            return Ok(Box::new(io::Cursor::new(self.read_inline_data(inode)?)));
         }
-
-        let mut reader = self.extent_reader(inode)?;
-        io::copy(&mut reader, w)
+        Ok(Box::new(self.extent_reader(inode)?))
     }
 
     /// Create a streaming `ExtentReader` for an extent-based inode.
@@ -249,16 +248,10 @@ impl<R: Read + Seek> Reader<R> {
         if size > INODE_DATA_SIZE {
             // The xattr inline area starts with a 4-byte magic, then xattr entries.
             // The "system.data" xattr holds the overflow bytes.
-            let magic = u32::from_le_bytes([
-                inode.xattr_inline[0], inode.xattr_inline[1],
-                inode.xattr_inline[2], inode.xattr_inline[3],
-            ]);
-            if magic == XATTR_HEADER_MAGIC {
-                let mut xattrs = BTreeMap::new();
-                format::get_xattrs(&inode.xattr_inline[4..], &mut xattrs, 0);
-                if let Some(overflow) = xattrs.get("system.data") {
-                    data.extend_from_slice(overflow);
-                }
+            let mut xattrs = BTreeMap::new();
+            inline_xattrs(inode, &mut xattrs);
+            if let Some(overflow) = xattrs.get("system.data") {
+                data.extend_from_slice(overflow);
             }
         }
 
@@ -303,14 +296,7 @@ impl<R: Read + Seek> Reader<R> {
     pub fn read_xattrs(&mut self, inode: &ParsedInode) -> io::Result<BTreeMap<String, Vec<u8>>> {
         let mut xattrs = BTreeMap::new();
 
-        // Inline xattrs from extra inode space
-        let magic = u32::from_le_bytes([
-            inode.xattr_inline[0], inode.xattr_inline[1],
-            inode.xattr_inline[2], inode.xattr_inline[3],
-        ]);
-        if magic == XATTR_HEADER_MAGIC {
-            format::get_xattrs(&inode.xattr_inline[4..], &mut xattrs, 0);
-        }
+        inline_xattrs(inode, &mut xattrs);
 
         // Block xattrs
         if inode.xattr_block_low != 0 {
@@ -458,8 +444,17 @@ impl<R: Read + Seek> Reader<R> {
     ) -> io::Result<()> {
         let file_type = entry.mode & TYPE_MASK;
 
+        // Such a name reads as a deletion in a layer: the tar cannot carry the file.
+        let name = entry.path.rsplit_once('/').map_or(entry.path.as_str(), |(_, name)| name);
+        if name.starts_with(".wh.") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: a file named like an OCI whiteout cannot be exported to a layer", entry.path),
+            ));
+        }
+
         // Hard link detection: if we've seen this inode before and it has links > 1
-        if entry.links_count > 1 && file_type == format::S_IFREG {
+        if entry.links_count > 1 && file_type != format::S_IFDIR {
             if let Some(first_path) = seen_inodes.get(&entry.inode_number) {
                 let mut header = tar::Header::new_gnu();
                 header.set_entry_type(tar::EntryType::Link);
@@ -489,18 +484,8 @@ impl<R: Read + Seek> Reader<R> {
                 append_pax_xattrs(builder, &entry.xattrs)?;
 
                 // Stream file data without buffering the entire file.
-                if entry.size == 0 {
-                    builder.append_data(&mut header, &entry.path, io::empty())?;
-                } else {
-                    let inode = self.read_inode(entry.inode_number)?;
-                    if inode.flags.contains(InodeFlags::INLINE_DATA) {
-                        let data = self.read_inline_data(&inode)?;
-                        builder.append_data(&mut header, &entry.path, &data[..])?;
-                    } else {
-                        let mut reader = self.extent_reader(&inode)?;
-                        builder.append_data(&mut header, &entry.path, &mut reader)?;
-                    }
-                }
+                let inode = self.read_inode(entry.inode_number)?;
+                builder.append_data(&mut header, &entry.path, Exactly(self.data_reader(&inode)?, entry.size))?;
             }
             format::S_IFDIR => {
                 header.set_entry_type(tar::EntryType::Directory);
@@ -596,69 +581,148 @@ pub(crate) fn append_pax_xattrs<W: Write>(
     )
 }
 
-/// Streaming reader over extent-based file data. Reads blocks on demand
-/// without buffering the entire file, suitable for large files in `to_tar`.
+/// The inline xattr area starts after the inode's `extra_isize` bytes: 24 as this crate writes it, 32 as Linux does.
+fn inline_xattrs(inode: &ParsedInode, xattrs: &mut BTreeMap<String, Vec<u8>>) {
+    let start = (128 + usize::from(inode.extra_isize)).saturating_sub(INODE_USED_SIZE);
+    let Some(area) = inode.xattr_inline.get(start..) else {
+        return;
+    };
+    if area.len() >= 4 && u32::from_le_bytes([area[0], area[1], area[2], area[3]]) == XATTR_HEADER_MAGIC {
+        format::get_xattrs(&area[4..], xattrs, 0);
+    }
+}
+
+/// A run of a file's blocks. An extent longer than 32768 is allocated but unwritten: it reads as zeros.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Extent {
+    pub(crate) logical: u64,
+    pub(crate) physical: u64,
+    pub(crate) blocks: u64,
+    pub(crate) written: bool,
+}
+
+impl From<&ExtentLeaf> for Extent {
+    fn from(leaf: &ExtentLeaf) -> Self {
+        let written = leaf.length <= 32768;
+        let blocks = u64::from(leaf.length) - if written { 0 } else { 32768 };
+        Extent { logical: u64::from(leaf.block), physical: leaf.start, blocks, written }
+    }
+}
+
+/// Streaming reader over extent-based file data, holes included. Reads on demand
+/// without buffering the file, suitable for large files in `to_tar`.
 struct ExtentReader<'a, R: Read + Seek> {
     inner: &'a mut R,
-    extents: Vec<(u64, u32)>,
-    remaining: u64,
-    extent_idx: usize,
-    block_in_extent: u32,
-    offset_in_block: usize,
-    block_buf: [u8; BLOCK_SIZE as usize],
-    block_loaded: bool,
+    extents: Vec<Extent>,
+    size: u64,
+    pos: u64,
+    next: usize,
 }
 
 impl<'a, R: Read + Seek> ExtentReader<'a, R> {
-    fn new(inner: &'a mut R, extents: Vec<(u64, u32)>, size: u64) -> Self {
-        ExtentReader {
-            inner,
-            extents,
-            remaining: size,
-            extent_idx: 0,
-            block_in_extent: 0,
-            offset_in_block: 0,
-            block_buf: [0u8; BLOCK_SIZE as usize],
-            block_loaded: false,
-        }
+    fn new(inner: &'a mut R, extents: Vec<Extent>, size: u64) -> Self {
+        ExtentReader { inner, extents, size, pos: 0, next: 0 }
     }
 }
 
 impl<R: Read + Seek> Read for ExtentReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 || self.extent_idx >= self.extents.len() {
+        // The first extent that ends after `pos`.
+        while self.extents.get(self.next).is_some_and(|e| (e.logical + e.blocks) * BLOCK_SIZE <= self.pos) {
+            self.next += 1;
+        }
+        let extent = self.extents.get(self.next);
+        let (end, from) = match extent {
+            Some(e) if e.logical * BLOCK_SIZE <= self.pos => (
+                (e.logical + e.blocks) * BLOCK_SIZE,
+                e.written.then(|| e.physical * BLOCK_SIZE + (self.pos - e.logical * BLOCK_SIZE)),
+            ),
+            // A hole, up to the next extent or the end of the file.
+            Some(e) => (e.logical * BLOCK_SIZE, None),
+            None => (self.size, None),
+        };
+        let n = (buf.len() as u64).min(end.min(self.size).saturating_sub(self.pos)) as usize;
+        if n == 0 {
             return Ok(0);
         }
-
-        if !self.block_loaded {
-            let (phys_block, _) = self.extents[self.extent_idx];
-            let block_num = phys_block + u64::from(self.block_in_extent);
-            self.inner.seek(SeekFrom::Start(block_num * BLOCK_SIZE))?;
-            self.inner.read_exact(&mut self.block_buf)?;
-            self.block_loaded = true;
-            self.offset_in_block = 0;
-        }
-
-        let available = (BLOCK_SIZE as usize - self.offset_in_block)
-            .min(self.remaining as usize);
-        let n = buf.len().min(available);
-        buf[..n].copy_from_slice(
-            &self.block_buf[self.offset_in_block..self.offset_in_block + n],
-        );
-        self.offset_in_block += n;
-        self.remaining -= n as u64;
-
-        // Advance to next block if this one is consumed.
-        if self.offset_in_block >= BLOCK_SIZE as usize {
-            self.block_in_extent += 1;
-            let (_, length) = self.extents[self.extent_idx];
-            if self.block_in_extent >= length {
-                self.extent_idx += 1;
-                self.block_in_extent = 0;
+        match from {
+            Some(offset) => {
+                self.inner.seek(SeekFrom::Start(offset))?;
+                self.inner.read_exact(&mut buf[..n])?;
             }
-            self.block_loaded = false;
+            None => buf[..n].fill(0),
         }
-
+        self.pos += n as u64;
         Ok(n)
+    }
+}
+
+/// `len` bytes of the reader, or an error: a tar entry shorter than its header corrupts every entry after it.
+struct Exactly<R>(R, u64);
+
+impl<R: Read> Read for Exactly<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n == 0 && self.1 != 0 && !buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "file data is shorter than its size"));
+        }
+        self.1 = self.1.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Holes and unwritten extents read as zeros, at their place in the file.
+    #[test]
+    fn a_sparse_file_reads_as_its_size_with_zeros_in_the_holes() {
+        use crate::writer::{File, Writer};
+        let block = BLOCK_SIZE as usize;
+        let mut w = Writer::new(Cursor::new(Vec::new()), &[]);
+        w.create("f", &File { mode: format::S_IFREG | 0o644, size: BLOCK_SIZE as i64, ..Default::default() }).unwrap();
+        w.write_all(&vec![7u8; block]).unwrap();
+        let mut image = w.close().unwrap().into_inner();
+        let mut r = Reader::new(Cursor::new(&image)).unwrap();
+        let ino = r.walk().unwrap().iter().find(|e| e.path == "f").unwrap().inode_number;
+        let at = r.inode_offset(ino).unwrap() as usize;
+        // Three blocks and 10 bytes long, with the one block of data second.
+        let size = 3 * block + 10;
+        image[at + 4..at + 8].copy_from_slice(&(size as u32).to_le_bytes());
+        let leaf = at + 40 + 12;
+        image[leaf..leaf + 4].copy_from_slice(&1u32.to_le_bytes());
+        for (length, data) in [(1u16, 7u8), (32768 + 1, 0)] {
+            image[leaf + 4..leaf + 6].copy_from_slice(&length.to_le_bytes());
+            let mut r = Reader::new(Cursor::new(&image)).unwrap();
+            let inode = r.read_inode(ino).unwrap();
+            let mut want = vec![0u8; size];
+            want[block..2 * block].fill(data);
+            assert_eq!(r.read_data(&inode).unwrap(), want, "extent length {length}");
+        }
+    }
+
+    /// Linux puts the inline xattrs 32 bytes past the inode's first 128, this crate's writer 24.
+    #[test]
+    fn xattrs_are_read_where_extra_isize_says() {
+        use crate::writer::{File, Writer};
+        let mut w = Writer::new(Cursor::new(Vec::new()), &[]);
+        let xattrs = BTreeMap::from([("user.k".to_string(), b"value".to_vec())]);
+        w.create("f", &File { mode: format::S_IFREG | 0o644, xattrs: xattrs.clone(), ..Default::default() }).unwrap();
+        let mut image = w.close().unwrap().into_inner();
+        let mut r = Reader::new(Cursor::new(&image)).unwrap();
+        let ino = r.walk().unwrap().iter().find(|e| e.path == "f").unwrap().inode_number;
+        let at = r.inode_offset(ino).unwrap() as usize;
+        // Start the area 8 bytes on, as Linux does: the magic and the entry move, the value stays at the inode's end, so its
+        // offset from the first entry is 8 less.
+        let head = image[at + 152..at + 184].to_vec();
+        image[at + 152..at + 184].fill(0);
+        image[at + 160..at + 192].copy_from_slice(&head);
+        let value_offs = u16::from_le_bytes([image[at + 166], image[at + 167]]) - 8;
+        image[at + 166..at + 168].copy_from_slice(&value_offs.to_le_bytes());
+        image[at + 128..at + 130].copy_from_slice(&32u16.to_le_bytes());
+        let walked = Reader::new(Cursor::new(&image)).unwrap().walk().unwrap();
+        assert_eq!(walked.iter().find(|e| e.path == "f").unwrap().xattrs, xattrs);
     }
 }

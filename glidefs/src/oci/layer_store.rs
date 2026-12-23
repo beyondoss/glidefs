@@ -45,7 +45,7 @@ fn digest_hex(digest: &str) -> &str {
 
 /// The version of the layer conversion. Raise it whenever the converter writes other bytes for the same tar
 /// (`the_layer_conversion_is_the_one_its_version_names` fails until you do).
-const LAYER_CONVERSION: u32 = 2;
+const LAYER_CONVERSION: u32 = 3;
 
 /// The name a layer is stored, claimed, marked and described under: `{digest}.c{N}`. [`hold_layer_for_publish`], [`release_layers`]
 /// and [`ensure_layer_stored`] take the OCI digest and apply it; an [`ImageDescriptor`] and every `*_key` / path function hold ids.
@@ -439,7 +439,7 @@ mod tests {
         let image = convert_layer_to_ext4(tar, std::io::Cursor::new(Vec::new()), &layer_options("pinned", 64 * 1024 * 1024)).unwrap();
         assert_eq!(
             (LAYER_CONVERSION, blake3::hash(&image.into_inner()).to_hex().to_string()),
-            (2, "48d8a5878d545ba7c59489099198df096279271f5df1c442dd750370c4e6c00f".to_string()),
+            (3, "48d8a5878d545ba7c59489099198df096279271f5df1c442dd750370c4e6c00f".to_string()),
         );
     }
 

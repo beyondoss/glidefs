@@ -152,6 +152,8 @@ mut_expired_cut_writes = []
 mut_store_config_unchecked = []
 
 # A block not present locally is read from the local file:.
+# mut_delta_any_longer_list_is_appended: see kernels/src/chunk_delta.rs
+mut_delta_any_longer_list_is_appended = []
 mut_absent_block_reads_local = []
 # A block the pack index names, not in the clean cache, reads as zeros.
 mut_named_block_reads_zero = []
@@ -276,6 +278,7 @@ mut_damaged_record_accepted = []
 mut_damaged_slot_unwritten = []
 mut_wal_fragment_is_a_record = []
 mut_wal_resume_needs_intact = []
+mut_wal_resume_any_writer = []
 mut_old_record_is_unwritten = []
 mut_damaged_dir_dropped_under_mark = []
 # A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
@@ -713,6 +716,14 @@ mut_c2_close_owed = []
 mut_c2_resume_done = []
 # A detach that arrives during another's teardown reports: the same theorem.
 mut_c2_closing_done = []
+# `local_debt`: what a node owes, read from disk and head. Each is red in Verus and in `kernels/tests/local_debt.rs`.
+mut_debt_forgets_disk = []
+mut_debt_ignores_mark = []
+mut_debt_unknown_is_nothing = []
+mut_debt_never_taken_up = []
+mut_dir_opens_as_any_volume = []
+mut_rollback_over_owed = []
+mut_id_gone_unacked = []
 # A create or attach is admitted over a cache that is still open: the same theorem.
 mut_c2_create_over_strand = []
 # A purge of a stranded export leaves the record: the same theorem.
@@ -1028,6 +1039,8 @@ mut_reopen_owes_nothing = []
 # An attach whose token is equal but whose holder differs writes nothing (write == seize): `reconcile` cannot see a holder change.
 mut_attach_skips_holder_change = []
 mut_slot_lost_abandons = []
+# A writer with several unanswered writes remembers only the last: an earlier one that lands reads as a peer's.
+mut_only_last_sent_is_ours = []
 mut_slot_lost_ignores_v_own = []
 mut_step_changes_inc = []
 mut_step_takes_unowned_field_from_writer = []
@@ -1092,4 +1105,5 @@ trybuild = "1"
 verify = true
 
 [lints.rust]
+unused_must_use = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

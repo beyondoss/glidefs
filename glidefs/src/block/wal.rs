@@ -595,7 +595,7 @@ impl Wal {
 
     /// Every record of a WAL, in file order: intact (with its counters) or bad (complete or short), and what each bad one looked like.
     /// A read error that is not a short record fails the replay (`flushing_file::replay_read_verdict`).
-    fn read_slots(reader: &mut impl Read) -> io::Result<(Vec<(bool, Option<Intact>)>, std::collections::HashMap<usize, (usize, bool)>)> {
+    fn read_slots(reader: &mut impl Read, whole: bool) -> io::Result<(Vec<(bool, Option<Intact>)>, std::collections::HashMap<usize, (usize, bool)>)> {
         use std::collections::HashMap;
         // Every record, in file order: intact (with its counters) or bad (complete or short).
         let mut slots: Vec<(bool, Option<Intact>)> = Vec::new();
@@ -623,7 +623,10 @@ impl Wal {
                     let next = (1..WAL_RECORD_BYTES).find(|&k| {
                         let rest = &bytes[at + k..];
                         let intact = rest.first_chunk::<WAL_RECORD_BYTES>().is_some_and(|r| matches!(Self::decode(r), Entry::Intact(_)));
-                        rest.starts_with(&magic) && glidefs_kernels::durability::wal_resumes(true, intact, slot_ends)
+                        // The magic and the session of the record that does not check, as far as they reach into both.
+                        let header = k.min(8).min(rest.len());
+                        let same_writer = rest[..header] == bytes[at..at + header];
+                        rest.starts_with(&magic) && glidefs_kernels::durability::wal_resumes(true, intact, slot_ends, whole, same_writer)
                     });
                     let (step, fragment) = glidefs_kernels::durability::wal_step(next.map(|k| k as u64), WAL_RECORD_BYTES as u64);
                     if fragment {
@@ -675,7 +678,7 @@ impl Wal {
         file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64))?;
         let mut reader = io::BufReader::new(file);
 
-        let (slots, bad_zero) = Self::read_slots(&mut reader)?;
+        let (slots, bad_zero) = Self::read_slots(&mut reader, whole)?;
 
         // From the end: the first intact record after each bad one, and the highest `done` among the intact records after it of its session.
         let mut tally = Tally::default();
@@ -842,7 +845,7 @@ mod tests {
         }
         let bytes = std::fs::read(&wal_path).unwrap();
         let mut reader = EioAfter(std::io::Cursor::new(bytes[WAL_HEADER_BYTES..].to_vec()));
-        let err = Wal::read_slots(&mut reader).err().expect("an I/O error is not a torn tail");
+        let err = Wal::read_slots(&mut reader, false).err().expect("an I/O error is not a torn tail");
         assert_eq!(err.raw_os_error(), Some(5));
     }
 
@@ -861,6 +864,26 @@ mod tests {
         }
         let mut bytes = std::fs::read(&wal_path).unwrap();
         bytes[WAL_HEADER_BYTES + 32] ^= 1;
+        std::fs::write(&wal_path, bytes).unwrap();
+        let err = Wal::replay_settled(&wal_path, 0).expect_err("the damaged record was passed over");
+        assert!(err.to_string().starts_with("local_file_damaged:"), "{err}");
+    }
+
+    /// A damaged record with the magic inside it and, behind it, less than a record that is no record's start: the same shape as two
+    /// short appends but for the header behind the inner magic. In a whole file it is judged, never passed over.
+    #[test]
+    fn a_damaged_record_holding_the_magic_before_a_short_tail_is_not_passed_over() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("magic-tail.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            let mut buf = Vec::new();
+            serialize_entry(&mut buf, 3, u64::from(WAL_MAGIC));
+            wal.append_batch(&mut buf).unwrap();
+        }
+        let mut bytes = std::fs::read(&wal_path).unwrap();
+        bytes[WAL_HEADER_BYTES + 32] ^= 1;
+        bytes.extend_from_slice(&[0xAB; 4]);
         std::fs::write(&wal_path, bytes).unwrap();
         let err = Wal::replay_settled(&wal_path, 0).expect_err("the damaged record was passed over");
         assert!(err.to_string().starts_with("local_file_damaged:"), "{err}");

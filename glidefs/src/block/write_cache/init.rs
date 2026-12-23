@@ -129,10 +129,7 @@ impl WriteCache<Initializing> {
         // Open or create data file for positional I/O (pread/pwrite)
         let data_path = config.data_path();
         let data_file = super::inner::SyncFile::open(&data_path, true, config.device_size)?;
-        let local_sync = LocalSync::new(&config.device_name, config.boot_path());
-        // What happened to the machine since these files were written decides what of them is believed (`durability::open_trust`).
-        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot()?;
-        let trust = open_trust(in_successor_passive_mode, opened_this_boot, sync_failed_this_boot);
+        let (local_sync, trust) = Self::open_trust_of(&config, in_successor_passive_mode)?;
 
         // Load block states (or create fresh)
         let num_blocks = config.num_blocks();
@@ -160,9 +157,7 @@ impl WriteCache<Initializing> {
         } else {
             std::collections::HashMap::new()
         };
-        // With no power lost and no predecessor appending, no write of the WAL was cut: a complete bad record is damage.
-        let whole = !in_successor_passive_mode && trust == Trust::PageCache;
-        let replay = Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly, whole)?;
+        let replay = Self::replay_as_opened(&wal_path, wal_min_seq, trust, in_successor_passive_mode)?;
         if !replay.entries.is_empty() {
             info!(entries = replay.entries.len(), min_seq = wal_min_seq + 1, "replaying WAL entries");
         }
@@ -499,6 +494,20 @@ impl WriteCache<Initializing> {
         })
     }
 
+    /// What happened to the machine since this export's files were written decides what of them is believed (`durability::open_trust`).
+    fn open_trust_of(config: &WriteCacheConfig, passive: bool) -> Result<(LocalSync, Trust), CacheError> {
+        let local_sync = LocalSync::new(&config.device_name, config.boot_path());
+        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot()?;
+        Ok((local_sync, open_trust(passive, opened_this_boot, sync_failed_this_boot)))
+    }
+
+    /// The WAL's replay as an open under `trust` judges it: [`Self::open`] recovers it and [`Self::owed_blocks`] counts it.
+    fn replay_as_opened(wal_path: &std::path::Path, min_sequence: u64, trust: Trust, passive: bool) -> Result<crate::block::wal::Replay, CacheError> {
+        // With no power lost and no predecessor appending, no write of the WAL was cut: a complete bad record is damage.
+        let whole = !passive && trust == Trust::PageCache;
+        Wal::replay_outcome(wal_path, min_sequence, trust == Trust::DurableOnly, whole)
+    }
+
     /// The fencing token this export held when the process last ran (`WriteCacheConfig::token_path`), `0/0` when none was ever granted.
     /// A restarted writer is the same writer: it recovers its token, so its syncs are stamped when the store still carries it and refused
     /// when a newer holder took the volume. A file that cannot be read or does not check is an error, never `0/0`.
@@ -543,32 +552,63 @@ impl WriteCache<Initializing> {
         Ok(f)
     }
 
+    /// `name`'s `.meta` as [`Self::open`] would load it, sized from the file itself, and the config it names. `None`: there is no `.meta`.
+    #[allow(clippy::type_complexity)]
+    fn persisted(cache_dir: &std::path::Path, name: &str) -> Result<(WriteCacheConfig, Option<(SparseStateMap, u64, u64)>), CacheError> {
+        let mut config = WriteCacheConfig { cache_dir: cache_dir.to_path_buf(), device_name: name.to_string(), device_size: 0, block_size: 0 };
+        let Some(meta) = CacheInner::read_metadata(&config.metadata_path())? else { return Ok((config, None)) };
+        // magic, version, device size, block size (`CacheInner::load_metadata`, which checks them).
+        let header = meta.get(..28).ok_or_else(CacheError::invalid_metadata)?;
+        config.device_size = u64::from_le_bytes(header[12..20].try_into().expect("8 bytes"));
+        config.block_size = usize::try_from(u64::from_le_bytes(header[20..28].try_into().expect("8 bytes"))).map_err(|_| CacheError::invalid_metadata())?;
+        config.validate()?;
+        let loaded = CacheInner::load_metadata(&config)?;
+        Ok((config, Some(loaded)))
+    }
+
     /// The blocks of `name` whose only copy may be in `cache_dir`, counted as [`Self::open`] would count them and reading only: the blocks the
     /// `.meta` lists dirty or syncing, those the WAL marks above it, and one for a flush file (a flush that did not finish). Every size comes
     /// from the files. An error means nothing can be said: a `.meta` or WAL that does not read, or a WAL with a corrupt record.
     pub(crate) fn owed_blocks(cache_dir: &std::path::Path, name: &str) -> Result<u64, CacheError> {
         use glidefs_kernels::flush_kernel::Phase;
-        let mut config = WriteCacheConfig { cache_dir: cache_dir.to_path_buf(), device_name: name.to_string(), device_size: 0, block_size: 0 };
+        let (config, meta) = Self::persisted(cache_dir, name)?;
         let mut owed = std::collections::HashSet::new();
         let (mut persisted_max_seq, mut rotation_seq) = (0, 0);
-        if let Some(meta) = CacheInner::read_metadata(&config.metadata_path())? {
-            // magic, version, device size, block size (`CacheInner::load_metadata`, which checks them).
-            let header = meta.get(..28).ok_or_else(CacheError::invalid_metadata)?;
-            config.device_size = u64::from_le_bytes(header[12..20].try_into().expect("8 bytes"));
-            config.block_size = usize::try_from(u64::from_le_bytes(header[20..28].try_into().expect("8 bytes"))).map_err(|_| CacheError::invalid_metadata())?;
-            config.validate()?;
-            let (map, max_seq, rotation) = CacheInner::load_metadata(&config)?;
+        if let Some((map, max_seq, rotation)) = meta {
             (persisted_max_seq, rotation_seq) = (max_seq, rotation);
             owed.extend(map.iter_present().filter(|(_, st)| matches!(crate::block::block_map::phase_of_raw(*st), Phase::Dirty | Phase::Syncing)).map(|(i, _)| i as u64));
         }
         let floor = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
-        let replay = Wal::replay_outcome(&config.wal_path(), floor, true, false)?;
+        // Judged as `open` judges it: after a crash of the process alone the page cache holds every write, so every record counts.
+        let (_, trust) = Self::open_trust_of(&config, false)?;
+        let replay = Self::replay_as_opened(&config.wal_path(), floor, trust, false)?;
         if replay.corrupt_records > 0 {
             return Err(crate::block::local_record::damaged(&config.wal_path(), CORRUPT_RECORD));
         }
         owed.extend(replay.entries.iter().map(|e| e.block_index));
         let flushing = config.flushing_path().try_exists()?;
         Ok(owed.len() as u64 + u64::from(flushing))
+    }
+
+    /// Whether [`Self::open`] would refuse to recover `name`'s WAL (`durability::recover_plan`), reading only: this node cannot publish what the
+    /// directory holds until the refusal goes. A `.meta`, WAL or boot record that does not read is an error.
+    pub(crate) fn recovery_refused(cache_dir: &std::path::Path, name: &str) -> Result<bool, CacheError> {
+        use glidefs_kernels::durability::{RecoverFacts, Recover, recover_plan, replay_floor};
+        let (config, meta) = Self::persisted(cache_dir, name)?;
+        let (persisted_max_seq, rotation_seq) = meta.map_or((0, 0), |(_, max_seq, rotation)| (max_seq, rotation));
+        let (opened_this_boot, sync_failed_this_boot) = LocalSync::new(name, config.boot_path()).this_boot()?;
+        let trust = open_trust(false, opened_this_boot, sync_failed_this_boot);
+        let replay = Wal::replay_outcome(&config.wal_path(), replay_floor(persisted_max_seq, rotation_seq), trust == Trust::DurableOnly, trust == Trust::PageCache)?;
+        let plan = recover_plan(RecoverFacts {
+            flushing_exists: config.flushing_path().try_exists()?,
+            passive: false,
+            wal_corrupt: replay.corrupt_records > 0,
+            wal_torn: replay.torn_tails > 0,
+            trust,
+            persisted_max_seq,
+            wal_max_seq: replay.max_seq_seen,
+        });
+        Ok(matches!(plan, Recover::Refuse))
     }
 
     /// What an earlier export left in `config`'s directory, and the kernel's verdict on opening a fresh cache over it.

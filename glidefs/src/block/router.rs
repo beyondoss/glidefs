@@ -210,6 +210,11 @@ pub enum RouterError {
     #[error("still_attached: '{0}' is attached on this node; detach it before accepting a cache loss")]
     StillAttached(String),
 
+    /// This node still holds unpublished writes of the volume `name` of `pool`, or a writer mark for them (`local_debt`): it accepts no loss of
+    /// them, and opens no other volume over their directory. A detach of that volume publishes them.
+    #[error("node_owes: this node still owes '{name}' of pool '{pool}'; detach it here first")]
+    NodeOwes { name: String, pool: String },
+
     /// A rollback named a writer attach whose mark no longer stands: another writer has attached since the refusal it answers.
     #[error("mark_moved: another writer of '{0}' attached since the cache loss was reported; nothing was rolled back (attach again to read the mark that stands)")]
     MarkMoved(String),
@@ -757,6 +762,37 @@ enum Only {
     Owed(u128),
 }
 
+/// `{name}.pool`: whose a directory is. `pool`, then the incarnation and `ro`/`rw`; a record with the pool alone is an earlier release's,
+/// whose incarnation is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirRecord {
+    pool: String,
+    inc: Option<u128>,
+    readonly: bool,
+}
+
+impl DirRecord {
+    fn encode(&self) -> String {
+        match self.inc {
+            Some(inc) => format!("{}\n{inc:032x}\n{}", self.pool, if self.readonly { "ro" } else { "rw" }),
+            None => self.pool.clone(),
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let mut lines = std::str::from_utf8(bytes).ok()?.split('\n');
+        let pool = lines.next().filter(|p| !p.is_empty())?.to_string();
+        let Some(inc) = lines.next() else { return Some(Self { pool, inc: None, readonly: false }) };
+        let inc = Some(u128::from_str_radix(inc, 16).ok()?);
+        let readonly = match lines.next()? {
+            "ro" => true,
+            "rw" => false,
+            _ => return None,
+        };
+        lines.next().is_none().then_some(Self { pool, inc, readonly })
+    }
+}
+
 /// The exports this node owns a device for, and the recoveries that could not even start: `boot_verdict`'s inputs.
 #[derive(Debug)]
 pub struct LocalExports {
@@ -1069,6 +1105,7 @@ pub struct ExportRouter {
 // is swept by `remove_local_files`. The write trace (`GLIDEFS_WRITE_TRACE_DIR`) is an operator's diagnostic output in a directory of the operator's,
 // not volume state, and is not removed.
 use glidefs_kernels::local_files::{LOCAL_FILE_EXTS, OwnFile, ProbeFile};
+use glidefs_kernels::local_debt::{Debt, Open, Step};
 
 /// Remove a file the export owns (`local_files::own_file` named it: the token, not a caller's path, says what goes). A file that is not there is gone
 /// already (`Ok`); any other failure is returned, never logged and dropped.
@@ -1948,7 +1985,13 @@ impl ExportRouter {
             Some(read) => {
                 let (g, l) = WriteCache::<crate::block::state::Initializing>::read_held_token(config)?;
                 let tok = crate::block::fence::compose_token(g, l);
-                glidefs_kernels::cache_loss::superseded(*read.head(), None, config.read_attach_id()?, self.node_holder()?, tok)
+                // The incarnation the directory records, when it records one (a damaged record is the head's to judge).
+                let inc = match self.local_record(name) {
+                    Ok(r) => r.and_then(|r| r.inc),
+                    Err(CacheError::LocalDamaged { .. }) => None,
+                    Err(e) => return Err(e.into()),
+                };
+                glidefs_kernels::cache_loss::superseded(*read.head(), inc, config.read_attach_id()?, self.node_holder()?, tok)
             }
             None => false,
         };
@@ -2627,7 +2670,14 @@ impl ExportRouter {
         use glidefs_kernels::export_lifecycle::{Fate, Recovery, boot_fate};
         let name = config.name.clone();
         debug_assert_eq!(hold.name(), name);
-        let (rec, message) = match self.create_export(config.clone(), readonly, None, None).await {
+        // A restart passes no flag: what the directory records of this volume holds. A record that cannot be read fails the recovery.
+        let recorded = self.local_record(&name).map(|r| r.is_some_and(|r| r.pool == config.s3_prefix() && r.readonly));
+        let readonly = readonly || matches!(recorded, Ok(true));
+        let opened = match recorded {
+            Ok(_) => self.create_export(config.clone(), readonly, None, None).await,
+            Err(e) => Err(e.into()),
+        };
+        let (rec, message) = match opened {
             Ok(()) => (Recovery::Recovered, String::new()),
             Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, e.to_string()),
             Err(e) => (Recovery::Failed, e.to_string()),
@@ -2635,6 +2685,14 @@ impl ExportRouter {
         // `saved` is true: the definition is the head's, written by the create that made it (T4.1).
         let fate = boot_fate(rec, true);
         if fate == Fate::Serve {
+            // The name is live in this process: what is still owed of it ends here, as the sweep would end it (`owed_fate`), and not at
+            // the sweep's next pass. Until then an attach is answered "yours" (an export already attached takes nothing over), and a
+            // detach before the pass would let the replay delete that volume's head.
+            if !cfg!(feature = "mut_recover_keeps_owed") {
+                for c in self.owed_for(&name) {
+                    self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(glidefs_kernels::object_owner::Owed::Live));
+                }
+            }
             self.withheld.remove(&name);
             return fate;
         }
@@ -2696,6 +2754,30 @@ impl ExportRouter {
         {
             return keep(e.to_string());
         }
+        // Withheld at boot because what it owes could not be told: told again now, so a volume that turns out to owe nothing is not opened.
+        if !self.exports.contains_key(name) && w.config.is_none() {
+            let unmapped = self.mapped_names().and_then(|m| Ok(!m.contains(name) && self.holds_attach_id(name)?));
+            let finished = match unmapped {
+                Ok(true) => match self.node_debt(name, None).await {
+                    Ok((owed, blocks)) => match glidefs_kernels::local_debt::step(owed) {
+                        Step::Done => self.forget_done(name, owed).map(|()| true),
+                        Step::Discard => self.discard_superseded(name, blocks).map(|()| true),
+                        Step::TakeUp | Step::Refuse => Ok(false),
+                    },
+                    Err(e) => Err(e),
+                },
+                other => other,
+            };
+            match finished {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.withheld.remove(name);
+                    info!(export = %name, "nothing is owed: no longer withheld");
+                    return;
+                }
+                Err(e) => return keep(e.to_string()),
+            }
+        }
         if !self.exports.contains_key(name) {
             let config = match &w.config {
                 Some(c) => c.clone(),
@@ -2741,25 +2823,28 @@ impl ExportRouter {
         !self.exports.contains_key(name) && (self.withheld.contains_key(name) || self.is_resizing(name))
     }
 
-    /// The pool a volume of this node was attached at: the node's own record (`{name}.pool` in `cache_dir`), written before the export is
-    /// served and removed with the volume's other local files. `None` when there is none, an error when it does not check. A name is never
-    /// mapped to a pool through the store (T4.1).
-    fn local_pool(&self, name: &str) -> Result<Option<String>, CacheError> {
+    /// Whose the directory of `name` is: the node's own record (`{name}.pool` in `cache_dir`), written before the export is served and removed with
+    /// the volume's other local files. `None` when there is none, an error when it does not check. A name is never mapped to a pool through the
+    /// store (T4.1).
+    fn local_record(&self, name: &str) -> Result<Option<DirRecord>, CacheError> {
         const WHAT: &str = "the pool record; an attach naming the pool writes it again";
         let path = self.cache_dir.join(format!("{name}.pool"));
         let Some(b) = crate::block::local_record::read(&path, None, WHAT)? else { return Ok(None) };
-        String::from_utf8(b).ok().filter(|p| !p.is_empty()).map(Some).ok_or_else(|| crate::block::local_record::damaged(&path, WHAT))
+        DirRecord::parse(&b).map(Some).ok_or_else(|| crate::block::local_record::damaged(&path, WHAT))
     }
 
-    /// Record the pool of an export this node serves (`{name}.pool`): temporary file, fsync, rename, directory fsync, so a restart reads the old
-    /// record or the new, never a torn one. Idempotent: the same pool is a read and no write. A failure is the create's (it is not served).
-    async fn write_local_pool(&self, name: &str, pool: &str) -> Result<(), RouterError> {
+    fn local_pool(&self, name: &str) -> Result<Option<String>, CacheError> {
+        Ok(self.local_record(name)?.map(|r| r.pool))
+    }
+
+    /// Record whose directory an export this node serves is: temporary file, fsync, rename, directory fsync, so a restart reads the old record or
+    /// the new, never a torn one. Idempotent: the same record is a read and no write. A failure is the create's (it is not served).
+    async fn write_local_record(&self, name: &str, record: &DirRecord) -> Result<(), RouterError> {
         let dir = self.cache_dir.clone();
-        let (name, pool) = (name.to_string(), pool.to_string());
+        let (name, record) = (name.to_string(), crate::block::local_record::seal(record.encode().as_bytes()));
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::io::Write;
             let final_path = dir.join(format!("{name}.pool"));
-            let record = crate::block::local_record::seal(pool.as_bytes());
             if matches!(std::fs::read(&final_path), Ok(held) if held == record) {
                 return Ok(());
             }
@@ -2774,6 +2859,137 @@ impl ExportRouter {
         .await
         .map_err(|e| RouterError::Io(std::io::Error::other(format!("pool record write did not finish: {e}"))))??;
         Ok(())
+    }
+
+    /// Whether the directory of `name` holds an attach id: the one file that says the node may owe the volume something. A clean detach removes
+    /// it, so a volume with nothing owed costs a `stat` and no store request.
+    fn holds_attach_id(&self, name: &str) -> Result<bool, RouterError> {
+        Ok(self.cache_dir.join(format!("{name}.attach")).try_exists()?)
+    }
+
+    /// The names whose directory holds an attach id.
+    fn attach_id_names(&self) -> Result<Vec<String>, RouterError> {
+        let dir = match std::fs::read_dir(&self.cache_dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut names = Vec::new();
+        for entry in dir {
+            let file = entry?.file_name();
+            if let Some(name) = file.to_str().and_then(|f| f.strip_suffix(".attach"))
+                && validate_export_name(name).is_ok()
+            {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
+    }
+
+    /// The names the node's device maps hold. A map that exists and cannot be used is an error (`local_record::read_device_map`): the set of
+    /// exports this node owns is unknown, which is not the same as none.
+    fn mapped_names(&self) -> Result<std::collections::HashSet<String>, RouterError> {
+        let mut names = std::collections::HashSet::new();
+        for file in [UBLK_DEVICE_MAP_FILE, NBD_DEVICE_MAP_FILE] {
+            names.extend(crate::block::local_record::read_device_map(&self.cache_dir.join(file))?.into_keys());
+        }
+        Ok(names)
+    }
+
+    /// What this node owes for the volume `name` whose directory it holds, and the unpublished blocks there: the one answer a detach, a boot, a
+    /// rollback and an attach of the name take (`local_debt::debt`). Read from the directory and the head, at the pool the directory records, or
+    /// `pool` when it records none (a create cut off before its record). An error is "cannot tell", never "nothing".
+    async fn node_debt(&self, name: &str, pool: Option<&str>) -> Result<(Debt, u64), RouterError> {
+        use glidefs_kernels::local_debt::{HeadSeen, debt, needs_head};
+        let config = WriteCacheConfig { cache_dir: self.cache_dir.clone(), device_name: name.to_string(), device_size: 0, block_size: 0 };
+        let local = config.read_attach_id();
+        let blocks = WriteCache::<crate::block::state::Initializing>::owed_blocks(&self.cache_dir, name);
+        let (seen_local, seen_blocks) = (local.as_ref().ok().copied(), blocks.as_ref().ok().copied());
+        if !needs_head(seen_blocks, seen_local) {
+            return Ok((debt(seen_blocks, seen_local, HeadSeen::NotRead, None, None, 0), 0));
+        }
+        let record = self.local_record(name)?;
+        let pool = record.as_ref().map(|r| r.pool.as_str()).or(pool).ok_or_else(|| RouterError::PoolRecordMissing(name.to_string()))?;
+        let head = self.content_store_for_prefix(pool).heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        let seen = head.as_ref().map_or(HeadSeen::Absent, |r| HeadSeen::Read(*r.head()));
+        let (generation, lease_revision) = WriteCache::<crate::block::state::Initializing>::read_held_token(&config)?;
+        let answer = debt(seen_blocks, seen_local, seen, record.and_then(|r| r.inc), self.node_holder()?, crate::block::fence::compose_token(generation, lease_revision));
+        if answer == Debt::Unknown {
+            local?;
+            blocks?;
+            return Err(RouterError::HeadAbsent(name.to_string()));
+        }
+        Ok((answer, seen_blocks.unwrap_or(0)))
+    }
+
+    /// Drop the attach id of a directory that owes nothing: nothing later asks the store about it.
+    fn forget_attach_id(&self, name: &str, _gone: glidefs_kernels::local_debt::IdGone) -> Result<(), RouterError> {
+        match std::fs::remove_file(self.cache_dir.join(format!("{name}.attach"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::forget_attach_id`] for a directory found to owe nothing (`local_debt::id_done`).
+    fn forget_done(&self, name: &str, owed: Debt) -> Result<(), RouterError> {
+        match glidefs_kernels::local_debt::id_done(owed) {
+            Some(gone) => self.forget_attach_id(name, gone),
+            None => Ok(()),
+        }
+    }
+
+    /// Remove the files of a superseded volume, its unpublished blocks counted and logged.
+    fn discard_superseded(&self, name: &str, dropped: u64) -> Result<(), RouterError> {
+        self.remove_local_files(name)?;
+        self.report_superseded(name, Some(dropped), false);
+        Ok(())
+    }
+
+    /// A detach of a name this process does not serve: take up what an earlier one left (`local_debt::step`). `Some`: it is finished here, with
+    /// the blocks dropped. `None`: the export is open again (or there was nothing), and the detach goes on.
+    async fn take_up(&self, name: &str, pool: Option<&str>) -> Result<Option<u64>, RouterError> {
+        let (owed, blocks) = self.node_debt(name, pool).await?;
+        match glidefs_kernels::local_debt::step(owed) {
+            Step::Done => {
+                self.forget_done(name, owed)?;
+                Ok(None)
+            }
+            Step::Discard => {
+                self.discard_superseded(name, blocks)?;
+                Ok(Some(blocks))
+            }
+            Step::TakeUp => {
+                let record = self.local_record(name)?;
+                let pool = record.as_ref().map(|r| r.pool.as_str()).or(pool).ok_or_else(|| RouterError::PoolRecordMissing(name.to_string()))?;
+                let config = self.read_definition(name, pool).await?.ok_or_else(|| RouterError::HeadAbsent(name.to_string()))?;
+                info!(export = %name, unpublished = blocks, "taking up the detach an earlier process left unfinished");
+                self.create_export(config, record.is_some_and(|r| r.readonly), None, None).await?;
+                Ok(None)
+            }
+            // `node_debt` answers what it cannot tell with its cause; a kernel that refuses anything else is refusing loud.
+            Step::Refuse => Err(RouterError::NodeOwes { name: name.to_string(), pool: pool.unwrap_or_default().to_string() }),
+        }
+    }
+
+    /// Before a create or an attach of `name` in `pool` opens anything: a directory that records another pool is another volume's. It is removed
+    /// when it owes nothing, else refused (`local_debt::open_step`).
+    async fn own_directory(&self, name: &str, pool: &str) -> Result<(), RouterError> {
+        let record = match self.local_record(name) {
+            Ok(Some(r)) if r.pool != pool => r,
+            // A damaged record says nothing about whose the directory is; the attach that names the pool writes it again.
+            Ok(_) | Err(CacheError::LocalDamaged { .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let (owed, blocks) = self.node_debt(name, None).await?;
+        match glidefs_kernels::local_debt::open_step(false, owed) {
+            Open::AsItIs => Ok(()),
+            Open::Afresh if owed == Debt::Superseded => self.discard_superseded(name, blocks),
+            Open::Afresh => {
+                info!(export = %name, pool = %record.pool, "removing the files of another volume of this name, which owes nothing");
+                self.remove_local_files(name)
+            }
+            Open::Refuse => Err(RouterError::NodeOwes { name: name.to_string(), pool: record.pool }),
+        }
     }
 
     /// The definition of a volume this node served, from the head at the pool the node recorded for it. `None`: no head there (a purged
@@ -2799,18 +3015,82 @@ impl ExportRouter {
     /// set on boot; everything else stays dormant in S3 and attaches on demand by `{pool, inc}` (`PUT /api/exports/{name}?intent=attach`). A
     /// fresh node (no maps) recovers nothing: correct, it attaches when a caller asks.
     pub async fn discover_local_exports(&self) -> Result<LocalExports, RouterError> {
+        self.discover(false).await
+    }
+
+    /// A handoff successor's half of a boot: the predecessor's snapshot lists only what it served, so what it had withheld, or was still
+    /// detaching, is found here as a restart finds it. A name already served is not looked at. Run once the predecessor's writes are over.
+    pub(crate) async fn take_up_unlisted(self: &Arc<Self>) {
+        let local = match self.discover(true).await {
+            Ok(local) => local,
+            Err(e) => {
+                crate::failloud::record(crate::failloud::Leak::DiscoveryFailed, "handoff", &e);
+                return;
+            }
+        };
+        for (name, message) in local.load_failed {
+            self.withhold_unreadable(&name, message);
+        }
+        for config in local.configs {
+            let name = config.name.clone();
+            if self.boot_recover(config).await != glidefs_kernels::export_lifecycle::Fate::Serve {
+                continue;
+            }
+            let device = match self.keep_device(&name).await {
+                Ok(true) => self.restore_device(&name).await,
+                other => other.map(|_| ()),
+            };
+            if let Err(e) = device {
+                error!(export = %name, error = %e, "the export is open and has no block device");
+            }
+        }
+    }
+
+    async fn discover(&self, skip_served: bool) -> Result<LocalExports, RouterError> {
         use futures::stream::{self, StreamExt};
 
         // Union of export names this node has a (ublk or nbd) device for. A map that exists and cannot be used fails the boot
         // (`local_record::read_device_map`): the set of exports this node owns is unknown, which is not the same as none.
-        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for file in [UBLK_DEVICE_MAP_FILE, NBD_DEVICE_MAP_FILE] {
-            names.extend(crate::block::local_record::read_device_map(&self.cache_dir.join(file))?.into_keys());
+        let mut names = self.mapped_names()?;
+        // And what no map names that the node still owes: a detach (or a create) an earlier process did not finish.
+        let mut load_failed = Vec::new();
+        for name in self.attach_id_names()? {
+            if names.contains(&name) || (skip_served && self.exports.contains_key(&name)) {
+                continue;
+            }
+            // Under the name's hold: an attach persists its id before it seizes, and must not lose it to this pass.
+            let Some(_hold) = self.hold_attach(&name) else { continue };
+            let judged = match self.node_debt(&name, None).await {
+                Ok((owed, blocks)) => match glidefs_kernels::local_debt::step(owed) {
+                    Step::Done => self.forget_done(&name, owed),
+                    Step::Discard => self.discard_superseded(&name, blocks),
+                    Step::TakeUp => {
+                        info!(export = %name, unpublished = blocks, "no device names it and this node still owes it: recovering it");
+                        names.insert(name.clone());
+                        Ok(())
+                    }
+                    Step::Refuse => Err(RouterError::HolderUnreadable { name: name.clone(), op: "boot" }),
+                },
+                Err(e) => Err(e),
+            };
+            match judged {
+                Ok(()) => {}
+                // No record and no map: the create never got as far as serving it, so nothing is unpublished. Its retry or its detach names the pool.
+                Err(e @ RouterError::PoolRecordMissing(_)) => warn!(export = %name, error = %e, "a create cut off before its pool record left an attach id"),
+                Err(e) => {
+                    warn!(export = %name, error = %e, "cannot tell what this node owes");
+                    load_failed.push((name, e.to_string()));
+                }
+            }
+        }
+
+        if skip_served {
+            names.retain(|name| !self.exports.contains_key(name));
         }
 
         if names.is_empty() {
-            info!("No local device-map entries — recovering no exports (fresh node / clean state)");
-            return Ok(LocalExports { configs: Vec::new(), load_failed: Vec::new() });
+            info!("No local device-map entries and nothing owed — recovering no exports (fresh node / clean state)");
+            return Ok(LocalExports { configs: Vec::new(), load_failed });
         }
 
         let total = names.len();
@@ -2829,7 +3109,6 @@ impl ExportRouter {
             .buffer_unordered(32)
             .collect()
             .await;
-        let mut load_failed = Vec::new();
         let mut configs: Vec<ExportConfig> = Vec::new();
         for l in loads {
             match l {
@@ -3202,6 +3481,8 @@ impl ExportRouter {
 
         // Create metrics for this export (created first so S3BlockStore can use it)
         let metrics = Arc::new(ExportMetrics::new());
+
+        self.own_directory(&name, config.s3_prefix()).await?;
 
         // Use per-export block size if specified, otherwise use global default
         let block_size = config.block_size_or(self.block_size);
@@ -3894,7 +4175,7 @@ impl ExportRouter {
             (None, None) => return Err(RouterError::Manifest(format!("export '{name}' holds no head: its incarnation is unknown"))),
         };
         // The node's own record of the pool, before the export is served: a restart finds the export's head by it (`load_local_export`).
-        if let Err(e) = self.write_local_pool(&name, &pool).await {
+        if let Err(e) = self.write_local_record(&name, &DirRecord { pool: pool.clone(), inc: Some(inc), readonly }).await {
             flush_handle.abort();
             if let Some(h) = &prefetch_handle {
                 h.abort();
@@ -4495,8 +4776,27 @@ impl ExportRouter {
     /// `rollbacks`; idempotent: a head with no mark answers it and writes nothing, so a repeat reads as the first did.
     pub async fn rollback_export(&self, name: &str, pool: &str, mark: u128, since: u64) -> Result<u64, RouterError> {
         validate_export_name(name)?;
-        if self.exports.contains_key(name) {
+        // Held as an attach holds it: nothing opens the volume here while its loss is accepted.
+        let _hold = self.hold_attach(name).ok_or_else(|| RouterError::StillAttached(name.to_string()))?;
+        if self.loc_of(name) != glidefs_kernels::detach_handoff::Loc::Absent {
             return Err(RouterError::StillAttached(name.to_string()));
+        }
+        // Nor on a node that still holds the writes (`local_debt::may_rollback`); a directory that records another pool is another volume's.
+        if self.holds_attach_id(name)? && !matches!(self.local_pool(name), Ok(Some(p)) if p != pool) {
+            let unopenable = |e: &CacheError| matches!(e, CacheError::LocalDamaged { .. } | CacheError::InvalidMetadata);
+            let (owed, unopenable) = match self.node_debt(name, Some(pool)).await {
+                Ok((Debt::Owed, _)) => match WriteCache::<crate::block::state::Initializing>::recovery_refused(&self.cache_dir, name) {
+                    Ok(refused) => (Debt::Owed, refused),
+                    Err(e) if unopenable(&e) => (Debt::Owed, true),
+                    Err(e) => return Err(e.into()),
+                },
+                Ok((owed, _)) => (owed, false),
+                Err(RouterError::Cache(e)) if unopenable(&e) => (Debt::Unknown, true),
+                Err(e) => return Err(e),
+            };
+            if !glidefs_kernels::local_debt::may_rollback(owed, unopenable) {
+                return Err(RouterError::NodeOwes { name: name.to_string(), pool: pool.to_string() });
+            }
         }
         let heads = self.content_store_for_prefix(pool).heads()?;
         match heads.rollback(name, mark, since).await {
@@ -6227,6 +6527,11 @@ impl ExportRouter {
             return Err(RouterError::ExportNotFound(name.to_string()));
         }
         self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Promote, name, generation, lease_revision).await?;
+        // The record first: a restart after the answer opens it read-write.
+        let held = self.exports.get(name).map(|e| (e.value().pool.clone(), e.value().inc, e.value().readonly));
+        if let Some((pool, inc, true)) = held {
+            self.write_local_record(name, &DirRecord { pool, inc: Some(inc), readonly: false }).await?;
+        }
         let mut entry = self
             .exports
             .get_mut(name)
@@ -7141,16 +7446,28 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
-        self.release_export(name).await.map(|_| ())
+        self.release_export(name, None).await.map(|_| ())
     }
 
     /// [`Self::detach_export`], returning the unpublished blocks it dropped: nonzero only for a superseded export ([`Self::close_superseded`]).
-    pub(crate) async fn release_export(&self, name: &str) -> Result<u64, RouterError> {
+    /// `pool`: the caller's, used only where the directory records none.
+    pub(crate) async fn release_export(&self, name: &str, pool: Option<&str>) -> Result<u64, RouterError> {
         let dropped = if self.withheld.contains_key(name) && self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Absent {
             self.drop_withheld(name).await?;
             0
         } else {
-            self.remove_export(name, None).await?
+            // A name nothing here serves or tears down may still be owed by this node, by what its directory says (`node_debt`).
+            let absent = self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Absent && validate_export_name(name).is_ok() && self.holds_attach_id(name)?;
+            let finished = if absent {
+                self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Detach)?;
+                self.take_up(name, pool).await?
+            } else {
+                None
+            };
+            match finished {
+                Some(dropped) => dropped,
+                None => self.remove_export(name, None).await?,
+            }
         };
         self.forget(name).await;
         Ok(dropped)
@@ -7560,7 +7877,18 @@ impl ExportRouter {
 
         use futures::stream::{self, StreamExt};
 
-        let incomplete: Vec<(String, u64)> = stream::iter(export_list)
+        // A stranded detach is owed too: its cache is not drained here, the next process takes it up from its directory (`node_debt`).
+        let stranded: Vec<(String, u64)> = self
+            .detaching
+            .lock()
+            .iter()
+            .filter_map(|(name, d)| match d {
+                Detaching::Stranded(s) => Some((name.clone(), (s.cache.dirty_block_count() + s.cache.syncing_block_count()).max(1))),
+                Detaching::Closing => None,
+            })
+            .collect();
+
+        let mut incomplete: Vec<(String, u64)> = stream::iter(export_list)
             .map(|(name, state)| async move {
                 info!("Shutting down export '{}'...", name);
                 // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
@@ -7574,6 +7902,7 @@ impl ExportRouter {
             })
             .collect()
             .await;
+        incomplete.extend(stranded);
 
         if !incomplete.is_empty() {
             let details = incomplete
@@ -7862,7 +8191,16 @@ impl ExportRouter {
             // Before the mark goes: a drained cache whose local sync failed leaves no state behind for a later open to replay over the store.
             let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state().map_err(CacheError::Io) } else { Ok(()) };
             let cleared = match discarded {
-                Ok(()) => cache.clear_writer_mark(go).await,
+                // The id goes only once the clear is acknowledged: from then on no later process asks the store about this directory.
+                Ok(()) => {
+                    use glidefs_kernels::local_debt::{ClearAnswer, id_cleared};
+                    let answer = cache.clear_writer_mark(go).await;
+                    let seen = if answer.is_ok() { ClearAnswer::Acked } else { ClearAnswer::Failed };
+                    match (id_cleared(seen), answer) {
+                        (Some(gone), Ok(())) => cache.forget_attach_id(gone).map_err(CacheError::Io),
+                        (_, answer) => answer,
+                    }
+                }
                 Err(e) => Err(e),
             };
             match cleared {
@@ -9042,7 +9380,7 @@ mod tests {
         // b is still attached and acknowledges a write it can never publish: the rollback gave its session up, so the detach releases the export
         // (`cache_loss::superseded`) and says what it dropped.
         b.get_handler("vol-race").await.unwrap().write(0, &[0xAB; 4096], false).await.unwrap();
-        assert_eq!(b.release_export("vol-race").await.unwrap(), 1, "the fenced writer's write is dropped, and said");
+        assert_eq!(b.release_export("vol-race", None).await.unwrap(), 1, "the fenced writer's write is dropped, and said");
         let end = head_of(&c, "vol-race").await;
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
     }
@@ -10170,6 +10508,8 @@ mod tests {
         for name in ["local-a", "local-b", "global-c"] {
             router.create_export(test_export_config(name).clone(), false, None, None).await.unwrap();
         }
+        // `global-c` was served here and detached: nothing of it is owed, so no map is needed to leave it alone.
+        router.detach_export("global-c").await.unwrap();
 
         // ...but THIS node's device maps own only local-a (ublk) + local-b
         // (nbd), plus a stale "ghost" entry whose export.json was purged.
@@ -10262,12 +10602,12 @@ mod tests {
     async fn test_discover_local_exports_empty_without_maps() {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
-        // export.json exists in S3, but no device maps on disk → a fresh node
-        // recovers nothing (it attaches by name on demand instead).
+        // A head in the store and nothing owed here, with no device maps: the node recovers nothing (it attaches on demand instead).
         router
             .create_export(test_export_config("orphan").clone(), false, None, None)
             .await
             .unwrap();
+        router.detach_export("orphan").await.unwrap();
         let discovered = router.discover_local_exports().await.unwrap().configs;
         assert!(discovered.is_empty());
     }
@@ -13411,6 +13751,34 @@ mod tests {
         router.settle_owed().await;
         assert!(router.get_handler("vol1").await.is_some(), "the pass purged a live export");
         assert_eq!(router.owed_cleanups(), 0, "a live name's entry leaves the books: its owner decides");
+    }
+
+    /// A failed create's unwind is still owed when a restart recovers the name. From the recovery on the volume is served, so a caller
+    /// that attaches it is told it is theirs: a detach and then the sweep must not delete it. Red under `mut_recover_keeps_owed`.
+    #[tokio::test]
+    async fn a_recovered_volume_is_not_deleted_by_an_unwind_owed_from_before() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let attempt = router.begin_unsaved("vol1", "vol1", 0, 0);
+        router.stamp_writer("vol1", &attempt);
+        router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
+        router.snapshot_export("vol1", None).await.unwrap();
+        // The create failed and the store would not take its unwind; the process then ends.
+        router.book(ExportRouter::unwind_cleanup(&attempt.intent), glidefs_kernels::object_owner::Owed::Failed);
+        drop(router);
+
+        let restarted = create_test_router_on(&temp, store.clone()).await;
+        assert_eq!(restarted.owed_cleanups(), 1, "the journal holds the unwind");
+        assert_eq!(restarted.boot_recover(test_export_config("vol1")).await, glidefs_kernels::export_lifecycle::Fate::Serve);
+        restarted.detach_export("vol1").await.unwrap();
+        restarted.settle_owed().await;
+
+        let again = restarted.create_export(test_export_config("vol1"), false, None, None).await;
+        assert!(again.is_ok(), "{again:?}");
+        let read = restarted.get_handler("vol1").await.unwrap().read(0, 4096).await.unwrap();
+        assert!(read.iter().all(|&b| b == 0x5A), "the sweep deleted the volume: read {:#04x}", read[0]);
     }
 
     /// A name can owe a purge of one generation and an unwind of a later attempt at once: neither replaces the other (`Cleanup::key`), and a

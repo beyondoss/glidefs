@@ -276,11 +276,19 @@ Same input → byte-identical output. Achieved by:
 
 **Long names.** Paths and link targets are read from the entry (GNU long name / long link and PAX `path` / `linkpath` records), and the size from the entry (PAX `size`), never from the header's fixed fields alone.
 
+**One reader.** Every conversion (merged, single-layer, flat) reads an entry through `tar_convert::read_entry`: its path in the `clean_path` form, a node, a whiteout or an opaque marker, and the refusal of a bad name. A rule about names is made there, once.
+
 **Phase 1** computes, per path, the highest layer that hides it and the highest that hides what is under it (one map for whiteouts, opaque markers and type changes), then decides each hardlink. **Phase 2** streams layers bottom-to-top through the filesystem sink, writing exactly the entries the rule keeps; a lookup walks up the path's ancestors. The sink sees only the final merged state.
 
-The overlay-preserving single-layer conversion (`convert_layer_to_*`) does not merge: it keeps the markers in overlayfs form.
+The overlay-preserving single-layer conversion (`convert_layer_to_*`) does not merge: it keeps the markers in overlayfs form (`.wh.f` → character device 0,0; `.wh..wh..opq` → `trusted.overlay.opaque=y`), under the same rule. The layer's own entry at a marked path wins, and a directory there is opaque; a marker under a path the layer deletes, replaces or makes opaque is dropped. An opaque marker at the root is refused: overlayfs never reads that xattr on a layer's root, so the layer would show what it deletes.
 
 The `FsSink` trait makes the merge output format-agnostic: the same two-phase driver targets `ext4::Writer` (default) or `erofs::Writer` (`--erofs`).
+
+### Delta
+
+Base plus `diff_to_tar(base, target)` is the target. A path is left out only if its metadata, its set of hardlink names and, for a regular file, its content are equal. Equal metadata says nothing about content (a same-size write within one mtime second, or with the mtime set back). Where both images lay a file out on the same device blocks, the caller's `same_block` may vouch for a block, which is then not read; GlideFS answers it from the two volume manifests (`BlockHandler::blocks_differing_from`). Otherwise the bytes are compared.
+
+A tar has no socket, so a socket counts as absent. A file named `.wh.*` cannot be told from a whiteout in a layer, so exporting one fails. A deleted directory is one `.wh.`; a directory replaced by a non-directory has none for its children. The root directory's own metadata is not exported.
 
 ### EROFS Priority Ordering
 
@@ -372,7 +380,7 @@ Grid alignment (128 KiB = the GlideFS block store's content-addressed unit) make
 | `src/reader.rs` | ext4 parser. Reads superblock, group descriptors, inode table, extent trees, directory entries, xattrs. Exports via `walk()` (metadata) and `to_tar()` (full content). Streaming `read_data_to()` for large files. |
 | `src/format.rs` | On-disk binary structures shared by reader and writer: `SuperBlock`, `GroupDescriptor`, `ParsedInode`, `ExtentHeader/Leaf/Index`, `DirEntry`, xattr codec. Both serialization and deserialization. |
 | `src/tar_convert.rs` | OCI layer merge driver. Two-phase (ownership scan → stream write). `FsSink` trait makes output format-agnostic. Handles `.wh.*` whiteouts, `.wh..wh..opq` opaque whiteouts, PAX xattrs, hard links. Exposes both merged (`convert_oci_layers_to_*`) and overlay-preserving single-layer (`convert_layer_to_*`) variants. |
-| `src/diff.rs` | Incremental export: diffs two ext4 snapshots, produces a minimal OCI delta tar with whiteout markers. A deleted directory emits a single `.wh.`; a directory replaced by a non-directory emits none for its children. |
+| `src/diff.rs` | Incremental export: diffs two ext4 snapshots into an OCI delta tar with whiteout markers ([Delta](#delta)). |
 | `tests/erofs_validity.rs` | EROFS correctness harness: byte-determinism, `fsck.erofs`, xattrs, alignment dedup proof (churn test), priority ordering (offset flip), edge cases (missing paths, empty list, mixed types). Kernel loop-mount gated on `EROFS_MOUNT_TEST=1`. |
 | `tests/fsck_validity.rs` | ext4 correctness harness: `e2fsck -fn` on single/multi-group images, alignment, journal boundary, inode-table boundary, fuzz over random filesets. Kernel loop-mount gated on `EXT4_MOUNT_TEST=1`. |
 
@@ -456,6 +464,8 @@ Three tiers verify correctness from different angles:
 **Reader roundtrip tests** (`src/tests.rs`) write with the writer, read back with the reader, and assert metadata + content correctness for all inode types including hard links, devices, and inline data.
 
 **Merge tests** (`src/tar_convert.rs`) hold the merge rule case by case, merge a diff on its base to get the target, and compare 4,000 random layer stacks with a model that applies the layers one after another.
+
+**Overlay and diff randomized tests** (`src/tar_convert.rs`) stack a random single layer over a random tree as overlayfs would, and merge a random delta on its base, 4,000 seeds each.
 
 **Diff tests** verify added/modified/deleted detection; single `.wh.` entry for directories; metadata-only changes; and nested whiteout paths.
 
