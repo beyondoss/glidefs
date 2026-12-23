@@ -372,15 +372,15 @@ fn device_error_response(name: &str, e: &RouterError) -> Response<BoxBody> {
     }
 }
 
-/// The fence token a purge, a promote or a detach carries: `?generation=` and `?lease_revision=` (each absent or unparsable is 0, the lowest token, which
-/// only an unfenced volume admits).
-fn request_token<B>(req: &Request<B>) -> (u64, u64) {
-    let mut token = (0u64, 0u64);
+/// The fence token a purge, a promote or a detach carries: `?generation=` and `?lease_revision=` (one that is absent or unparsable is 0). `None`: neither
+/// is there. A purge and a promote read that as the lowest token, which only an unfenced volume admits; a detach is then not judged by one.
+fn request_token<B>(req: &Request<B>) -> Option<(u64, u64)> {
+    let mut token = None;
     if let Some(q) = req.uri().query() {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
             match k.as_ref() {
-                "generation" => token.0 = v.parse().unwrap_or(0),
-                "lease_revision" => token.1 = v.parse().unwrap_or(0),
+                "generation" => token.get_or_insert((0, 0)).0 = v.parse().unwrap_or(0),
+                "lease_revision" => token.get_or_insert((0, 0)).1 = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -1650,7 +1650,7 @@ where
 
         // POST /api/exports/{name}/promote - Promote readonly to read-write
         (Method::POST, ["api", "exports", name, "promote"]) => {
-            let (generation, lease_revision) = request_token(&req);
+            let (generation, lease_revision) = request_token(&req).unwrap_or_default();
             match router.promote_export(name, generation, lease_revision).await {
                 Ok(()) => json_response(
                     StatusCode::OK,
@@ -1727,7 +1727,7 @@ where
             let Some(_hold) = router.hold_attach(name) else {
                 return Ok(held_response(name));
             };
-            let (generation, lease_revision) = request_token(&req);
+            let token = request_token(&req);
             let pool = record.as_ref().map(|r| r.0.as_str()).unwrap_or(name);
             // `expect_ver`: a purge on the caller's earlier read of the head (instd's staging eviction). 409 `expect_mismatch:` leaves the head alone.
             let rq = record_query(&uri);
@@ -1740,9 +1740,10 @@ where
                 _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
             };
             let removed = if purge {
+                let (generation, lease_revision) = token.unwrap_or_default();
                 router.purge_releasing(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
             } else {
-                router.release_export(name, record.as_ref().map(|r| r.0.as_str()), record.as_ref().map(|r| r.1), (generation, lease_revision)).await
+                router.release_export(name, record.as_ref().map(|r| r.0.as_str()), record.as_ref().map(|r| r.1), token).await
             };
             match removed {
                 Ok(0) => json_response(
