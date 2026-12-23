@@ -20,7 +20,7 @@ use glidefs_kernels::ddb_meta::{self as km, Backend, Fresh, Gate, Live, Pair, Pa
 use glidefs_kernels::metastore_reply::{self, Call, Verdict};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 
 /// The DynamoDB JSON API: `target` is the operation (`GetItem`), the answer is `(http status, body)`, or `Err` for a failure to get one.
 #[async_trait]
@@ -175,8 +175,6 @@ fn table_id_of(v: &Value) -> Option<u128> {
 
 struct GateState {
     gate: Gate,
-    /// A validation is in flight (single flight: the others wait for it).
-    running: bool,
     /// The TableId this process is paired with.
     table_id: u128,
 }
@@ -192,7 +190,9 @@ pub struct DdbMetaStore {
     /// The S3 copy of the sentinel lives in the pool's S3 MetaStore.
     s3: Arc<dyn MetaStore>,
     gate: Mutex<GateState>,
-    done: Notify,
+    /// Held across a validation, so one runs at a time and the rest wait for its answer. A lock and not a flag: a caller that hangs up drops its
+    /// request in the middle of the DescribeTable, and the next one waiting must get the turn.
+    validating: Mutex<()>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -232,7 +232,7 @@ struct PairPlan {
 
 impl DdbMetaStore {
     pub fn with_api(api: Arc<dyn DdbApi>, table: &str, pool: &str, s3: Arc<dyn MetaStore>) -> Self {
-        Self { api, table: table.into(), pool: pool.into(), s3, gate: Mutex::new(GateState { gate: km::gate_new(), running: false, table_id: 0 }), done: Notify::new() }
+        Self { api, table: table.into(), pool: pool.into(), s3, gate: Mutex::new(GateState { gate: km::gate_new(), table_id: 0 }), validating: Mutex::new(()) }
     }
 
     /// The production store: SigV4 transport from the storage options.
@@ -580,6 +580,7 @@ impl DdbMetaStore {
             let g = self.gate.lock().await;
             km::ask(&g.gate)
         };
+        let _turn = self.validating.lock().await;
         loop {
             let mut g = self.gate.lock().await;
             if km::may_grant(&g.gate, ticket) {
@@ -588,15 +589,6 @@ impl DdbMetaStore {
             if g.gate.latched {
                 return Err(Failure::Refused("the table is not the one this pool is paired with (a restore or another table): no grant (CE-D1)".into()));
             }
-            if g.running {
-                let wait = self.done.notified();
-                tokio::pin!(wait);
-                wait.as_mut().enable();
-                drop(g);
-                wait.await;
-                continue;
-            }
-            g.running = true;
             let (gate, n) = km::begin(g.gate);
             g.gate = gate;
             let paired = g.table_id;
@@ -609,8 +601,7 @@ impl DdbMetaStore {
             };
             let mut g = self.gate.lock().await;
             g.gate = km::finish(g.gate, n, fresh);
-            g.running = false;
-            self.done.notify_waiters();
+            drop(g);
             if fresh == Fresh::Failed {
                 return Err(ambiguous("dynamodb", "before_grant", format!("DescribeTable {live:?}")));
             }
