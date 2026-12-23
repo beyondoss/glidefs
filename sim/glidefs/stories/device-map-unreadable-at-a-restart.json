@@ -1,0 +1,17 @@
+{
+  "seed": 5126270420004953418,
+  "commit": "unknown",
+  "violation": {"rule":"progress","kind":"unexplained_error","text":"step 46, Write { page: 0, pages: 4, fua: false, fill: Own } of volume 0 on node 0: no export serves the device on a healthy node"},
+  "plan": {
+    "seed": 5126270420004953418,
+    "nodes": 1,
+    "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":1},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":5,"gap_ms":0,"act":{"Control":[1,{"Create":{"on":0}}]}},
+      {"id":33,"gap_ms":634,"act":{"Chaos":{"Stop":{"node":0}}}},
+      {"id":45,"gap_ms":0,"act":{"Chaos":{"FailReads":{"node":0,"n":2}}}}
+    ]
+  }
+}
+

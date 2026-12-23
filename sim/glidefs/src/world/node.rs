@@ -708,7 +708,7 @@ impl Node {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        recover(&router).await;
+        recover(&router).await?;
         Ok(self.serve(router, dispatch).await)
     }
 
@@ -939,25 +939,26 @@ fn socket(fd: OwnedFd) -> tokio::net::UnixDatagram {
     tokio::net::UnixDatagram::from_std(fd.into()).expect("a socket")
 }
 
-/// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch.
-async fn recover(router: &Arc<ExportRouter>) {
-    // server.rs:226-257. No static exports: the control plane creates every volume.
-    if let Ok(local) = router.discover_local_exports().await {
-        for (name, message) in local.load_failed {
-            router.withhold_unreadable(&name, message);
-        }
-        stream::iter(local.configs)
-            .map(|config| {
-                let router = Arc::clone(router);
-                async move { router.boot_recover(config).await }
-            })
-            .buffer_unordered(16)
-            .collect::<Vec<_>>()
-            .await;
+/// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch. An error is a daemon that cannot tell which
+/// exports it serves: it does not come up serving none of them, and systemd starts it again.
+async fn recover(router: &Arc<ExportRouter>) -> Result<(), Box<dyn std::error::Error>> {
+    // server.rs:222-247. No static exports: the control plane creates every volume.
+    let local = router.discover_local_exports().await?;
+    for (name, message) in local.load_failed {
+        router.withhold_unreadable(&name, message);
     }
+    stream::iter(local.configs)
+        .map(|config| {
+            let router = Arc::clone(router);
+            async move { router.boot_recover(config).await }
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await;
     // server.rs:289. For as long as the daemon runs: a grow's reopen withholds an export long after boot.
     tokio::spawn(Arc::clone(router).supervise_withheld());
     router.prefetch_chunk_metas().await;
+    Ok(())
 }
 
 fn set_skew(proc: simos::Proc, ms: i32) {
