@@ -52,7 +52,7 @@
 //! | the same, a volume held back: guest I/O finds no export | `Up` | `RECOVERY`; `Settled` |
 //! | a cache latched by a handoff's look at its `.boot` record (`ARCHITECTURE.md`, "A restart is not a power loss"): errors of syncs, as above | a handoff while a read may fail | as a latch |
 //! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
-//! | damage: the same, and `cache_lost`, for a volume with a file hit (all sent there, if the node's) and its forks | `Rotted` | the disk replaced |
+//! | damage: the same, and `cache_lost`, for a volume with a file hit (all sent there, before or after, if the node's) and its forks | `Rotted` | the disk replaced |
 //! | a small file is damaged: `local_file_damaged` for that volume on that node, and nothing else | `Rotted`, outside the data files (`.node-holder`: every volume sent there) | the disk replaced; an Ok create, attach, detach or purge there, sent since |
 //! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
 //! | a claim is left (`detaching`, guest EIO) | a claiming call that answered 500, or nothing in time | an Ok claiming call on that node; its `Down` |
@@ -109,6 +109,8 @@ pub struct Progress {
     withheld: Spans,
     /// The volumes whose files on a node's disk may have a flipped bit, until that disk is replaced.
     damaged: BTreeSet<(NodeId, Vol)>,
+    /// The nodes with a flipped bit in a file of their own, until that disk is replaced: every volume sent there later depends on it too.
+    hurt: BTreeSet<NodeId>,
     /// The volumes a small file of GlideFS's own was flipped for, on a node's disk, and when.
     small: BTreeMap<(NodeId, Vol), Duration>,
     calls: BTreeMap<(StepId, u32), Call>,
@@ -331,6 +333,7 @@ impl Progress {
                 self.damaged.insert((node, vol));
             }
             None => {
+                self.hurt.insert(node);
                 let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&node));
                 self.damaged.extend(there.map(|(&vol, _)| (node, vol)));
             }
@@ -368,6 +371,7 @@ impl Progress {
         }
         if disk == DiskLeft::Nothing {
             self.damaged.retain(|&(node, _)| node != boot.node);
+            self.hurt.remove(&boot.node);
             self.small.retain(|&(node, _), _| node != boot.node);
         }
         // A failed sync latches until the machine restarts, across restarts of the daemon (`ARCHITECTURE.md`, "A failed sync").
@@ -402,6 +406,9 @@ impl Progress {
         if let Control::Fork { from: Source::Volume(s) | Source::Snapshot(s, _), .. } = c.op
             && self.damaged.contains(&(c.on.node, s))
         {
+            self.damaged.insert((c.on.node, c.vol));
+        }
+        if attaches(c.request) && self.hurt.contains(&c.on.node) {
             self.damaged.insert((c.on.node, c.vol));
         }
         if attaches(c.request) && self.may_fail(c.on.node) {
@@ -1100,6 +1107,16 @@ mod tests {
         };
         assert_eq!(after(0, "vol-0.wal", Some(0), None), None);
         assert_eq!(after(0, ".node-holder", None, None), None, "every volume sent there needs it");
+        let later = |node| {
+            let mut h = made();
+            flip(&mut h, node, ".node-holder", None, None);
+            h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).ok();
+            h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(Boot { node: 0, boot: 2 })).wait(3600);
+            h.io_of(1, Boot { node: 0, boot: 2 }, W, Answer::IoError("no export serves the device".into()));
+            h.judge()
+        };
+        assert_eq!(later(0), None, "a volume sent there after the flip needs it at the next start");
+        assert_eq!(later(1).as_deref(), Some("unexplained_error"), "another node's");
         assert_eq!(made().call(N0, 0, Control::Create { on: 0 }, Request::Create, 5).refused(409, "local_file_damaged").judge().as_deref(), Some("wrong_refusal"), "no flip");
         for (node, file, vol, page) in [(0, "vol-0.cache", Some(0), Some(1)), (0, "vol-1.wal", Some(1), None), (1, "vol-0.wal", Some(0), None), (0, "nbd_devices.json", None, None)] {
             assert_eq!(after(node, file, vol, page).as_deref(), Some("wrong_refusal"), "{file} on node {node}");
