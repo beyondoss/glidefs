@@ -9016,8 +9016,9 @@ mod tests {
                             break;
                         }
                         acked.store(n, Ordering::SeqCst);
-                        // A gap between writes, so the detach's drain before the device goes can find the export clean.
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        // A gap longer than a drain pass, so the detach's drain before the device goes finds the export clean: under writes
+                        // that never pause it gives up (`DrainIncomplete`) and the mark stays, which is not the race this test is about.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             });
