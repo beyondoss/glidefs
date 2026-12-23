@@ -509,8 +509,9 @@ impl Progress {
             self.small.remove(&(c.on.node, c.vol));
         }
         if ok && c.request == Request::Create && v.purged {
-            // A new head: nothing of the purged volume is left in it.
-            *v = State { moves: v.moves, purges: v.purges, knew: std::mem::take(&mut v.knew), ..State::default() };
+            // A new head: nothing of the purged volume is left in it. The files other nodes kept of the old one are still on their disks.
+            let (knew, may_hold, kept) = (std::mem::take(&mut v.knew), std::mem::take(&mut v.may_hold), std::mem::take(&mut v.kept));
+            *v = State { moves: v.moves, purges: v.purges, knew, may_hold, kept, ..State::default() };
         }
         v.may_have(&c);
         if let Control::Promote { base, .. } = c.op {
@@ -689,7 +690,9 @@ impl Progress {
             // A fork cuts its live source, and a head another node has since written refuses the cut's recheck (`CutRefused`).
             503 if code == "retry_later" => {
                 let taken = |s: &State| s.sent.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
-                unfinished || c.raced || c.held || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
+                // A call that got no answer may run on, and holds the name until it ends.
+                let runs_on = takes_name(c.request) && v.held.contains(&node);
+                unfinished || c.raced || c.held || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
             }
             503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
@@ -995,6 +998,20 @@ mod tests {
         assert_eq!(recreate(true, true), None, "its files are there, and may hold writes");
         assert_eq!(recreate(false, true).as_deref(), Some("wrong_refusal"), "a clean detach removed them");
         assert_eq!(recreate(true, false).as_deref(), Some("wrong_refusal"), "nothing removed the head");
+        // The name was made again and purged again elsewhere in between; node 0 still has the first life's files.
+        let twice = |detached: bool| {
+            let mut h = made();
+            if detached {
+                h.call(N0, 0, Control::Detach, Request::Detach, 1).ok();
+            }
+            h.call(N1, 0, Control::Purge, Request::Purge, 2).ok();
+            h.call(N1, 0, Control::Create { on: 1 }, Request::Create, 3).ok();
+            h.call(N1, 0, Control::Purge, Request::Purge, 3).ok();
+            h.call(N0, 0, Control::Create { on: 0 }, Request::Create, 4).refused(409, "head_absent");
+            h.judge()
+        };
+        assert_eq!(twice(false), None, "a purge elsewhere removes nothing here");
+        assert_eq!(twice(true).as_deref(), Some("wrong_refusal"), "a clean detach removed them");
     }
 
     /// The caller gives up in the middle of a detach, with the head's mark still up: nobody uses the volume any more.
@@ -1044,6 +1061,19 @@ mod tests {
         };
         assert_eq!(attach(true), None);
         assert_eq!(attach(false).as_deref(), Some("wrong_refusal"), "the head write was over");
+    }
+
+    #[test]
+    fn an_attach_after_one_that_got_no_answer_may_be_told_to_retry() {
+        let after = |answer: Answer| {
+            let mut h = made();
+            h.push(What::Fault { step: 0, fault: Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Narrow { kib_s: 100 }, for_ms: 600_000 } });
+            h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).answer(0, answer);
+            h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).refused(503, "retry_later");
+            h.judge()
+        };
+        assert_eq!(after(Answer::TimedOut), None, "the first may still run");
+        assert_eq!(after(Answer::Ok).as_deref(), Some("wrong_refusal"), "the first is over");
     }
 
     #[test]
