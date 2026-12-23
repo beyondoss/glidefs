@@ -690,8 +690,8 @@ impl Progress {
             // A fork cuts its live source, and a head another node has since written refuses the cut's recheck (`CutRefused`).
             503 if code == "retry_later" => {
                 let taken = |s: &State| s.sent.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
-                // A call that got no answer may run on, and holds the name until it ends.
-                let runs_on = takes_name(c.request) && v.held.contains(&node);
+                // A call that got no answer may run on, and holds the name until it ends. Once all is healed there is none.
+                let runs_on = !self.settled && takes_name(c.request) && v.held.contains(&node);
                 unfinished || c.raced || c.held || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
             }
             503 if code == "unnamed" => unfinished,
