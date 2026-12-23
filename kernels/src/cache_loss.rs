@@ -441,6 +441,76 @@ pub fn superseded(head: Head, inc: Option<u128>, local: Local, me: Option<u128>,
     other_incarnation || (!matches!(attach_verdict(head.mark, local), Verdict::Replay) && (other_node || passed))
 }
 
+/// Whether another writer is recorded as the volume's, asked at a restart (which brings no token of its own) before it refuses a writer mark that
+/// is not its directory's: the head's `holder` is another node, or its token is above the one the directory holds. Then the node was replaced,
+/// which is `superseded`: the loss a `CacheLost` reports, and the rollback that accepts it, are the newer owner's business. With no token held and
+/// the holder its own, nothing is newer: a node that lost its own cache is told so. `mut_replaced_says_cache_lost`: never asked.
+pub open spec fn replaced_spec(head_holder: u128, me: Option<u128>, head_tok: u128, held: u128) -> bool {
+    !cfg!(feature = "mut_replaced_says_cache_lost") && ((me is Some && head_holder != me->Some_0) || (held != 0 && head_tok > held))
+}
+
+pub fn replaced(head_holder: u128, me: Option<u128>, head_tok: u128, held: u128) -> (b: bool)
+    ensures
+        b == replaced_spec(head_holder, me, head_tok, held),
+{
+    if cfg!(feature = "mut_replaced_says_cache_lost") {
+        return false;
+    }
+    let other_node = match me {
+        Some(m) => head_holder != m,
+        None => false,
+    };
+    other_node || (held != 0 && head_tok > held)
+}
+
+/// Liveness partner: a node that lost the whole directory of its own volume is not replaced, so it is told `cache_lost`.
+pub proof fn lemma_a_node_that_lost_its_own_cache_is_not_replaced(me: u128, head_tok: u128)
+    ensures
+        !replaced_spec(me, Some(me), head_tok, 0),
+{
+}
+
+/// A judgement made without knowing this node's holder identity (its record is damaged) holds whatever the identity is: `superseded` and
+/// `replaced` can only become true by learning it.
+pub proof fn lemma_a_judgement_without_the_holder_holds_with_it(head: Head, inc: Option<u128>, local: Local, me: Option<u128>, held: u128)
+    ensures
+        superseded_spec(head, inc, local, None, held) ==> superseded_spec(head, inc, local, me, held),
+        replaced_spec(head.holder, None, head.tok, held) ==> replaced_spec(head.holder, me, head.tok, held),
+{
+}
+
+/// Whether a purge has the volume a resident writer holds: its head is claimed (`Purging`, which admits no write and is never left), or the head
+/// the writer held is gone (only a purge deletes one). Nothing the writer owes can ever be published. `held_head` is false for a writer that never
+/// had a head, over which an absent one says nothing. `mut_purged_head_still_owes`: such a writer keeps owing.
+pub open spec fn purged_spec(life: Option<hk::Life>, held_head: bool) -> bool {
+    !cfg!(feature = "mut_purged_head_still_owes") && match life {
+        Some(l) => l == hk::Life::Purging,
+        None => held_head,
+    }
+}
+
+pub fn purged(life: Option<hk::Life>, held_head: bool) -> (b: bool)
+    ensures
+        b == purged_spec(life, held_head),
+{
+    if cfg!(feature = "mut_purged_head_still_owes") {
+        return false;
+    }
+    match life {
+        Some(l) => matches!(l, hk::Life::Purging),
+        None => held_head,
+    }
+}
+
+/// What `purged` rests on: a claimed head refuses every write of every writer.
+pub proof fn lemma_a_purged_head_admits_no_write(head: Head, inc: u128)
+    requires
+        purged_spec(Some(head.life), true),
+    ensures
+        hk::gate_spec(head, inc) is Some,
+{
+}
+
 /// Whether an open that read NO head may make one. `served`: this directory records that it has served an export of the name (`{name}.pool`,
 /// written before the export is served and removed with its files). `explicit_create`: the caller asked for a new volume (`intent=create`), not a
 /// boot, a retry or an attach. `owed`: the blocks recovery would count as unpublished in the directory, `None` when it cannot read them.

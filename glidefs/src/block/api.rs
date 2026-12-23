@@ -2389,10 +2389,11 @@ where
     Ok(response)
 }
 
-/// The typed answer for a withheld export: `410 lineage_lost:` or `503 recovery_failed:`.
+/// The typed answer for a withheld export: `410 lineage_lost:`, `409 superseded:` or `503 recovery_failed:`.
 fn withheld_response(fate: glidefs_kernels::export_lifecycle::Fate, message: &str) -> Response<BoxBody> {
     match fate {
         glidefs_kernels::export_lifecycle::Fate::Withhold410 => error_response(StatusCode::GONE, &format!("lineage_lost: {message}")),
+        glidefs_kernels::export_lifecycle::Fate::Withhold409 => error_response(StatusCode::CONFLICT, &format!("{SUPERSEDED_PREFIX} {message}")),
         _ => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {message}")),
     }
 }

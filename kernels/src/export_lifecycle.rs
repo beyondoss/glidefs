@@ -769,6 +769,8 @@ pub enum Recovery {
     Recovered,
     /// A fork whose manifest is lost (`RouterError::LineageLost`): retrying cannot help until it is re-forked.
     LineageLost,
+    /// The volume has a newer owner (`cache_loss::replaced`): this node cannot serve it again under what it holds.
+    Superseded,
     /// Any other failure (a definition or manifest that cannot be read, a WAL that does not replay): transient or not, a retry decides.
     Failed,
 }
@@ -781,6 +783,8 @@ pub enum Fate {
     Withhold410,
     /// Not served; it answers `503 recovery_failed` and is retried.
     Withhold503,
+    /// Not served; it answers `409 superseded` and is retried.
+    Withhold409,
 }
 
 #[cfg(not(feature = "mut_boot_serves_unrecovered"))]
@@ -788,6 +792,7 @@ pub open spec fn fate_spec(rec: Recovery, saved: bool) -> Fate {
     match rec {
         Recovery::Recovered => if saved { Fate::Serve } else { Fate::Withhold503 },
         Recovery::LineageLost => Fate::Withhold410,
+        Recovery::Superseded => Fate::Withhold409,
         Recovery::Failed => Fate::Withhold503,
     }
 }
@@ -805,6 +810,7 @@ pub fn boot_fate(rec: Recovery, saved: bool) -> (f: Fate)
         f == Fate::Serve ==> rec == Recovery::Recovered && saved,
         rec == Recovery::Recovered && saved ==> f == Fate::Serve,
         rec == Recovery::LineageLost ==> f == Fate::Withhold410,
+        rec == Recovery::Superseded ==> f == Fate::Withhold409,
         (rec == Recovery::Failed || (rec == Recovery::Recovered && !saved)) ==> f == Fate::Withhold503,
 {
     if cfg!(feature = "mut_boot_serves_unrecovered") {
@@ -813,6 +819,7 @@ pub fn boot_fate(rec: Recovery, saved: bool) -> (f: Fate)
     match rec {
         Recovery::Recovered => if saved { Fate::Serve } else { Fate::Withhold503 },
         Recovery::LineageLost => Fate::Withhold410,
+        Recovery::Superseded => Fate::Withhold409,
         Recovery::Failed => Fate::Withhold503,
     }
 }
@@ -883,30 +890,30 @@ pub proof fn lemma_a_recovering_attempt_lowers_the_withheld_count(n: Node, rec: 
 
 
 /// Whether a detach of a withheld export is carried out (the export leaves the retry list): only when no retry can ever serve it, its lineage
-/// lost or its head gone. Otherwise the detach is refused: nothing was published for it, and the retry would serve it again after the caller was
+/// lost, its volume another owner's or its head gone. Otherwise the detach is refused: nothing was published for it, and the retry would serve it again after the caller was
 /// told it is detached. A purge is not this decision: it discards.
 pub open spec fn detach_withheld_spec(fate: Fate, headless: bool) -> bool {
-    fate == Fate::Withhold410 || headless || cfg!(feature = "mut_detach_forgets_withheld")
+    fate == Fate::Withhold410 || fate == Fate::Withhold409 || headless || cfg!(feature = "mut_detach_forgets_withheld")
 }
 
 pub fn detach_withheld(fate: Fate, headless: bool) -> (r: bool)
     ensures
         r == detach_withheld_spec(fate, headless),
 {
-    matches!(fate, Fate::Withhold410) || headless || cfg!(feature = "mut_detach_forgets_withheld")
+    matches!(fate, Fate::Withhold410 | Fate::Withhold409) || headless || cfg!(feature = "mut_detach_forgets_withheld")
 }
 
 /// A detach never gives up an export a retry can still serve.
 pub proof fn thm_a_detach_drops_only_what_can_never_serve(fate: Fate, headless: bool)
     ensures
-        detach_withheld_spec(fate, headless) ==> fate == Fate::Withhold410 || headless,
+        detach_withheld_spec(fate, headless) ==> fate == Fate::Withhold410 || fate == Fate::Withhold409 || headless,
 {
 }
 
 /// Liveness: an export that can never serve is detached when asked (no detach is refused for ever with no other way out).
 pub proof fn lemma_an_export_that_can_never_serve_is_detached(fate: Fate, headless: bool)
     requires
-        fate == Fate::Withhold410 || headless,
+        fate == Fate::Withhold410 || fate == Fate::Withhold409 || headless,
     ensures
         detach_withheld_spec(fate, headless),
 {

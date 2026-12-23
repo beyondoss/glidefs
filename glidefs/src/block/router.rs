@@ -805,6 +805,14 @@ pub struct LocalExports {
 /// How often [`ExportRouter::supervise_withheld`] tries the withheld exports again.
 const WITHHELD_RETRY: Duration = Duration::from_secs(30);
 
+/// A head error as a request's: typed as every writer's is (`ContentStoreError`), so a purged or re-created head answers `superseded` on
+/// every route (`api/refusal.rs`).
+impl From<crate::head::Error> for RouterError {
+    fn from(e: crate::head::Error) -> Self {
+        RouterError::ContentStore(e.into())
+    }
+}
+
 /// The answer of a create whose head write left nothing at the name: the writer never held a head, so `Gone` may not be said to it.
 fn create_left_no_head(name: &str) -> RouterError {
     if glidefs_kernels::manifest_publish::gone_may_be_said(false) {
@@ -1905,9 +1913,19 @@ impl ExportRouter {
         }
     }
 
+    /// `cache_loss::superseded`, over this node's holder identity. A damaged record of it matters only where the answer turns on it: what is
+    /// superseded without it is superseded whatever it says (`lemma_a_judgement_without_the_holder_holds_with_it`).
+    fn judge_superseded(&self, head: crate::head::KernelHead, inc: Option<u128>, local: glidefs_kernels::cache_loss::Local, held: u128) -> Result<bool, CacheError> {
+        match self.node_holder() {
+            Ok(me) => Ok(glidefs_kernels::cache_loss::superseded(head, inc, local, me, held)),
+            Err(_) if glidefs_kernels::cache_loss::superseded(head, inc, local, None, held) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether a handoff successor's cache of `name` was superseded before the handoff (`cache_loss::superseded`) over the head `head`.
     pub(crate) fn successor_superseded(&self, cache: &WriteCache<Active>, head: crate::head::KernelHead) -> Result<bool, RouterError> {
-        Ok(glidefs_kernels::cache_loss::superseded(head, None, cache.local_attach_id()?, self.node_holder()?, cache.held_composite()))
+        Ok(self.judge_superseded(head, None, cache.local_attach_id()?, cache.held_composite())?)
     }
 
     /// Unpublished blocks dropped with superseded exports (`glidefs_superseded_dropped_blocks_total`).
@@ -1915,13 +1933,15 @@ impl ExportRouter {
         self.superseded_dropped_blocks.load(Ordering::Relaxed)
     }
 
-    /// `cache_loss::superseded` for the resident (or stranded) cache of `name`, over the head as it is now in `content_store`'s pool. No head is
-    /// `false` here: a purged volume is not another writer's, and its release keeps refusing what it owes (the purge DELETE drops it).
+    /// Whether what the resident (or stranded) cache of `name` owes can never be published, over the head as it is now in `content_store`'s pool:
+    /// a purge has the volume (`cache_loss::purged`) or a newer writer does (`cache_loss::superseded`).
     async fn superseded_now(&self, name: &str, cache: &WriteCache<Active>, content_store: &ContentStore, inc: Option<u128>) -> Result<bool, RouterError> {
         let head = content_store.heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        if glidefs_kernels::cache_loss::purged(head.as_ref().map(|r| r.head().life), cache.head_handle().is_some()) {
+            return Ok(true);
+        }
         let Some(head) = head else { return Ok(false) };
-        let local = cache.local_attach_id()?;
-        Ok(glidefs_kernels::cache_loss::superseded(*head.head(), inc, local, self.node_holder()?, cache.held_composite()))
+        Ok(self.judge_superseded(*head.head(), inc, cache.local_attach_id()?, cache.held_composite())?)
     }
 
     /// The resident export of `name` is an older incarnation than the caller's record (`pool`, `inc`), and that record is the head's: the
@@ -1978,21 +1998,24 @@ impl ExportRouter {
     }
 
     /// Open the cache a node may have kept of `name`, judged against the head that was read (`stored`). Returns whether it was superseded.
-    async fn open_kept(&self, name: &str, config: &WriteCacheConfig, stored: Option<&crate::head::Read>, passive: bool) -> Result<(bool, WriteCache<Active>), RouterError> {
+    async fn open_kept(&self, name: &str, config: &WriteCacheConfig, stored: Option<&crate::head::Read>, passive: bool, restart: bool) -> Result<(bool, WriteCache<Active>), RouterError> {
         // A directory kept across another node's attach is not this volume's any more (`cache_loss::superseded`): it is removed before anything
         // replays it, and the open goes on as on a node that never had it. Only a head that was read can say so. A handoff successor removes
         // nothing (its predecessor holds the files): it opens fenced.
+        // The token the directory holds, read before a superseded directory goes.
+        let mut held = 0;
         let superseded = match stored {
             Some(read) => {
                 let (g, l) = WriteCache::<crate::block::state::Initializing>::read_held_token(config)?;
                 let tok = crate::block::fence::compose_token(g, l);
+                held = tok;
                 // The incarnation the directory records, when it records one (a damaged record is the head's to judge).
                 let inc = match self.local_record(name) {
                     Ok(r) => r.and_then(|r| r.inc),
                     Err(CacheError::LocalDamaged { .. }) => None,
                     Err(e) => return Err(e.into()),
                 };
-                glidefs_kernels::cache_loss::superseded(*read.head(), inc, config.read_attach_id()?, self.node_holder()?, tok)
+                self.judge_superseded(*read.head(), inc, config.read_attach_id()?, tok)?
             }
             None => false,
         };
@@ -2021,7 +2044,23 @@ impl ExportRouter {
         if let Some(read) = stored
             && !(superseded && passive)
         {
-            WriteCache::attach_go_on(name, config, read.head())?;
+            // A restart brings no token: over a mark that is not its own, a volume another writer holds is that writer's (`cache_loss::replaced`).
+            let local = config.read_attach_id()?;
+            let head = read.head();
+            if restart
+                && glidefs_kernels::cache_loss::attach_verdict(head.mark, local) == glidefs_kernels::cache_loss::Verdict::CacheLost
+                && glidefs_kernels::cache_loss::replaced(head.holder, self.node_holder().unwrap_or(None), head.tok, held)
+            {
+                return Err(CacheError::Fenced {
+                    held: (held >> 64) as u64,
+                    held_lease: held as u64,
+                    superseded_by: (head.tok >> 64) as u64,
+                    superseded_by_lease: head.tok as u64,
+                    newer_owner: true,
+                }
+                .into());
+            }
+            WriteCache::attach_go_on(name, config, head)?;
         }
         let cache = WriteCache::open(config.clone())?;
         info!("Recovering write cache for export '{}'...", name);
@@ -2038,26 +2077,30 @@ impl ExportRouter {
     fn drop_damaged(&self, name: &str, e: RouterError, stored: Option<&crate::head::Read>, config: &WriteCacheConfig, passive: bool, brought: bool, dropped: bool) -> Result<(), RouterError> {
         let RouterError::Cache(CacheError::LocalDamaged { path, .. }) = &e else { return Err(e) };
         let ours = path.file_name().and_then(|f| f.to_str()).and_then(|f| glidefs_kernels::local_files::own_file(name, f)).is_some();
-        let Some(read) = stored else { return Err(e) };
         if !ours || dropped {
             return Err(e);
         }
-        let head = read.head();
+        // With no head, only a volume this node never served (`cache_loss::may_make_head`) is known to have nothing here the store lacks.
+        let (mark, mark_since, head_tok) = match stored {
+            Some(read) => (read.head().mark, read.head().mark_since, read.head().tok),
+            None if glidefs_kernels::cache_loss::may_make_head(self.local_pool(name)?.is_some(), false, None) => (0, 0, 0),
+            None => return Err(e),
+        };
         let reads = match crate::block::local_record::read(&config.token_path(), Some(16), "the held token") {
             Ok(token) => token.is_some(),
             Err(CacheError::LocalDamaged { .. }) => false,
             Err(e) => return Err(e.into()),
         };
-        match glidefs_kernels::local_record::damaged_open(head.mark, passive, reads, brought, head.tok) {
+        match glidefs_kernels::local_record::damaged_open(mark, passive, reads, brought, head_tok) {
             glidefs_kernels::local_record::Damaged::Discard { keep_grant } => {
                 error!(export = %name, error = %e, "a damaged directory of a volume with no writer mark is dropped: the store has every write");
                 let kept = keep_grant.then(|| config.token_path());
                 self.remove_local_data(name, kept.as_deref())?.finish()?;
                 Ok(())
             }
-            glidefs_kernels::local_record::Damaged::Lost if head.mark == 0 => Err(e),
+            glidefs_kernels::local_record::Damaged::Lost if mark == 0 => Err(e),
             glidefs_kernels::local_record::Damaged::Lost => {
-                let lost = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
+                let lost = CacheError::CacheLost { attach_id: mark, since_version: mark_since };
                 crate::failloud::record(crate::failloud::Leak::CacheLost, name, &e);
                 Err(lost.into())
             }
@@ -2709,6 +2752,7 @@ impl ExportRouter {
         let (rec, message) = match opened {
             Ok(()) => (Recovery::Recovered, String::new()),
             Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, e.to_string()),
+            Err(e @ RouterError::Cache(CacheError::Fenced { newer_owner: true, .. })) => (Recovery::Superseded, e.to_string()),
             Err(e) => (Recovery::Failed, e.to_string()),
         };
         // `saved` is true: the definition is the head's, written by the create that made it (T4.1).
@@ -3910,7 +3954,7 @@ impl ExportRouter {
             // Once: a damaged directory the store has every write of is dropped, and the open goes on as on a node that never had the volume.
             let mut dropped = false;
             let (superseded, cache) = loop {
-                match self.open_kept(&name, &cache_config, stored.as_ref(), passive).await {
+                match self.open_kept(&name, &cache_config, stored.as_ref(), passive, who.is_none()).await {
                     Ok(opened) => break opened,
                     Err(e) => {
                         // A `PUT` carries its own token (`who`); a restart writes under the one the directory holds or not at all.
@@ -4521,7 +4565,7 @@ impl ExportRouter {
                         crate::head::count_tag_fenced();
                         return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
                     }
-                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                    Err(e) => return Err(e.into()),
                 }
             }
         }

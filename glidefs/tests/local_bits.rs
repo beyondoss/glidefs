@@ -387,3 +387,17 @@ async fn a_damaged_device_map_fails_the_boot() {
     assert!(err.to_string().contains("move it aside") && !err.to_string().contains("rollback"), "{err}");
     assert!(map.exists(), "left for the operator");
 }
+
+/// A create cut short before it wrote the head left a WAL whose header then rotted. No head and no pool record: the volume never served, so the
+/// retried create drops the directory rather than refuse for ever.
+#[tokio::test]
+async fn a_create_over_a_damaged_directory_that_never_served_succeeds() {
+    let s3 = bucket();
+    let n0 = node(1, &s3).await;
+    let leftover = WriteCacheConfig { device_name: "vol".to_string(), block_size: BLOCK as usize, device_size: (SIZE_GB * 1e9) as u64, ..cache_config(&n0.dir) };
+    drop(WriteCache::<Initializing>::open(leftover).unwrap().finish_recovery().await.unwrap());
+    flip(&n0.dir.path().join("vol.wal"), 0);
+
+    let (status, body) = n0.put("create", None, 1).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}

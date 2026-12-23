@@ -1005,6 +1005,9 @@ mut_renewed_dir_stays_behind = []
 mut_ahead_publishes_past_skips = []
 # `mut_attach_keeps_superseded_cache`: `cache_loss::superseded` is never true, so a cache another node's attach superseded goes on serving.
 mut_attach_keeps_superseded_cache = []
+# `mut_replaced_says_cache_lost`: `cache_loss::replaced` is never true. `mut_purged_head_still_owes`: `cache_loss::purged` is never true.
+mut_replaced_says_cache_lost = []
+mut_purged_head_still_owes = []
 # `mut_rollback_leaves_cache`: `cache_loss::superseded` reads no token, so the node a rollback rolled back serves its old cache again.
 mut_rollback_leaves_cache = []
 # `mut_absent_head_makes_blank`: `cache_loss::may_make_head` is always true, so a blank head is made over a directory that served.
