@@ -3,7 +3,7 @@
 use super::H;
 use crate::check::judge;
 use crate::history::{Answer, Boot, DiskLeft, Page, Request, Token, What};
-use crate::plan::{Control, Io, StepId};
+use crate::plan::{Control, Fault, Io, StepId};
 
 const CREATE: Control = Control::Create { on: 0 };
 const ATTACH: Control = Control::Attach { on: 0 };
@@ -161,6 +161,32 @@ fn across_a_handoff(reissued: bool) -> (H, StepId) {
     }
     h.down(0, DiskLeft::Whole);
     (h, carried)
+}
+
+/// So too when a sync failed in the predecessor, and its disk is judged as after a power cut: a read beside the write finds the page without it.
+#[test]
+fn a_reissued_write_is_not_a_survivor_of_the_disk() {
+    let after = |reissued| {
+        let mut h = H::default();
+        done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+        h.push(What::Fault { step: 0, fault: Fault::FailSyncs { node: 0, n: 1 } });
+        let write = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: false, fill: Default::default() });
+        let beside = h.send(0, 0, Io::Read { page: 0, pages: 1 });
+        for step in [write, beside].into_iter().filter(|_| reissued) {
+            h.push(What::Reissued { step, on: Boot { node: 0, boot: 2 } });
+        }
+        h.down(0, DiskLeft::Whole);
+        let zero = if reissued { beside } else { h.send(0, 0, Io::Read { page: 0, pages: 1 }) };
+        h.answer(zero, Answer::Pages(vec![Page::Zero]));
+        if reissued {
+            h.answer(write, Answer::Ok);
+        }
+        let read = h.send(0, 0, Io::Read { page: 0, pages: 1 });
+        h.answer(read, Answer::Pages(vec![Page::Written(write)]));
+        h
+    };
+    legal(&after(true));
+    broken(&after(false), "data", "unsettled");
 }
 
 #[test]

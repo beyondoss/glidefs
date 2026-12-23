@@ -492,7 +492,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             What::Held { step, call } => line("", None, Some(*step), format!("call {call}: the network keeps it")),
             What::Late { step, call } => line("", None, Some(*step), format!("call {call}: the network delivers it late or again")),
             What::Owner { step, call, cut } => line("", None, Some(*step), format!("call {call}: the owner tag of step {cut}'s cut")),
-            What::GaveUp { step, vol } => line("", Some(*vol), Some(*step), "the caller gives up on what is unfinished".into()),
+            What::GaveUp { step, vol, .. } => line("", Some(*vol), Some(*step), "the caller gives up on what is unfinished".into()),
             What::Reissued { step, on } => line("", None, Some(*step), format!("the device gives it to {on:?}")),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {

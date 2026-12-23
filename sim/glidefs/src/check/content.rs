@@ -201,8 +201,12 @@ impl World {
         }
     }
 
-    fn crash(&mut self, now: Time, torn: bool) {
+    fn crash(&mut self, now: Time, torn: bool, carried: &BTreeSet<StepId>) {
         for c in &mut self.clusters {
+            // Still on its way to the successor: it is performed there, whatever the disk kept.
+            if c.place == Place::Write && c.ok == NEVER && c.died == NEVER && c.step.is_some_and(|s| carried.contains(&s)) {
+                continue;
+            }
             (c.died, c.swept, c.unclaimed) = (NEVER, NEVER, false);
             if c.place == Place::Lost || !c.on_disk {
                 (c.place, c.on_disk) = (Place::Lost, false);
@@ -308,9 +312,10 @@ impl Content {
         self.0.iter_mut().for_each(|w| w.kill(now, unrecorded, carried));
     }
 
-    /// The machine lost power, or the daemon restarted as after that. `torn`: by power loss.
-    pub fn crash(&mut self, now: Time, torn: bool) {
-        self.0.iter_mut().for_each(|w| w.crash(now, torn));
+    /// The machine lost power, or the daemon restarted as after that. `torn`: by power loss. `carried` as for [`Self::kill`]: a handoff's device
+    /// keeps a request, a machine without power does not.
+    pub fn crash(&mut self, now: Time, torn: bool, carried: &BTreeSet<StepId>) {
+        self.0.iter_mut().for_each(|w| w.crash(now, torn, carried));
     }
 
     /// The disk dropped marks of writes it had flushed: what the store holds may be read again.

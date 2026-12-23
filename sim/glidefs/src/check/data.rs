@@ -693,7 +693,7 @@ impl Data {
         let loose: Vec<Vol> = self.volumes.iter().filter(|(vol, v)| v.owner.holder == Some(disk) && self.loose(node, **vol)).map(|(vol, _)| *vol).collect();
         for vol in loose {
             self.keep(vol);
-            self.volumes.get_mut(&vol).expect("just listed").pages.values_mut().for_each(|p| p.crash(now, false));
+            self.volumes.get_mut(&vol).expect("just listed").pages.values_mut().for_each(|p| p.crash(now, false, &BTreeSet::new()));
         }
     }
 
@@ -733,7 +733,7 @@ impl Data {
             v.story.push(format!("{boot:?} died, leaving {left:?}"));
             match left {
                 DiskLeft::Nothing => {}
-                _ if loose => v.pages.values_mut().for_each(|p| p.crash(now, left == DiskLeft::SyncedAtLeast)),
+                _ if loose => v.pages.values_mut().for_each(|p| p.crash(now, left == DiskLeft::SyncedAtLeast, &carried)),
                 _ => v.pages.values_mut().for_each(|p| p.kill(now, unrecorded, &carried)),
             }
         }

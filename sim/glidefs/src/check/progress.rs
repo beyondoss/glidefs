@@ -836,11 +836,7 @@ impl Rule for Progress {
             // No node has it to answer.
             What::Held { step, call } => drop(self.calls.remove(&(*step, *call))),
             What::Late { step, call } => drop(self.late.insert((*step, *call))),
-            // One that is attached is still used.
-            What::GaveUp { vol, .. } => {
-                let v = self.vols.entry(*vol).or_default();
-                v.given_up |= v.holder.is_none();
-            }
+            What::GaveUp { vol, used, .. } => self.vols.entry(*vol).or_default().given_up |= !used,
             What::Owner { .. } => {}
         }
         Ok(())
@@ -962,6 +958,19 @@ mod tests {
         assert_eq!(recreate(true, true), None, "its files are there, and may hold writes");
         assert_eq!(recreate(false, true).as_deref(), Some("wrong_refusal"), "a clean detach removed them");
         assert_eq!(recreate(true, false).as_deref(), Some("wrong_refusal"), "nothing removed the head");
+    }
+
+    /// The caller gives up in the middle of a detach, with the head's mark still up: nobody uses the volume any more.
+    #[test]
+    fn a_volume_given_up_is_not_looked_for() {
+        let given_up = |used: bool| {
+            let mut h = made();
+            h.call(N0, 0, Control::Detach, Request::Drain, 1).ok();
+            h.push(What::GaveUp { step: 9, vol: 0, used }).push(What::Settled);
+            h.judge()
+        };
+        assert_eq!(given_up(false), None);
+        assert_eq!(given_up(true).as_deref(), Some("stuck_after_settle"), "its guest runs on");
     }
 
     #[test]

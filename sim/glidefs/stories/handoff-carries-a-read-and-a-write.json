@@ -1,0 +1,17 @@
+{
+  "seed": 5095313586647111165,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"unsettled","text":"step 50 read page 39 of volume 0 and found the bytes of step 37, written to volumes {0}; it could hold {Zero}; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | Boot { node: 0, boot: 1 } died, leaving Whole"},
+  "plan": {
+    "seed": 5095313586647111165,
+    "nodes": 1,
+    "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":7},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":14,"gap_ms":1033,"act":{"Chaos":{"Handoff":{"node":0}}}},
+      {"id":32,"gap_ms":3067,"act":{"Chaos":{"FailSyncs":{"node":0,"n":2}}}},
+      {"id":37,"gap_ms":4083,"act":{"Guest":[0,{"Write":{"page":39,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":46,"gap_ms":12,"act":{"Guest":[0,{"Read":{"page":37,"pages":4}}]}}
+    ]
+  }
+}

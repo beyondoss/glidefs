@@ -1,0 +1,16 @@
+{
+  "seed": 103946,
+  "commit": "unknown",
+  "violation": {"rule":"progress","kind":"stuck_after_settle","text":"volume 1 after settle: written false, flushed false, read false"},
+  "plan": {
+    "seed": 103946,
+    "nodes": 1,
+    "setup": {"heads":"Dynamo","path":"Handler","flush_blocks":null},
+    "steps": [
+      {"id":15,"gap_ms":0,"act":{"Control":[1,{"Create":{"on":0}}]}},
+      {"id":26,"gap_ms":0,"act":{"Control":[1,{"Hold":{"nth":1}}]}},
+      {"id":27,"gap_ms":0,"act":{"Control":[1,"Detach"]}},
+      {"id":28,"gap_ms":0,"act":{"Control":[1,"GiveUp"]}}
+    ]
+  }
+}

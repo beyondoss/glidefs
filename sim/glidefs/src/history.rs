@@ -48,8 +48,8 @@ pub enum What {
     Late { step: StepId, call: u32 },
     /// The call names the owner tag of the capture's cut that step `cut` made.
     Owner { step: StepId, call: u32, cut: StepId },
-    /// The caller will never finish what it has unanswered on the volume.
-    GaveUp { step: StepId, vol: Vol },
+    /// The caller will never finish what it has unanswered on the volume. `used`: its guest runs on, so only a cut that was owed is given up.
+    GaveUp { step: StepId, vol: Vol, used: bool },
     /// A handoff: the device keeps the guest's unanswered request of `step` and gives it to `on`, the successor.
     Reissued { step: StepId, on: Boot },
     /// The step's target did not exist.

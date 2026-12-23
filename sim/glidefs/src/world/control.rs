@@ -441,7 +441,8 @@ impl Control {
             _ => return run.world.history.push(What::Skipped { step: run.step }),
         }
         self.save(run.vol, &v);
-        run.world.history.push(What::GaveUp { step: run.step, vol: run.vol });
+        let used = matches!(v.life, Life::Attached { .. });
+        run.world.history.push(What::GaveUp { step: run.step, vol: run.vol, used });
     }
 
     /// The network delivers a request again, or one it kept, on a connection of its own: a daemon that is up takes it, whatever became of the
