@@ -130,6 +130,7 @@ that a small, polite story would not. `gen::reach` counts each one in every run,
 | Uses DynamoDB heads on AWS and S3 heads elsewhere | Draw the head store. S3 and DynamoDB fail separately | cloud |
 | Forks blessed bases | Bless a base and fork it | control |
 | Reads what disks and networks damage | Flip bits, fail reads, cut bodies short: the answer is an error, never wrong bytes (but the local rot the data rules allow) | disk, cloud |
+| Reads pack indexes and blocks its memory no longer holds | Draw per story the size of the caches: production's, or next to nothing. A pack index just inserted is still found (foyer holds it until the SSD tier has it), so a lost index needs a failed read as well | generator, node |
 | Keeps data for years | At settle, read every volume, snapshot and base on a node with an empty disk | node, copies rule |
 
 The measure is GlideFS's own history. For each past data-loss, fencing, collection and hang bug, either the exam finds it or this file names the test that

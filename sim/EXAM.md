@@ -6,7 +6,7 @@
 ## Running it
 
     ~/.cache/tmp/gfs-e2b.sh --worktree <tree> --name exam -- "sim/exam.sh bug22 bug23 362"   # some bugs
-    SEEDS=1000 sim/exam.sh                                                                  # all 42 it scores
+    SEEDS=1000 sim/exam.sh                                                                  # all 43 it scores
 
 A script, not a subcommand: a bug is a cargo feature, so each is another binary, and the binary cannot build itself.
 
@@ -88,6 +88,7 @@ A finding of the control, not fixed: a `glidefs bless --image` run again after i
 | f18 | #170 F18: recovery copied flushing data over newer writes | newer data replaced by older | `mut_f18_today` | Missed. `restart`: a crash between a rotation and its checkpoint, with a rewrite | `test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it` |
 | f19 | #170 F19: recovery read zeros for a block written before a rotation | acknowledged writes lost after a crash | `mut_f19_today` | **Found**: `data/lost_flushed_write`, 81 seeds | `test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it` |
 | failed-sync | #444: after a failed fsync the next FLUSH succeeded | flushed writes lost on power loss | `mut_failed_sync_forgotten` | **Found**: `data/lost_flushed_write`, 878 seeds `guest`/`gen`: FailSyncs, two flushes, then power loss | `a_failed_sync_is_never_forgotten` |
+| glide009 | #477: a pack index asked back of the cache and missed was passed over | an older pack's bytes, or zeros, read with no error | `mut_index_miss_skipped` | Missed: 0 of 1,800 stories (600 from each of seeds 110000, 120000, 130000), half of them with tiny caches. The index just fetched is always there to be asked back: foyer keeps an evicted entry until the SSD tier has written it, and that tier takes one 16 MiB block at least, more than a story's indexes fill. 600 stories asked back 7 times and missed none. It needs a disk read of a just-inserted index to fail | `a_read_is_never_answered_from_a_pack_older_than_an_index_the_cache_lost` |
 
 "kernels tests" are `glidefs-kernels`'s own, run with the feature.
 Rows that ask for `progress.rs` to be registered come from one gap: `check::rules()` holds `Data` and `Storage` only, so no `progress/*` key can show.
@@ -103,6 +104,8 @@ Rows that ask for `progress.rs` to be registered come from one gap: `check::rule
 | #369: OCI profile sandbox | a wrong image profile | No part simulates image profiling | `a_damaged_runspec_fails_the_profile`, `readiness_probes_are_distinct_files` |
 | #194: a failed `ADD_DEV` deleted the device at its id | another volume's device destroyed | The ublk driver | `test_ublk_device_stable_after_crash` |
 | stale-resident-export (found by this simulator) | a node attached again serves its old cache: acknowledged writes gone | Not fixed yet, so there is nothing to put back: it is among the control's `data/*` failures. Add its mutant with the fix | none yet |
+| GLIDE-010 (outside report): `owed_blocks` judged power loss as `open` does not | writes of a directory counted 0, then removed | No story can break a promise with it: it is asked only when a create finds no head, which here is only after a purge, and a purge discards those writes anyway | `owed_blocks_counts_what_an_open_in_the_same_boot_would_recover` |
+| GLIDE-012, first half (outside report): the sweep retires the owed purge of an export still served | a purge that failed on the device is never finished by the daemon | A full disk during a purge reaches it (the device map is not written), but no rule judges it: the caller was told the purge failed. Not fixed (#475 did not change it), so there is nothing to put back | none |
 
 The code of the dropped `mut_claim_bypasses_promote` and `mut_zero_token_attaches` is in `~/.cache/tmp/sim/findings/exam-mutants-80-91.md`.
 
