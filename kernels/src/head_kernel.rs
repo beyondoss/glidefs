@@ -42,7 +42,8 @@
 //! [`thm_head_names_only_stored_content`]; [`thm_head_codec_roundtrip`], [`thm_decode_admits_only_valid_heads`]; [`thm_create_mints_the_inc`];
 //! [`thm_a_purge_destroys_only_its_expected_incarnation`]; F1 [`thm_one_slot_lost_per_attach`], [`thm_rebase_only_if_the_commit_chain_is_unmoved`],
 //! [`thm_slot_lost_is_one_foreign_commit_on_the_attach_version`], [`thm_any_other_equal_token_move_is_a_live_peer`],
-//! [`thm_a_commit_takes_an_owned_predecessor_only`]. Liveness partners: [`lemma_a_correct_commit_is_admitted`],
+//! [`thm_a_commit_takes_an_owned_predecessor_only`]; a writer's own unanswered writes [`thm_every_sent_head_is_adopted`],
+//! [`thm_a_head_never_sent_is_not_adopted_as_ours`]. Liveness partners: [`lemma_a_correct_commit_is_admitted`],
 //! [`lemma_a_creating_head_goes_live_then_commits`], [`lemma_a_higher_seize_is_admitted`] (NotHigher, BadToken, Fenced, the held-0 halt),
 //! [`lemma_a_same_generation_refork_is_fenced`], [`lemma_a_stale_writer_adopts_and_commits`], [`lemma_a_slot_lost_writer_commits_or_halts`],
 //! [`lemma_exhaustion_needs_a_full_counter`], [`lemma_a_reread_cures_wrong_incarnation`], [`lemma_a_stored_spill_cures_not_stored`],
@@ -659,6 +660,20 @@ pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
             mark_since: w.mark_since,
             rollbacks: w.rollbacks,
         })
+    }
+}
+
+// ---- the writer's unanswered writes ----------------------------------------------------------------------------------------------------
+
+/// Is `stored` a head this writer sent? `sent` holds every head the writer sent over `V_own` and has no answer for: each is conditioned on
+/// `V_own`'s version, so at most one of them ever lands, at any time later, and whichever it is, it is this writer's own write and not a peer's.
+/// The match is the whole head, so a peer's write at the same token is taken for ours only if it wrote exactly what this writer did
+/// (`mut_only_last_sent_is_ours` remembers one of them).
+pub open spec fn was_sent_spec(stored: Head, sent: Seq<Head>) -> bool {
+    if cfg!(feature = "mut_only_last_sent_is_ours") {
+        sent.len() > 0 && sent.last() == stored
+    } else {
+        sent.contains(stored)
     }
 }
 
@@ -1325,6 +1340,42 @@ fn conflict_of(h: &Head, bytes_equal: bool, my_inc: u128, held: u128, v_own: &He
     }
 }
 
+fn head_eq(a: &Head, b: &Head) -> (r: bool)
+    ensures
+        r == (*a == *b),
+{
+    a.fmt == b.fmt && a.vol == b.vol && a.inc == b.inc && a.ver == b.ver && a.tok == b.tok && life_eq(a.life, b.life) && a.def == b.def
+        && a.published == b.published && a.cut_hw == b.cut_hw && a.indexed == b.indexed && manifest_eq(&a.manifest, &b.manifest)
+        && a.holder == b.holder && class_eq(a.class, b.class) && a.mark == b.mark && a.mark_since == b.mark_since && a.rollbacks == b.rollbacks
+}
+
+/// [`was_sent_spec`], executed: what [`on_conflict`]'s `bytes_equal` is, for a writer with more than one write it got no answer for.
+#[allow(clippy::ptr_arg)]
+pub fn was_sent(stored: &Head, sent: &Vec<Head>) -> (r: bool)
+    ensures
+        r == was_sent_spec(*stored, sent@),
+{
+    if cfg!(feature = "mut_only_last_sent_is_ours") {
+        #[allow(clippy::len_zero)] // verus! code: the form the proof needs
+        return sent.len() > 0 && head_eq(&sent[sent.len() - 1], stored);
+    }
+    let mut i: usize = 0;
+    while i < sent.len()
+        invariant
+            0 <= i <= sent.len(),
+            !cfg!(feature = "mut_only_last_sent_is_ours"),
+            forall|j: int| 0 <= j < i ==> #[trigger] sent@[j] != *stored,
+        decreases sent.len() - i,
+    {
+        if head_eq(&sent[i], stored) {
+            assert(sent@[i as int] == *stored);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The verdict on a re-read, and the version it adopts (only `Adopt`, `Rebase` and `SlotLost` make one).
 pub fn on_conflict(stored: &Option<Fresh>, bytes_equal: bool, my_inc: u128, held: u128, v_own: &Owned, v_a: &Owned) -> (r: Verdict)
     ensures
@@ -1971,6 +2022,29 @@ pub proof fn thm_any_other_equal_token_move_is_a_live_peer(h: Head, my_inc: u128
 /// face: the kernel declares that a commit takes an owned predecessor only.
 pub open spec fn commit_takes_owned_only() -> bool {
     !cfg!(feature = "mut_commit_accepts_fresh")
+}
+
+pub proof fn thm_every_sent_head_is_adopted(sent: Seq<Head>, i: int, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        0 <= i < sent.len(),
+    ensures
+        was_sent_spec(sent[i], sent),
+        on_conflict_spec(Some(sent[i]), was_sent_spec(sent[i], sent), my_inc, held, v_own, v_a) == Conflict::Adopt,
+{
+    assert(sent.contains(sent[i]));
+}
+
+/// The other side: a head this writer did not send is never adopted as its own write.
+pub proof fn thm_a_head_never_sent_is_not_adopted_as_ours(stored: Head, sent: Seq<Head>, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        !sent.contains(stored),
+    ensures
+        !was_sent_spec(stored, sent),
+        on_conflict_spec(Some(stored), was_sent_spec(stored, sent), my_inc, held, v_own, v_a) != Conflict::Adopt,
+{
+    if sent.len() > 0 {
+        assert(sent.contains(sent.last()));
+    }
 }
 
 pub proof fn thm_a_commit_takes_an_owned_predecessor_only()
