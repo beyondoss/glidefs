@@ -291,7 +291,7 @@ fprintf : harmless buffered files and the standard streams
 vfprintf : harmless buffered files and the standard streams
 __fprintf_chk : harmless buffered files and the standard streams
 __vfprintf_chk : harmless buffered files and the standard streams
-fclose : harmless buffered files and the standard streams
+fclose : hooked
 feof : harmless buffered files and the standard streams
 ferror : harmless buffered files and the standard streams
 fflush : harmless buffered files and the standard streams

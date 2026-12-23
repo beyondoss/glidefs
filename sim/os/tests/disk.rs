@@ -34,6 +34,7 @@ const STORIES: &[(&str, Story)] = &[
     ("names_and_links", names_and_links),
     ("locks", locks),
     ("a_lock_of_no_disk_waits", a_lock_of_no_disk_waits),
+    ("a_stream_closes_its_descriptor", a_stream_closes_its_descriptor),
     ("kill_between_writes", kill_between_writes),
     ("random_operations", random_operations),
     ("production_wal", production_wal),
@@ -550,6 +551,29 @@ fn a_lock_of_no_disk_waits() -> String {
     assert!(!waiter.is_finished(), "it waits");
     held.unlock().expect("unlocks");
     waiter.join().expect("it got the lock");
+    String::new()
+}
+
+/// The number is free once `fclose` returns: who gets it next keeps it when the stream's process dies.
+fn a_stream_closes_its_descriptor() -> String {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("f");
+    let (tell, told) = std::sync::mpsc::channel();
+    simos::spawn_in(Proc(7), move || {
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(create(&path));
+        // SAFETY: a descriptor this thread owns, given to the stream that closes it.
+        assert_eq!(unsafe { libc::fclose(libc::fdopen(fd, c"r+".as_ptr())) }, 0);
+        tell.send(fd).expect("heard");
+        std::thread::sleep(Duration::from_secs(60));
+    });
+    let freed = told.recv().expect("closed");
+    // SAFETY: no pointers.
+    let event = unsafe { libc::eventfd(0, 0) };
+    assert_eq!(event, freed, "the lowest free number");
+    simos::kill(Proc(7));
+    // SAFETY: eight live bytes.
+    let n = unsafe { libc::write(event, 1u64.to_ne_bytes().as_ptr().cast(), 8) };
+    assert_eq!(n, 8, "{}", std::io::Error::last_os_error());
     String::new()
 }
 

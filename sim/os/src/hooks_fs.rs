@@ -482,6 +482,23 @@ unsafe extern "C" fn closedir(dir: *mut libc::DIR) -> c_int {
     }
 }
 
+/// Nor does `fclose`, of a stream `fdopen` made of a descriptor opened here (RocksDB reads its files and writes its log so). Unseen, the number
+/// stayed this process's, and its death closed whatever another had been given under it since: tokio's waker, which then failed with `EBADF`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fclose(stream: *mut libc::FILE) -> c_int {
+    type Fclose = unsafe extern "C" fn(*mut libc::FILE) -> c_int;
+    static REAL: std::sync::OnceLock<Fclose> = std::sync::OnceLock::new();
+    let real = REAL.get_or_init(|| {
+        // SAFETY: libc exports the name with this signature.
+        unsafe { std::mem::transmute::<*mut c_void, Fclose>(next(c"fclose")) }
+    });
+    // SAFETY: the caller's stream, as libc's contract.
+    unsafe {
+        forget(libc::fileno(stream));
+        real(stream)
+    }
+}
+
 fn duplicated(old: c_int, new: i64) -> i64 {
     hooks_net::refuse_socket(old, "dup");
     hooks_net::refuse_socket(new as c_int, "dup");
@@ -1104,7 +1121,7 @@ pub(crate) fn assert_linked() {
         (stat64 as *const () as usize, libc::stat64 as *const () as usize, "stat64"),
         (readdir64 as *const () as usize, libc::readdir64 as *const () as usize, "readdir64"),
     ];
-    std::hint::black_box([stat as *const (), pread as *const (), lstat as *const (), fstatat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const ()]);
+    std::hint::black_box([stat as *const (), pread as *const (), lstat as *const (), fstatat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const (), fclose as *const ()]);
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the disk would not see it");
     }
