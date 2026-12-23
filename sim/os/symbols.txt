@@ -391,6 +391,7 @@ futimes : harmless permissions, owners and times
 
 # instructions that reach the kernel or the hardware without libc
 syscall in simos::raw::syscall : harmless the simulator's own way to the kernel
+syscall in simos::raw::trap : harmless the simulator's own way to the kernel
 rdtsc in core::core_arch::x86::rdtsc::_rdtsc : harmless see its callers below
 rdtsc call in fastant::tsc_now::tsc : harmless foyer's clock for disk throttling; no throttle is configured, so what it reads is never used
 rdtsc in fastant::tsc_now::tsc : harmless as its call
