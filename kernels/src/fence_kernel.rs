@@ -11,7 +11,9 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and the glidefs `block::fence` tests fail):
 //! `mut_attach_admits_older` (every token is admitted), `mut_token_revision_dominates` (the revision takes the high bits),
-//! `mut_seize_stamps_the_lower` (a granted attach leaves the stored token as the holder; red in a kernels test and in Verus).
+//! `mut_seize_stamps_the_lower` (a granted attach leaves the stored token as the holder; red in a kernels test and in Verus),
+//! `mut_detach_ignores_token` (a late detach of an earlier attach ends the newer one: `stale_detach::a_late_detach_of_an_older_attach_is_refused`),
+//! `mut_detach_ignores_inc` (a late detach of a purged volume ends the new one: `stale_detach::a_late_detach_of_a_purged_volume_is_refused`).
 
 use vstd::prelude::*;
 
@@ -496,6 +498,53 @@ pub proof fn thm_a_passed_read_is_read_again(first_ver: u64, h: u64)
 {
 }
 
+/// What a `DELETE` that keeps the volume does to the export it finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detach {
+    /// It ends the attach it names.
+    Ends,
+    /// It carries the token of an earlier attach than the one that stands: refused, nothing touched.
+    OlderAttach,
+    /// Its record is another incarnation's than the export attached here: refused, nothing touched.
+    OtherIncarnation,
+}
+
+pub open spec fn detach_admit_spec(other_inc: bool, held: u128, caller: u128) -> Detach {
+    if other_inc {
+        Detach::OtherIncarnation
+    } else if caller != 0 && caller < held {
+        Detach::OlderAttach
+    } else {
+        Detach::Ends
+    }
+}
+
+/// `other_inc`: the export attached here is not the incarnation the request's record names, read under the name's hold (the route's record gate
+/// runs before the hold, on a head read that a create may have passed). `held`: the token of the attach that stands here (0 with none); `caller`:
+/// the request's (0: it carries none, as before). The row's text: a detach ends an export only of the incarnation it names, and, when it carries a
+/// token, only an attach no newer than that token.
+pub fn detach_admit(other_inc: bool, held: u128, caller: u128) -> (r: Detach)
+    ensures
+        r == detach_admit_spec(other_inc, held, caller),
+        r == Detach::Ends ==> !other_inc && (caller == 0 || held <= caller),
+{
+    if other_inc && !cfg!(feature = "mut_detach_ignores_inc") {
+        Detach::OtherIncarnation
+    } else if caller != 0 && caller < held && !cfg!(feature = "mut_detach_ignores_token") {
+        Detach::OlderAttach
+    } else {
+        Detach::Ends
+    }
+}
+
+/// Liveness partner: the detach of the attach that stands ends it, with its token or with none.
+pub proof fn lemma_the_attachs_own_detach_ends_it(held: u128)
+    ensures
+        detach_admit_spec(false, held, held) == Detach::Ends,
+        detach_admit_spec(false, held, 0) == Detach::Ends,
+{
+}
+
 } // verus!
 
 #[cfg(test)]
@@ -563,5 +612,13 @@ mod w_tests {
                 }
             }
         }
+    }
+
+    /// Red under `mut_detach_ignores_token` and `mut_detach_ignores_inc`.
+    #[test]
+    fn a_detach_ends_only_the_attach_it_names() {
+        assert_eq!(detach_admit(false, 5, 4), Detach::OlderAttach);
+        assert_eq!(detach_admit(true, 5, 0), Detach::OtherIncarnation);
+        assert_eq!((detach_admit(false, 5, 5), detach_admit(false, 5, 6), detach_admit(false, 5, 0)), (Detach::Ends, Detach::Ends, Detach::Ends));
     }
 }
