@@ -243,3 +243,30 @@ fn a_repeated_cut_publishes_nothing_new() {
         if again_the_same { legal(&h) } else { broken(&h, "data", "lost_flushed_write") }
     }
 }
+
+/// Node 1 takes the volume from node 0.
+fn taken(h: &mut H) {
+    let to = Control::Takeover { to: 1, accept_loss: true };
+    let s = h.request(1, 0, to, Request::Attach, 2);
+    h.answer(s, Answer::Refused { status: 409, code: "cache_lost".into() });
+    h.rollback(1, 0, 2);
+    let s = h.request(1, 0, to, Request::Attach, 2);
+    h.answer(s, Answer::Ok);
+}
+
+/// The holder that was replaced says again what it cut while it held the volume. A cut first asked of it after that is a cut it must not make.
+#[test]
+fn a_replaced_holder_may_repeat_its_cut_but_not_make_one() {
+    let mut h = H::default();
+    done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+    let cut = done(&mut h, CUT, Request::Snapshot, 1, Answer::Snapshot(2));
+    taken(&mut h);
+    again(&mut h, cut, 9, CUT, Request::Snapshot, 1, Answer::Snapshot(2));
+    legal(&h);
+    let mut h = H::default();
+    done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+    taken(&mut h);
+    h.stale();
+    done(&mut h, CUT, Request::Snapshot, 1, Answer::Snapshot(2));
+    broken(&h, "ownership", "old_owner_published");
+}

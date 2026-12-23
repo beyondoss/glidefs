@@ -498,14 +498,19 @@ impl Data {
             let text = format!("step {step}: the rollback a refusal named was accepted after its writer crashed, came back and acknowledged a write to volume {vol}; {}", story(v));
             return Err(broken("ownership", "rolled_back_a_returned_writer", text));
         }
+        // A cut asked for again is answered with the first one (`ARCHITECTURE.md`, "An owned cut is idempotent"), whenever it is asked again.
+        let asked = match request {
+            Request::Snapshot => self.first.iter().find(|(s, r, _)| *s == step && *r == request).map_or(at, |f| f.2.min(at)),
+            _ => at,
+        };
         // A superseded holder's detach that says what it dropped promises nothing.
         let publishes = matches!(request, Request::Detach | Request::Drain | Request::Snapshot | Request::Tag) && !matches!(answer, Answer::Dropped(_));
-        if publishes && v.owner.published_stale(on, at) {
+        if publishes && v.owner.published_stale(on, asked) {
             let text = format!("step {step}: node {} answered {request:?} of volume {vol} Ok, owing a write acknowledged after it was superseded; {}", on.node, story(v));
             return Err(broken("ownership", "old_owner_published", text));
         }
         // A cut and a tag write the head even with nothing dirty (`write_cache/flush.rs`, `commit_cut`; `block/router.rs`, `tag_export`).
-        if matches!(request, Request::Snapshot | Request::Tag) && v.owner.replaced(on.node, at) {
+        if matches!(request, Request::Snapshot | Request::Tag) && v.owner.replaced(on.node, asked) {
             let text = format!("step {step}: node {} answered {request:?} of volume {vol} Ok after a newer owner had attached; {}", on.node, story(v));
             return Err(broken("ownership", "old_owner_published", text));
         }
@@ -550,10 +555,8 @@ impl Data {
             Request::Drain if here => v.cover(at, true),
             Request::Snapshot => {
                 if here {
-                    // A cut asked for again is answered with the first one (`ARCHITECTURE.md`, "An owned cut is idempotent"), which holds nothing
-                    // written since it was first asked for.
-                    let asked = self.first.iter().find(|(s, r, _)| *s == step && *r == request).map_or(at, |f| f.2);
-                    v.cover(asked.min(at), true);
+                    // The first cut holds nothing written since it was first asked for.
+                    v.cover(asked, true);
                 }
                 if let (Control::Snapshot, Answer::Snapshot(seq)) = (op, answer)
                     && !self.stale.contains(&step)
