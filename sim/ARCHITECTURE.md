@@ -64,7 +64,7 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 **What a run may learn from the machine is simulated, constant or refused.** A leak here shows as two plays of one seed that differ, and only when the
 machine differs between them: the kernel's process number goes into a lockfile, so stories differed when the numbers gained a digit. So: a process
 number is its `Proc`'s; processors and memory are a fixed machine's (`/proc/meminfo` too); `/sys` is not there (a rooted node has its own), and of `/proc` only what the simulation knows; file times are the run's first moment and
-inode numbers count from 1 in the order seen (and a file the run makes is numbered anew, though the filesystem may hand it a deleted one's); free space is a disk's (all or none), and a full real filesystem ends the run; a story works in its own
+inode numbers count from 1 in the order seen (and a file the run makes is numbered anew, though the filesystem may hand it a deleted one's); free space is a disk's (all or none), and a full real filesystem ends the run, with `EXIT_FULL` rather than a story's verdict; a story works in its own
 directory, which `getcwd` calls `.`, with an environment of its own and one malloc arena. Devices are not there either, and a real path cannot be
 asked for (`realpath`, `readlink`).
 

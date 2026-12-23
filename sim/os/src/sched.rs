@@ -21,6 +21,9 @@ pub const EXIT_HANG: i32 = 3;
 pub const EXIT_STUCK: i32 = 4;
 /// Exit status: virtual time passed [`Config::limit`].
 pub const EXIT_LIMIT: i32 = 5;
+/// The machine under the run has no room left. No story was told: whoever ran it has nothing to judge. A status and not only words, for the
+/// words may be on their way to the same full disk.
+pub const EXIT_FULL: i32 = 6;
 
 const STUCK_SECS: u32 = 10;
 

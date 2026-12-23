@@ -8,7 +8,8 @@
 //!
 //! One simulation per OS process: [`run`] leaves killed and unfinished threads parked for ever, as a dead process leaves nothing running.
 //!
-//! A call this cannot simulate ends the run by name. A run that cannot go on exits with [`EXIT_HANG`], [`EXIT_STUCK`] or [`EXIT_LIMIT`].
+//! A call this cannot simulate ends the run by name. A run that cannot go on exits with [`EXIT_HANG`], [`EXIT_STUCK`],
+//! [`EXIT_LIMIT`] or [`EXIT_FULL`].
 use std::os::unix::process::CommandExt;
 
 mod disk;
@@ -28,7 +29,7 @@ pub use disk::Disk;
 pub use pids::exec;
 pub use proc::adopt;
 pub use rng::Rng;
-pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
+pub use sched::{Config, EXIT_FULL, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
 
 /// Run `f` as the simulation's first thread, in [`Proc::WORLD`]. Call once per OS process, from its main thread.
 ///

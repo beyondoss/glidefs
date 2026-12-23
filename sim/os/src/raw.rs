@@ -15,7 +15,7 @@ pub unsafe fn syscall(n: i64, a: [i64; 6]) -> i64 {
     let ret = unsafe { trap(n, a) };
     if ret == i64::from(-libc::ENOSPC) {
         complain("simos: the machine's own filesystem is full\n");
-        std::process::abort()
+        exit(crate::sched::EXIT_FULL)
     }
     ret
 }

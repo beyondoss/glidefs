@@ -50,6 +50,7 @@ const VERDICTS: &[(&str, fn() -> String, Ending, &[&str])] = &[
     ("stalled_for_ever", stalled_for_ever, Ending::Exit(simos::EXIT_HANG), &["\"sleeper\" of Proc(1): Ready (stalled)"]),
     ("stuck", stuck, Ending::Exit(simos::EXIT_STUCK), &["\"stuck\"", "without reaching a preemption point"]),
     ("too_long", too_long, Ending::Exit(simos::EXIT_LIMIT), &["passed the limit"]),
+    ("machine_full", machine_full, Ending::Exit(simos::EXIT_FULL), &["the machine's own filesystem is full"]),
     ("refused_poll", refused_poll, Ending::Abort, &["made poll,"]),
     ("refused_exit", refused_exit, Ending::Abort, &["made exit,"]),
     ("unknown_syscall", unknown_syscall, Ending::Abort, &["syscall number 39"]),
@@ -105,6 +106,11 @@ fn main() {
 }
 
 fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
+    if name == "machine_full" {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").expect("/dev/full");
+        // SAFETY: two descriptors this process owns.
+        assert_eq!(unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&full), 0) }, 0);
+    }
     let schedule = match schedule.split_once(':') {
         Some(("random", n)) => Schedule::Random { one_in: n.parse().expect("one_in") },
         Some(("pct", d)) => Schedule::Pct { depth: d.parse().expect("depth") },
@@ -1175,6 +1181,13 @@ fn stuck() -> String {
         .join()
         .unwrap();
     String::new()
+}
+
+/// Its standard input is `/dev/full`, on which the kernel answers every write as a full disk does.
+fn machine_full() -> String {
+    // SAFETY: a live buffer of one byte.
+    let n = unsafe { libc::write(0, b"x".as_ptr().cast(), 1) };
+    format!("the run went on: {n}")
 }
 
 fn too_long() -> String {
