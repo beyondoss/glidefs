@@ -5,9 +5,24 @@ use std::sync::atomic::AtomicU32;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("simos knows the x86_64 Linux syscall ABI only");
 
+/// A story's own full disk is answered before the kernel is asked. If the machine under the run has no room, the run would tell the machine's
+/// story, so it ends.
+///
 /// # Safety
 /// As the syscall `n`.
 pub unsafe fn syscall(n: i64, a: [i64; 6]) -> i64 {
+    // SAFETY: the caller's.
+    let ret = unsafe { trap(n, a) };
+    if ret == i64::from(-libc::ENOSPC) {
+        complain("simos: the machine's own filesystem is full\n");
+        std::process::abort()
+    }
+    ret
+}
+
+/// # Safety
+/// As the syscall `n`.
+unsafe fn trap(n: i64, a: [i64; 6]) -> i64 {
     let ret: i64;
     // SAFETY: the x86_64 Linux syscall ABI; the caller answers for the call itself.
     unsafe {
@@ -65,8 +80,8 @@ pub fn sleep_secs(secs: i64) {
 
 /// Write to `fd` with no lock and no allocation of ours in the way.
 pub fn write(fd: i32, s: &[u8]) {
-    // SAFETY: a live buffer.
-    unsafe { syscall(libc::SYS_write, [i64::from(fd), s.as_ptr() as i64, s.len() as i64, 0, 0, 0]) };
+    // SAFETY: a live buffer. Not `syscall`: it complains through here.
+    unsafe { trap(libc::SYS_write, [i64::from(fd), s.as_ptr() as i64, s.len() as i64, 0, 0, 0]) };
 }
 
 pub fn complain(s: &str) {
