@@ -277,6 +277,7 @@ pub open spec fn fence_len_spec(s: Seq<u8>) -> int {
 }
 
 /// How many bytes of `s` (what follows the `@` of a marker key's owner segment, without `.mk`) are the holder's token `{gen}.{lease}`.
+#[allow(clippy::manual_range_contains)] // Verus has no spec for `RangeInclusive::contains`
 pub fn fence_len(s: &[u8]) -> (r: usize)
     ensures
         r as int == fence_len_spec(s@),

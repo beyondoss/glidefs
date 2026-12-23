@@ -120,6 +120,8 @@ struct Inode {
     data: Vec<u8>,
     xattr_inline: Vec<u8>,
     children: BTreeMap<String, InodeNumber>,
+    /// `[start, end)` of the blocks its data and extent tree take, reserved metadata blocks in between included. Empty with no extents.
+    blocks: (u32, u32),
 }
 
 impl Inode {
@@ -793,6 +795,7 @@ impl<W: Read + Write + Seek> Writer<W> {
             data,
             xattr_inline,
             children,
+            blocks: (0, 0),
         };
 
         if is_new {
@@ -959,8 +962,10 @@ impl<W: Read + Write + Seek> Writer<W> {
             ));
         }
 
+        let end = self.block();
         let inode = self.inode_mut((idx + 1) as InodeNumber)?;
         inode.data = data;
+        inode.blocks = (start_block, end);
         inode.flags |= InodeFlags::EXTENTS;
         inode.block_count += used_blocks;
         Ok(())
@@ -1060,51 +1065,65 @@ impl<W: Read + Write + Seek> Writer<W> {
         Ok(())
     }
 
-    /// Add a file to the filesystem.
+    /// Take the name `child` out of `dir_ino`, with everything under it. An inode that loses its last name gives its blocks back.
+    fn unlink(&mut self, dir_ino: InodeNumber, child: &str) -> io::Result<()> {
+        let Some(ino) = self.inode_mut(dir_ino)?.children.remove(child) else {
+            return Ok(());
+        };
+        if self.inode_ref(ino)?.is_dir() {
+            self.inode_mut(dir_ino)?.link_count -= 1; // the child's `..`
+            let names: Vec<String> = self.inode_ref(ino)?.children.keys().cloned().collect();
+            for name in names {
+                self.unlink(ino, &name)?;
+            }
+        } else {
+            let node = self.inode_mut(ino)?;
+            node.link_count -= 1;
+            if node.link_count > 0 {
+                return Ok(());
+            }
+        }
+        if let Some(node) = self.inodes[(ino - 1) as usize].take() {
+            let (start, end) = node.blocks;
+            self.record_free_hole(start, end);
+            if node.xattr_block != 0 {
+                self.record_free_hole(node.xattr_block, node.xattr_block + 1);
+            }
+            let freed = u64::from(start) * BLOCK_SIZE..u64::from(end) * BLOCK_SIZE;
+            self.boot_ranges.retain(|(offset, _)| !freed.contains(offset));
+        }
+        Ok(())
+    }
+
+    /// Add a file to the filesystem. What is at `name` already is replaced; a directory written over a directory keeps its children.
     pub fn create(&mut self, name: &str, f: &File) -> io::Result<()> {
         self.finish_inode()?;
         let (dir_ino, existing_ino, childname) = self.lookup(name, false)?;
 
-        let reuse_ino: Option<InodeNumber>;
+        let makes_dir = f.mode & TYPE_MASK == format::S_IFDIR;
+        // An inode is written over in place only while that loses nothing: a directory keeps its children, and a file's old name must be
+        // the only one and hold no blocks. Anything else at the name is unlinked first, as a tar extraction does.
+        let mut reuse_ino = None;
         if let Some(existing) = existing_ino {
-            let existing_inode = self.inode_ref(existing)?;
-            if existing_inode.is_dir() {
-                if f.mode & TYPE_MASK != format::S_IFDIR {
-                    return Err(io::Error::other(
-                        format!("{name}: cannot replace a directory with a file"),
-                    ));
-                }
+            let node = self.inode_ref(existing)?;
+            if node.is_dir() == makes_dir && (makes_dir || (node.link_count < 2 && !node.flags.contains(InodeFlags::EXTENTS))) {
                 reuse_ino = Some(existing);
-            } else if f.mode & TYPE_MASK == format::S_IFDIR {
-                return Err(io::Error::other(
-                    format!("{name}: cannot replace a file with a directory"),
-                ));
-            } else if existing_inode.link_count < 2 {
-                reuse_ino = Some(existing);
+            } else if existing == self.root_number() || existing == INODE_LOST_AND_FOUND {
+                return Err(io::Error::other(format!("{name}: cannot replace this directory with a file")));
             } else {
-                reuse_ino = None;
+                self.unlink(dir_ino, &childname)?;
             }
-        } else {
-            if f.mode & TYPE_MASK == format::S_IFDIR {
-                let dir = self.inode_ref(dir_ino)?;
-                if dir.link_count >= format::MAX_LINKS {
-                    return Err(io::Error::other(
-                        format!("{name}: exceeded parent directory maximum link count"),
-                    ));
-                }
-            }
-            reuse_ino = None;
+        }
+        if reuse_ino.is_none() && makes_dir && self.inode_ref(dir_ino)?.link_count >= format::MAX_LINKS {
+            return Err(io::Error::other(format!("{name}: exceeded parent directory maximum link count")));
         }
 
         let child_ino = self.make_inode(f, reuse_ino)?;
 
-        if existing_ino != Some(child_ino) {
-            if let Some(existing) = existing_ino {
-                self.inode_mut(existing)?.link_count -= 1;
-            }
+        if reuse_ino.is_none() {
             self.inode_mut(dir_ino)?.children.insert(childname, child_ino);
             self.inode_mut(child_ino)?.link_count += 1;
-            if self.inode_ref(child_ino)?.is_dir() {
+            if makes_dir {
                 self.inode_mut(dir_ino)?.link_count += 1;
             }
         }
@@ -1131,19 +1150,10 @@ impl<W: Read + Write + Seek> Writer<W> {
         Ok(())
     }
 
-    /// Create a hard link.
+    /// Create a hard link. What is at `newname` already is replaced.
     pub fn link(&mut self, oldname: &str, newname: &str) -> io::Result<()> {
         self.finish_inode()?;
         let (newdir_ino, existing_ino, newchildname) = self.lookup(newname, false)?;
-        if let Some(existing) = existing_ino {
-            let ex = self.inode_ref(existing)?;
-            if ex.is_dir() || ex.link_count < 2 {
-                return Err(io::Error::other(
-                    format!("{newname}: cannot orphan existing file or directory"),
-                ));
-            }
-        }
-
         let (_, old_ino, _) = self.lookup(oldname, true)?;
         // `lookup(must_exist=true)` errors when absent, so `old_ino` is `Some`.
         let old_ino = old_ino.ok_or_else(|| {
@@ -1155,15 +1165,21 @@ impl<W: Read + Write + Seek> Writer<W> {
                 format!("{newname}: link target cannot be a directory: {oldname}"),
             ));
         }
-        if existing_ino != Some(old_ino) && old_file.link_count >= format::MAX_LINKS {
+        if existing_ino == Some(old_ino) {
+            return Ok(());
+        }
+        if old_file.link_count >= format::MAX_LINKS {
             return Err(io::Error::other(
                 format!("{newname}: link target would exceed maximum link count: {oldname}"),
             ));
         }
-
         if let Some(existing) = existing_ino {
-            self.inode_mut(existing)?.link_count -= 1;
+            if existing == self.root_number() || existing == INODE_LOST_AND_FOUND {
+                return Err(io::Error::other(format!("{newname}: cannot replace this directory with a link")));
+            }
+            self.unlink(newdir_ino, &newchildname)?;
         }
+        // Fails if the target was under the directory this link replaces.
         self.inode_mut(old_ino)?.link_count += 1;
         self.inode_mut(newdir_ino)?.children.insert(newchildname, old_ino);
         Ok(())
@@ -1445,6 +1461,7 @@ impl<W: Read + Write + Seek> Writer<W> {
             data: extent_data.to_vec(),
             xattr_inline: Vec::new(),
             children: BTreeMap::new(),
+            blocks: (0, 0),
         });
 
         Ok(())

@@ -440,3 +440,93 @@ fn kernel_mount_content() {
         }
     }
 }
+
+/// One tar entry: a file of `content(seed, size)`, a directory, a symlink or a hardlink.
+#[derive(Clone, Copy)]
+enum Put<'a> {
+    File(&'a str, u64, usize),
+    Dir(&'a str),
+    Symlink(&'a str, &'a str),
+    Hardlink(&'a str, &'a str),
+}
+
+fn tar_of(puts: &[Put<'_>]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for put in puts {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        h.set_size(0);
+        match *put {
+            Put::File(path, seed, size) => {
+                h.set_size(size as u64);
+                tar.append_data(&mut h, path, content(seed, size).as_slice()).unwrap();
+            }
+            Put::Dir(path) => {
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_mode(0o755);
+                tar.append_data(&mut h, path, &[][..]).unwrap();
+            }
+            Put::Symlink(path, to) => {
+                h.set_entry_type(tar::EntryType::Symlink);
+                tar.append_link(&mut h, path, to).unwrap();
+            }
+            Put::Hardlink(path, to) => {
+                h.set_entry_type(tar::EntryType::Link);
+                tar.append_link(&mut h, path, to).unwrap();
+            }
+        }
+    }
+    tar.into_inner().unwrap()
+}
+
+/// A layer may hold one path more than once: the later entry replaces the earlier one, whatever each of them is, as extracting the tar
+/// does. The image holds exactly what is left, and e2fsck finds every block and inode of the replaced one given back.
+#[test]
+fn a_later_entry_of_a_layer_replaces_the_earlier_one() {
+    use Put::{Dir, File, Hardlink, Symlink};
+    let long = "t/".repeat(100);
+    let cases: &[(&str, &[Put<'_>], &[(&str, u64, usize)])] = &[
+        ("grows", &[File("d1/a/b/c/deep.dat", 1, 5000), File("d1/a/b/c/deep.dat", 2, 65536)], &[("d1/a/b/c/deep.dat", 2, 65536)]),
+        ("shrinks", &[File("f", 1, 65536), File("g", 3, 9000), File("f", 2, 5000)], &[("f", 2, 5000), ("g", 3, 9000)]),
+        ("to empty and back", &[File("f", 1, 9000), File("f", 2, 0), File("f", 3, 9000)], &[("f", 3, 9000)]),
+        ("a hardlink keeps the old content", &[File("f", 1, 9000), Hardlink("l", "f"), File("f", 2, 5000)], &[("f", 2, 5000), ("l", 1, 9000)]),
+        ("a hardlink over a file", &[File("f", 1, 9000), File("g", 2, 9000), Hardlink("g", "f")], &[("f", 1, 9000), ("g", 1, 9000)]),
+        ("a long symlink", &[Symlink("f", &long), File("f", 1, 9000)], &[("f", 1, 9000)]),
+        ("a file by a directory", &[File("f", 1, 9000), Dir("f"), File("f/x", 2, 5000)], &[("f/x", 2, 5000)]),
+        ("a directory by a file", &[Dir("d"), Dir("d/e"), File("d/e/x", 1, 9000), File("d", 2, 5000)], &[("d", 2, 5000)]),
+    ];
+    for (what, puts, want) in cases {
+        for align in [None, Some((4096, 4096)), Some((131072, 4096))] {
+            let mut options = ConvertOptions::default();
+            if let Some((align, min)) = align {
+                options.writer_options.push(WriterOption::AlignData { align, min_size: min });
+            }
+            let image = |single: bool| {
+                let tar = std::io::Cursor::new(tar_of(puts));
+                let out = std::io::Cursor::new(Vec::new());
+                if single {
+                    ext4::tar_convert::convert_layer_to_ext4(tar, out, &options)
+                } else {
+                    ext4::tar_convert::convert_oci_layers_to_ext4(&mut [tar], out, &options)
+                }
+                .unwrap_or_else(|e| panic!("{what}, single={single}: {e}"))
+                .into_inner()
+            };
+            for single in [true, false] {
+                let img = image(single);
+                e2fsck_clean(&img).unwrap_or_else(|e| panic!("{what}, single={single}, {align:?}: {e}"));
+                let mut reader = ext4::reader::Reader::new(std::io::Cursor::new(&img)).unwrap();
+                let mut got: Vec<(String, Vec<u8>)> = Vec::new();
+                for e in reader.walk().unwrap() {
+                    if e.mode & 0xF000 == 0x8000 {
+                        let inode = reader.read_inode(e.inode_number).unwrap();
+                        got.push((e.path.trim_start_matches('/').to_string(), reader.read_data(&inode).unwrap()));
+                    }
+                }
+                got.sort();
+                let want: Vec<(String, Vec<u8>)> = want.iter().map(|(p, seed, size)| ((*p).to_string(), content(*seed, *size))).collect();
+                assert!(got == want, "{what}, single={single}, {align:?}: the image holds {:?}", got.iter().map(|(p, d)| (p, d.len())).collect::<Vec<_>>());
+            }
+        }
+    }
+}

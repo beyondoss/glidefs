@@ -192,6 +192,7 @@ pub open spec fn restarted(p: Plan) -> Plan {
 /// (`ContentStore::put_snapshot_owner`, `put_owner_closed`) take one, so no marker can be written that its volume's purge would leave.
 #[derive(Debug)]
 pub struct MarkersSwept {
+    #[allow(dead_code)] // read by the specs only
     cut_hw: u64,
 }
 

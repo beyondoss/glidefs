@@ -131,7 +131,6 @@ struct Node {
     mode: u16,
     uid: u32,
     gid: u32,
-    linkname: String,
     devmajor: u32,
     devminor: u32,
     xattrs: BTreeMap<String, Vec<u8>>,
@@ -158,7 +157,6 @@ impl Node {
             mode: S_IFDIR | (mode & 0o7777),
             uid: 0,
             gid: 0,
-            linkname: String::new(),
             devmajor: 0,
             devminor: 0,
             xattrs: BTreeMap::new(),
@@ -285,29 +283,19 @@ impl<W: Read + Write + Seek> Writer<W> {
         let mode = f.mode;
         let is_dir = mode & S_IFMT == S_IFDIR;
 
-        // If the node already exists (e.g. a dir auto-made by make_parents, or a
-        // later layer overriding it), update it in place so caller metadata wins.
-        if let Some(&idx) = self.nodes[parent].children.get(base) {
+        // A directory written over a directory (e.g. one make_parents made) takes the caller's metadata and keeps its children. Anything
+        // else gets a node of its own below: the old one may have other names, which keep it, and is written only if it has one.
+        if let Some(&idx) = self.nodes[parent].children.get(base)
+            && is_dir
+            && self.nodes[idx].mode & S_IFMT == S_IFDIR
+        {
             let n = &mut self.nodes[idx];
             n.mode = mode;
             n.uid = f.uid;
             n.gid = f.gid;
-            n.linkname = f.linkname.clone();
             n.devmajor = f.devmajor;
             n.devminor = f.devminor;
             n.xattrs = f.xattrs.clone();
-            if !is_dir {
-                n.data.clear();
-                // Drop any previously-spooled content (a later layer overriding
-                // an earlier file); fresh content will re-spool via `write`.
-                n.spool = None;
-                if mode & S_IFMT == S_IFLNK {
-                    n.data = f.linkname.clone().into_bytes();
-                }
-                if mode & S_IFMT == S_IFREG {
-                    self.current = Some(idx);
-                }
-            }
             return Ok(());
         }
 
@@ -315,7 +303,6 @@ impl<W: Read + Write + Seek> Writer<W> {
             mode,
             uid: f.uid,
             gid: f.gid,
-            linkname: f.linkname.clone(),
             devmajor: f.devmajor,
             devminor: f.devminor,
             xattrs: f.xattrs.clone(),
@@ -588,9 +575,10 @@ impl<W: Read + Write + Seek> Writer<W> {
     fn serialize(&mut self) -> io::Result<u64> {
         let (order, prio_set) = self.layout_order();
 
+        // Only what the image holds, `order`, counts from here: a replaced node is still in `nodes`.
         // parent map (for ".." nid). Root's parent is itself.
         let mut parent_of = vec![0usize; self.nodes.len()];
-        for idx in 0..self.nodes.len() {
+        for &idx in &order {
             let children: Vec<usize> = self.nodes[idx].children.values().copied().collect();
             for c in children {
                 // a hardlinked file may appear under multiple dirs; ".." only
@@ -604,12 +592,12 @@ impl<W: Read + Write + Seek> Writer<W> {
         // nlink: dirs = 2 + subdir count; non-dirs = the number of dirents
         // pointing at the inode (hardlinks => > 1).
         let mut refcount = vec![0u32; self.nodes.len()];
-        for idx in 0..self.nodes.len() {
+        for &idx in &order {
             for &c in self.nodes[idx].children.values() {
                 refcount[c] += 1;
             }
         }
-        for idx in 0..self.nodes.len() {
+        for &idx in &order {
             if self.nodes[idx].is_dir() {
                 let subdirs = self.nodes[idx]
                     .children
@@ -694,7 +682,7 @@ impl<W: Read + Write + Seek> Writer<W> {
         // fresh seekable sink reads them back as zero (`Cursor` zero-fills on
         // write-past-end; sparse files / zeroed block devices read holes as 0).
         let mut max_written: u64 = 0;
-        let sb = self.superblock_bytes(total_blocks, self.nodes[0].nid);
+        let sb = self.superblock_bytes(order.len(), total_blocks, self.nodes[0].nid);
         self.write_out_at(SUPER_OFFSET as usize, &sb, &mut max_written)?;
 
         for &idx in &order {
@@ -838,7 +826,7 @@ impl<W: Read + Write + Seek> Writer<W> {
     }
 
     /// Build the 128-byte superblock (placed at `SUPER_OFFSET`).
-    fn superblock_bytes(&self, total_blocks: usize, root_nid: u64) -> [u8; SB_SIZE] {
+    fn superblock_bytes(&self, inodes: usize, total_blocks: usize, root_nid: u64) -> [u8; SB_SIZE] {
         let mut b = [0u8; SB_SIZE];
         let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
         let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -847,7 +835,7 @@ impl<W: Read + Write + Seek> Writer<W> {
         w32(&mut b, 0x00, MAGIC);
         b[0x0C] = BLKSZBITS;
         w16(&mut b, 0x0E, root_nid as u16);
-        w64(&mut b, 0x10, self.nodes.len() as u64); // inos
+        w64(&mut b, 0x10, inodes as u64);
         w32(&mut b, 0x24, total_blocks as u32); // blocks
         b[0x30..0x40].copy_from_slice(&self.uuid);
         // checksum, features, timestamps, meta/xattr_blkaddr, volume_name = 0
@@ -903,5 +891,35 @@ mod tests {
             w.close().unwrap().into_inner()
         };
         assert_eq!(build(), build());
+    }
+
+    /// A later node replaces the earlier one at its name and nothing else: the image is the one of what is left. An earlier hardlink keeps
+    /// the old content, and a directory replaced by a file leaves no children.
+    #[test]
+    fn a_later_node_replaces_the_earlier_one() {
+        type W = Writer<Cursor<Vec<u8>>>;
+        let build = |fill: &dyn Fn(&mut W)| {
+            let mut w = Writer::new(Cursor::new(Vec::new()), &[WriterOption::Uuid([0x42; 16])]);
+            fill(&mut w);
+            w.close().unwrap().into_inner()
+        };
+        let file = |w: &mut W, name: &str, byte: u8, len: usize| {
+            w.make_parents(name).unwrap();
+            w.create(name, &reg(len as i64)).unwrap();
+            w.write_all(&vec![byte; len]).unwrap();
+        };
+        let replaced = build(&|w| {
+            file(w, "f", 1, 9000);
+            w.link("f", "l").unwrap();
+            file(w, "f", 2, 5000);
+            file(w, "d/x", 3, 5000);
+            file(w, "d", 4, 70_000);
+        });
+        let left = build(&|w| {
+            file(w, "l", 1, 9000);
+            file(w, "f", 2, 5000);
+            file(w, "d", 4, 70_000);
+        });
+        assert!(replaced == left);
     }
 }

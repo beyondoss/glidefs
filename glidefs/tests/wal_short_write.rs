@@ -7,7 +7,7 @@ use glidefs::block::state::{Active, Initializing};
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig, set_successor_passive};
 
 const BLOCK: usize = 4096;
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn config(dir: &std::path::Path) -> WriteCacheConfig {
     WriteCacheConfig { cache_dir: dir.to_path_buf(), device_name: "v".to_string(), device_size: 1024 * 1024, block_size: BLOCK }
@@ -53,7 +53,7 @@ async fn read_after_restart(dir: &std::path::Path, block: u64) -> u8 {
 
 #[tokio::test]
 async fn a_write_acknowledged_after_a_short_append_survives_a_restart() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::TempDir::new().unwrap();
     let cache = cut_one_append_short(dir.path()).await;
     cache.write(201 * BLOCK as u64, &[3; BLOCK]).unwrap();
@@ -65,7 +65,7 @@ async fn a_write_acknowledged_after_a_short_append_survives_a_restart() {
 /// read back, and so is the volume when nothing follows them.
 #[tokio::test]
 async fn two_short_appends_in_a_row_lose_and_refuse_nothing() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = ONE_AT_A_TIME.lock().await;
     for write_after in [true, false] {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = open(dir.path()).await;
@@ -92,7 +92,7 @@ async fn two_short_appends_in_a_row_lose_and_refuse_nothing() {
 
 #[tokio::test]
 async fn a_successors_write_behind_a_short_append_survives_a_restart() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = ONE_AT_A_TIME.lock().await;
     let dir = tempfile::TempDir::new().unwrap();
     // The predecessor dies with the part of a record at the end of the file.
     drop(cut_one_append_short(dir.path()).await);
