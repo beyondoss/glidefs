@@ -1,0 +1,17 @@
+{
+  "seed": 8749352042953611593,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"lost_flushed_write","text":"step 63 read page 32739 of volume 0 and found Zero, never written; it could hold {Written(54)}; since: step 28 Create on node 0: Ok | step 28 Snapshot on node 0: Snapshot(1) | step 28 Create on node 0: Ok | step 51 Attach on node 1: Refused { status: 409, code: \"cache_lost\" } | step 51 Rollback on node 1: Ok | step 51 Attach on node 1: Ok | step 60 Get on node 1: Ok | step 60 Get on node 1: Ok | step 60 Drain on node 1: Ok | step 60 Tag on node 1: Ok | step 60 Detach on node 1: Ok | step 62 Attach on node 3: Ok"},
+  "plan": {
+    "seed": 8749352042953611593,
+    "nodes": 2,
+    "setup": {"heads":"S3","path":"Handler","flush_blocks":3},
+    "steps": [
+      {"id":28,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":29,"gap_ms":0,"act":{"Control":[0,{"Deliver":{"back":1,"with_next":true}}]}},
+      {"id":51,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}},
+      {"id":54,"gap_ms":2745,"act":{"Stale":[0,{"Io":{"Write":{"page":32739,"pages":3,"fua":true,"fill":"Noise"}}}]}},
+      {"id":60,"gap_ms":503,"act":{"Control":[0,"Detach"]}}
+    ]
+  }
+}

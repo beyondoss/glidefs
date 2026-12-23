@@ -124,6 +124,8 @@ pub struct Data {
     late: BTreeSet<(StepId, u32)>,
     /// The attaches and creates answered Ok, by the process that answered and the token.
     opened: BTreeSet<(Boot, Vol, Token)>,
+    /// The process of each node that was told to hand over, and has not been killed or stopped since: the next one takes what it holds.
+    handing: BTreeMap<NodeId, u32>,
     /// When a purge of each name was last answered Ok, until a create is sent again.
     purged: BTreeMap<Vol, Time>,
     /// Attaches delivered after that: there is nothing to attach (`ARCHITECTURE.md`, an attach never creates).
@@ -204,7 +206,14 @@ impl Rule for Data {
                     self.hits.push(Hit { vol, page, disk, uploaded: false });
                 }
             }
-            What::Fault { step, fault: Fault::Stop { node } } => self.stopping(*step, *node),
+            What::Fault { step, fault: Fault::Stop { node } } => {
+                self.handing.remove(node);
+                self.stopping(*step, *node);
+            }
+            What::Fault { fault: Fault::Handoff { node }, .. } => {
+                let serving = self.up.get(node).copied().unwrap_or(1);
+                self.handing.insert(*node, serving);
+            }
             What::Fault { fault: Fault::FailSyncs { node, n }, .. } => {
                 self.excuses.entry(*node).or_default().failed_syncs += u32::from(*n);
                 self.reopens_loose(*node);
@@ -214,6 +223,7 @@ impl Rule for Data {
                 self.reopens_loose(*node);
             }
             What::Fault { fault: Fault::Kill { node, .. } | Fault::PowerLoss { node, .. }, .. } => {
+                self.handing.remove(node);
                 for v in self.volumes.values_mut() {
                     if let Some((n, crashed)) = &mut v.named
                         && n == node
@@ -520,6 +530,7 @@ impl Data {
                 // A process that serves the volume answers the same attach again from what it holds, reading nothing from the store (`ARCHITECTURE.md`,
                 // "Restamp"), so a repeat claims nothing: the holder is whoever it was.
                 if !self.opened.insert((on, vol, token)) && late {
+                    v.owner.mark.answer(key, |ran| matches!(ran, None | Some(Ran::Lost)));
                     return Ok(());
                 }
                 // The fence: a token older than the one a newer attach was answered with is refused (`ARCHITECTURE.md`, "Fork from Snapshot" and
@@ -714,6 +725,12 @@ impl Data {
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {
+        if self.handing.get(&boot.node) == Some(&boot.boot) && left == DiskLeft::Whole {
+            self.handing.remove(&boot.node);
+            let next = Boot { boot: boot.boot + 1, ..boot };
+            let taken: Vec<_> = self.opened.iter().filter(|(on, ..)| *on == boot).map(|&(_, vol, token)| (next, vol, token)).collect();
+            self.opened.extend(taken);
+        }
         let died = self.died.entry(boot.node).or_default();
         *died = (*died).max(boot.boot);
         let (now, disk) = (self.now, self.disk(boot.node));

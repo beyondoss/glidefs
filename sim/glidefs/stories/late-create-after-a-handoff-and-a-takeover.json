@@ -1,0 +1,20 @@
+{
+  "seed": 3790374036325947576,
+  "commit": "unknown",
+  "violation": {"rule":"ownership","kind":"attached_below_the_fence","text":"step 11: node 0 answered Create of volume 0 Ok with Token { generation: 1, lease: 1 }, after a newer token had attached; since: step 11 Create on node 0: Ok | step 11 Snapshot on node 0: Snapshot(1) | step 21 Attach on node 0: Ok | step 24 Snapshot on node 0: Snapshot(2) | step 35 Attach on node 1: Refused { status: 409, code: \"cache_lost\" } | Boot { node: 0, boot: 1 } died, leaving Whole | step 35 Rollback on node 1: Ok | step 35 Attach on node 1: Ok | step 42 Attach on node 1: Ok | step 11 Create on node 0: Ok"},
+  "plan": {
+    "seed": 3790374036325947576,
+    "nodes": 2,
+    "setup": {"heads":"S3","path":"Handler","flush_blocks":7},
+    "steps": [
+      {"id":11,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":21,"gap_ms":0,"act":{"Control":[0,{"Attach":{"on":0}}]}},
+      {"id":24,"gap_ms":0,"act":{"Control":[0,"Snapshot"]}},
+      {"id":25,"gap_ms":0,"act":{"Chaos":{"Handoff":{"node":0}}}},
+      {"id":35,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}},
+      {"id":42,"gap_ms":0,"act":{"Control":[0,{"Attach":{"on":1}}]}},
+      {"id":43,"gap_ms":0,"act":{"Control":[0,{"Deliver":{"back":7,"with_next":true}}]}},
+      {"id":51,"gap_ms":0,"act":{"Control":[0,"Snapshot"]}}
+    ]
+  }
+}

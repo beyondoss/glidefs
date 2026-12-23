@@ -3,7 +3,7 @@
 use super::H;
 use crate::check::judge;
 use crate::history::{Answer, Boot, DiskLeft, Page, Request, Token, What};
-use crate::plan::{Control, Fault, Io, StepId};
+use crate::plan::{Control, Fault, Fill, Io, StepId};
 
 const CREATE: Control = Control::Create { on: 0 };
 const ATTACH: Control = Control::Attach { on: 0 };
@@ -94,6 +94,42 @@ fn an_attach_delivered_after_a_newer_token_is_refused() {
         again(&mut h, old, 9, ATTACH, Request::Attach, 2, answer);
         if ok { legal(&h) } else { broken(&h, "ownership", "attached_below_the_fence") }
     }
+}
+
+/// So does the process a handoff gave it to, and no other.
+#[test]
+fn an_attach_answered_again_after_a_handoff_claims_nothing() {
+    for handed in [true, false] {
+        let mut h = H::default();
+        let old = done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+        if handed {
+            h.push(What::Fault { step: 90, fault: Fault::Handoff { node: 0 } });
+        }
+        h.down(0, DiskLeft::Whole);
+        done(&mut h, ATTACH, Request::Attach, 2, Answer::Ok);
+        again(&mut h, old, 9, CREATE, Request::Create, 1, Answer::Ok);
+        if handed { legal(&h) } else { broken(&h, "ownership", "attached_below_the_fence") }
+    }
+}
+
+/// A repeat answered while another node takes the volume with its loss accepted does not give it back: what the old holder is written then is lost.
+#[test]
+fn an_attach_answered_again_during_a_takeover_does_not_hold_the_volume() {
+    let to_1 = Control::Takeover { to: 1, accept_loss: true };
+    let mut h = H::default();
+    let old = done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+    let lost = h.request(1, 0, to_1, Request::Attach, 2);
+    again(&mut h, old, 9, CREATE, Request::Create, 1, Answer::Ok);
+    h.answer(lost, Answer::Refused { status: 409, code: "cache_lost".into() });
+    let rollback = h.request(1, 0, to_1, Request::Rollback, 2);
+    h.answer(rollback, Answer::Ok);
+    let attach = h.request(1, 0, to_1, Request::Attach, 2);
+    h.answer(attach, Answer::Ok);
+    let write = h.send(0, 0, Io::Write { page: 3, pages: 1, fua: true, fill: Fill::Own });
+    h.answer(write, Answer::Ok);
+    let read = h.send(1, 0, Io::Read { page: 3, pages: 1 });
+    h.answer(read, Answer::Pages(vec![Page::Zero]));
+    legal(&h);
 }
 
 /// One already answered Ok: the process that serves the volume says so again from what it holds.
