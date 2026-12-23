@@ -112,36 +112,36 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoAttDecide` | the verdict and mark over each read the seize is conditioned on (`attach_go`, called on the first read and every re-read), the id persisted before the CAS (`persist_attach_id`); a `CacheLost` refuses | `glidefs/src/block/router.rs:2210` |
 | `HoAttCas` | the seize: `fence_kernel::attach_seize` (grant with no write, or write), `step_fresh` Seize, one CAS on the read's version; a lost CAS reads again and decides again over the fresh read | `glidefs/src/head.rs:850` |
 | `HoForeign` | environment: another node's attach lands (a rollback cleared the mark, its seize set its own); no production line of this node's | `glidefs/src/head.rs:791` |
-| `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:125` |
-| `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:312` |
-| `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:411` |
-| `HoEarlyAbort` | P aborts before the freeze (timeout, dead successor, a refused HELLO or READY): it stays serving | `glidefs/src/handoff/predecessor.rs:375` |
+| `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:121` |
+| `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:308` |
+| `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:413` |
+| `HoEarlyAbort` | P aborts before the freeze (timeout, dead successor, a refused HELLO or READY): it stays serving | `glidefs/src/handoff/predecessor.rs:377` |
 | `HoCut` | freeze_all's cut: both gates cut once nothing is in flight (handoff_phase::cut) | `glidefs/src/handoff/coordinator.rs:417` |
 | `HoCutTimeout` | the cut did not finish in CUT_WAIT: the freeze fails and the predecessor serves again | `glidefs/src/handoff/coordinator.rs:460` |
 | `HoFlushSync` | freeze_all's FLUSH after the cut: the WAL is synced | `glidefs/src/handoff/coordinator.rs:440` |
 | `HoFreezeVerdict` | the FLUSH failed: durability::freeze_verdict decides whether the predecessor may report frozen | `glidefs/src/handoff/coordinator.rs:456` |
-| `HoSendCutover` | P sends CUTOVER; a failed send is Failed::CutoverSend | `glidefs/src/handoff/predecessor.rs:433` |
-| `HoCutoverStep` | P's cutover step: it drops its ublk server (devices QUIESCED); a failure is Failed::CutoverStep | `glidefs/src/handoff/predecessor.rs:441` |
-| `HoSendPd` | P sends PREDS_DEAD; a failed send is Failed::PredsDeadSend | `glidefs/src/handoff/predecessor.rs:450` |
-| `HoRecvAlive` | P receives ALIVE: the handoff succeeded | `glidefs/src/handoff/predecessor.rs:470` |
-| `HoAliveFail` | no ALIVE (timeout, EOF, an abort): Failed::AfterPredsDead | `glidefs/src/handoff/predecessor.rs:465` |
-| `HoSendCommit` | P received ALIVE and sends COMMIT; a failed send is Failed::CommitSend (reap, revive: the successor holds its gates until COMMIT) | `glidefs/src/handoff/predecessor.rs:484` |
-| `HoReap` | abort_after_freeze reaps the successor | `glidefs/src/handoff/predecessor.rs:175` |
-| `HoRevive` | abort_after_freeze: the verdict (handoff_phase::abort_verdict), the device revival and its outcome (revival_ended: Revived only when the call returned with no device missing) and the gates (gate_after) | `glidefs/src/handoff/predecessor.rs:591` |
-| `HoFinishReap` | finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed (handoff_phase::finish_not_served) | `glidefs/src/handoff/predecessor.rs:176` |
-| `HoEnd` | end_handoff: the caches reopen only where handoff_phase::end_reopens says; a Succeeded or NotServed predecessor exits | `glidefs/src/handoff/predecessor.rs:205` |
+| `HoSendCutover` | P sends CUTOVER; a failed send is Failed::CutoverSend | `glidefs/src/handoff/predecessor.rs:435` |
+| `HoCutoverStep` | P's cutover step: it drops its ublk server (devices QUIESCED); a failure is Failed::CutoverStep | `glidefs/src/handoff/predecessor.rs:443` |
+| `HoSendPd` | P sends PREDS_DEAD; a failed send is Failed::PredsDeadSend | `glidefs/src/handoff/predecessor.rs:452` |
+| `HoRecvAlive` | P receives ALIVE: the handoff succeeded | `glidefs/src/handoff/predecessor.rs:472` |
+| `HoAliveFail` | no ALIVE (timeout, EOF, an abort): Failed::AfterPredsDead | `glidefs/src/handoff/predecessor.rs:467` |
+| `HoSendCommit` | P received ALIVE and sends COMMIT; a failed send is Failed::CommitSend (reap, revive: the successor holds its gates until COMMIT) | `glidefs/src/handoff/predecessor.rs:486` |
+| `HoReap` | abort_after_freeze reaps the successor | `glidefs/src/handoff/predecessor.rs:171` |
+| `HoRevive` | abort_after_freeze: the verdict (handoff_phase::abort_verdict), the device revival and its outcome (revival_ended: Revived only when the call returned with no device missing) and the gates (gate_after) | `glidefs/src/handoff/predecessor.rs:593` |
+| `HoFinishReap` | finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed (handoff_phase::finish_not_served) | `glidefs/src/handoff/predecessor.rs:172` |
+| `HoEnd` | end_handoff: the caches reopen only where handoff_phase::end_reopens says; a Succeeded or NotServed predecessor exits | `glidefs/src/handoff/predecessor.rs:201` |
 | `HoExit` | a Succeeded or NotServed predecessor leaves its serve loop to exit (the listener fds go to the successor; a NotServed daemon exits non-zero for the operator): `dispatch_handoff` reports the cutover and the serve loop breaks | `glidefs/src/cli/server.rs:683` |
-| `HoSendHello` | S sends HELLO | `glidefs/src/handoff/successor.rs:77` |
+| `HoSendHello` | S sends HELLO | `glidefs/src/handoff/successor.rs:76` |
 | `HoWalClaim` | S opens its WAL passively: the free slot while its parent holds the other (wal_lock::observe, claim) | `glidefs/src/block/wal.rs:90` |
-| `HoSendReady` | S sends READY | `glidefs/src/handoff/successor.rs:146` |
-| `HoRecvCutover` | S receives CUTOVER | `glidefs/src/handoff/successor.rs:158` |
-| `HoRecvPd` | S receives PREDS_DEAD | `glidefs/src/handoff/successor.rs:169` |
+| `HoSendReady` | S sends READY | `glidefs/src/handoff/successor.rs:149` |
+| `HoRecvCutover` | S receives CUTOVER | `glidefs/src/handoff/successor.rs:161` |
+| `HoRecvPd` | S receives PREDS_DEAD | `glidefs/src/handoff/successor.rs:172` |
 | `HoReplayTail` | S replays the WAL tail P appended since warming | `glidefs/src/handoff/coordinator.rs:571` |
 | `HoTakeoverVerdict` | S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's) | `glidefs/src/handoff/coordinator.rs:662` |
 | `HoRecoverDevices` | S holds every gate (handoff_phase::succ_hold, hold_gates), recovers the QUIESCED devices (the guest reaches it, a write waits at the gate) and adopts the recovery only when none is missing (handoff_phase::recover_verdict); else it exits before ALIVE | `glidefs/src/handoff/strategy/crh.rs:120` |
-| `HoSendAlive` | S sends ALIVE; its recovered devices' write gates and its flush gates stay held | `glidefs/src/handoff/successor.rs:199` |
-| `HoRecvCommit` | S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches_after_commit, server.rs) | `glidefs/src/handoff/successor.rs:234` |
-| `HoNoCommit` | no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits | `glidefs/src/handoff/successor.rs:236` |
+| `HoSendAlive` | S sends ALIVE; its recovered devices' write gates and its flush gates stay held | `glidefs/src/handoff/successor.rs:202` |
+| `HoRecvCommit` | S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches_after_commit, server.rs) | `glidefs/src/handoff/successor.rs:237` |
+| `HoNoCommit` | no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits | `glidefs/src/handoff/successor.rs:239` |
 | `HoSuccessorErr` | S returns an error at any step before it serves (warming, a refused takeover, a timeout, EOF) and its process exits | `glidefs/src/cli/server.rs:1030` |
 | `WpDecodeIo` | write path: the descriptor's FUA bit, decoded on the queue's transport (durability::decode_io) | `glidefs/src/block/ublk/device.rs:1448` |
 | `WpAdmit` | write path: the admission of a write and whether it syncs after (durability::write_admit) | `glidefs/src/block/handler.rs:518` |
