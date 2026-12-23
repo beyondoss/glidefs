@@ -816,7 +816,7 @@ impl Control {
         let tag = self.call(run, on, Request::Snapshot, token, Method::POST, run.named("/snapshot", v), body(json!({ "tag": run.name() })), SNAPSHOT);
         let done = tag.ok()
             && match m.from {
-                Origin::Snapshot(_) => self.call(run, on, Request::Detach, token, Method::DELETE, run.named("", v), vec![], COMMAND).ok(),
+                Origin::Snapshot(_) => self.call(run, on, Request::Detach, token, Method::DELETE, format!("{}&generation={}&lease_revision={}", run.named("", v), token.generation, token.lease), vec![], COMMAND).ok(),
                 _ => true,
             };
         if !done {
@@ -949,7 +949,8 @@ impl Control {
                     tagged.ok() || tagged.is("fenced")
                 };
                 if release {
-                    let got = self.call(run, on, Request::Detach, v.token, Method::DELETE, run.named("", v), vec![], COMMAND);
+                    let uri = format!("{}&generation={}&lease_revision={}", run.named("", v), v.token.generation, v.token.lease);
+                    let got = self.call(run, on, Request::Detach, v.token, Method::DELETE, uri, vec![], COMMAND);
                     return got.ok() || matches!(got, Got::Refused { status: 404, .. });
                 }
             }
