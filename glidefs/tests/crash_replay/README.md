@@ -48,8 +48,8 @@ any FAIL or RECOVERY_FAIL, and fails (never skips) when `dm_log_writes` or `ublk
 * **Crash states.** dm-log-writes models a volatile write cache: a write that completed but was not flushed is logged
   at the position of the flush that makes it durable. So the log prefix up to a point is what the device was
   *guaranteed* to hold there. For a point `p`, policy `min` is that prefix (all entries before the last FLUSH entry, plus
-  FUA writes after it); `rand` also persists a random half of the rest of the flush epoch (a legal reordering within
-  an epoch; the oracle asks no more of it, so it can only find more). The image is rebuilt from the base image
+  FUA writes after it); `rand` also persists a random half of the rest of the flush epoch, up to the first FUA write after the point (a legal
+  reordering: a write logged behind a completed FUA write may depend on it; the oracle asks no more of it, so it can only find more). The image is rebuilt from the base image
   (taken, frozen, after glidefs is up) plus the log, mounted (ext4 replays its journal), and glidefs is started on it
   with the S3 state at `p`.
 * **Points.** All acked FLUSH and FUA marks are candidates, plus raw log entries; 30% are acked FLUSH/FUA marks,

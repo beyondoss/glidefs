@@ -294,6 +294,15 @@ gatedfix 'pub fn release(&self, go: &CommitGoAhead) { self.apply(go); } pub fn r
 printf 'glidefs/src/gate.rs\trelease\tCommitGoAhead\tshort\n' > scripts/gates/performer-gated.txt; git add -A; red "a gated row with no reason" 'GATED-BAD-ROW'
 rm scripts/gates/performer-gated.txt; git add -A; red "a missing performer-gated.txt (it was a silent no-op)" 'GATED-NO-FILE'
 git checkout -q -- .; git reset -q; git clean -fdq
+# a store wrapper's own call forwarded under a bound on its wait is the caller's effect, not a site; one that changes, repeats or adds a call is
+timed() { printf 'impl ObjectStore for B {\n async fn delete(&self, at: &Path) -> R { %s }\n}\n' "$1" > glidefs/src/t.rs; git add -A; }
+timed 'let n = at.len() as u64; self.link.once("delete", at, n, self.inner.delete(at)).await'
+g | grep -q 'gate-sites OK' || { echo "FAIL: a timed pass-through must be green"; exit 1; }; echo "green ok: a timed pass-through"
+timed 'self.link.once("delete", at, 0, self.inner.delete(&other)).await'; red "a timed call of something else" 'NEW-SITE glidefs/src/t.rs.*store_delete'
+timed 'self.link.once("delete", at, 0, self.inner.delete(at)).await; self.inner.delete(at).await'; red "a second call behind the timed one" 'NEW-SITE glidefs/src/t.rs.*store_delete'
+timed 'self.link.retry("delete", at, 0, self.inner.delete(at)).await'; red "a wrapper that may do more than wait" 'NEW-SITE glidefs/src/t.rs.*store_delete'
+timed 'let x = self.inner.delete(at).await; self.link.once("delete", at, 0, self.inner.delete(at)).await'; red "a call before the timed one" 'NEW-SITE glidefs/src/t.rs.*store_delete'
+git checkout -q -- .; git reset -q; git clean -fdq
 # an atomic file replace (temp file beside the target, synced, persisted, synced again) is no open fs_write; a plain fs::write, or a replace with a step missing, is
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs
 git add -A; g | grep -q 'gate-sites OK' || { echo "FAIL: an atomic replace must be guarded"; exit 1; }; echo "green ok: an atomic replace is guarded"

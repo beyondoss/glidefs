@@ -67,6 +67,15 @@ class DM:
             fcntl.ioctl(self.fd, 0xC138FD0E, buf)
 
 
+def rand_end(entries, p, epoch_end):
+    """Where the writes `rand` may persist at a crash at entry `p` end: the first FUA write after `p`, or the end of the flush epoch.
+
+    A FUA write is logged when it completes, and is durable then. A write logged behind it may have been issued because it was done (ext4
+    writes a file's new page only once the journal commit of its truncate has answered), so it cannot be on the disk without it."""
+    after = (i for i in range(p + 1, epoch_end) if entries[i][2] & LOG_FUA and entries[i][4])
+    return max(p, next(after, epoch_end))
+
+
 def parse_log(path):
     """-> list of (sector, nr_sectors, flags, data_off, data_len, name|None)."""
     fd = os.open(path, os.O_RDONLY)
@@ -681,11 +690,11 @@ def replay(a, zc):
         # prefix [0, p] is already the minimal state: what the device was guaranteed to hold at p. `min` is that
         # (before the last FLUSH entry everything; after it only the FUA writes). `rand` also persists a random half of
         # the rest of the epoch, including writes the log placed after p: a legal reordering within one flush epoch
-        # (the oracle asks no more of it than of `min`, so it can only find more).
+        # (the oracle asks no more of it than of `min`, so it can only find more), up to the first FUA write after p (`rand_end`).
         nxt = bisect.bisect_right(flush_pos, p)
         epoch_end = flush_pos[nxt] if nxt < len(flush_pos) else p
         r = random.Random(f"{a.seed}:{p}:{pol}")
-        for i in range(bar, max(p, epoch_end) + 1):
+        for i in range(bar, rand_end(entries, p, epoch_end) + 1):
             fl = entries[i][2]
             if fl & (LOG_MARK | LOG_DISCARD) or not entries[i][4]:
                 continue

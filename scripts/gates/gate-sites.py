@@ -109,11 +109,18 @@ def sig_params(sig):  # -> [(name, type)] of a fn signature text (`fn name<..>(.
         if not m: return None
         ps.append((m.group(1), m.group(2)))
     return ps
+TIMED = ("self.link.once", "bounded_pages")   # store calls of glidefs/src/block/bounded_store.rs that wait for the future they are given, once, and for no longer than the bound
 def passthrough(name, sig, body):
     ps = sig_params(sig)
     if ps is None: return False
-    m = re.fullmatch(r"\s*self\s*\.\s*\w+\s*\.\s*" + re.escape(name.split("#")[0]) + r"\s*\((.*?)\)\s*(?:\.\s*await)?\s*;?\s*", body, re.S)
-    return bool(m) and [a.strip() for a in split_top(m.group(1))] == [n for n, _ in ps]
+    def forwards(x):  # `self.<field>.<own name>(<own params, in order>)`
+        m = re.fullmatch(r"\s*self\s*\.\s*\w+\s*\.\s*" + re.escape(name.split("#")[0]) + r"\s*\((.*?)\)\s*(?:\.\s*await)?\s*;?\s*", x, re.S)
+        return bool(m) and [a.strip() for a in split_top(m.group(1))] == [n for n, _ in ps]
+    if forwards(body): return True
+    # The same call under a bound on its wait: the whole body, but for `let`s that call nothing on self, is one call of a TIMED fn whose last argument it is.
+    m = re.fullmatch(r"\s*(?:let\s+\w+\s*=\s*(?:(?!\bself\b)[^;{])*;\s*)*(" + "|".join(map(re.escape, TIMED)) + r")\((.*)\)\s*(?:\.\s*await)?\s*", body, re.S)
+    args = split_top(m.group(2)) if m else []
+    return bool(args) and forwards(args[-1]) and not any(re.search(r"\bself\s*\.\s*inner\b", x) for x in args[:-1])
 def performers(read, files, listread=None):  # listed types that are defined under kernels/src (the list is read by `listread`, default `read`)
     try: txt = (listread or read)(PERF)
     except Exception: return set()
