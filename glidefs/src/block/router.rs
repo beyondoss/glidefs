@@ -7489,14 +7489,14 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
-        self.release_export(name, None, None, (0, 0)).await.map(|_| ())
+        self.release_export(name, None, None, None).await.map(|_| ())
     }
 
     /// [`Self::detach_export`], returning the unpublished blocks it dropped: nonzero only for a superseded export ([`Self::close_superseded`]).
     /// `pool`: the caller's, used only where the directory records none.
-    /// `inc` and `token`: the incarnation and the fence token the request names (`None`, `(0, 0)`: none), judged here, under the caller's hold of
+    /// `inc` and `token`: the incarnation and the fence token the request names (`None`: none), judged here, under the caller's hold of
     /// the name, before anything is touched (`fence_kernel::detach_admit`).
-    pub async fn release_export(&self, name: &str, pool: Option<&str>, inc: Option<u128>, token: (u64, u64)) -> Result<u64, RouterError> {
+    pub async fn release_export(&self, name: &str, pool: Option<&str>, inc: Option<u128>, token: Option<(u64, u64)>) -> Result<u64, RouterError> {
         self.admit_detach(name, inc, token)?;
         let dropped = if self.withheld.contains_key(name) && self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Absent {
             self.drop_withheld(name).await?;
@@ -7519,14 +7519,14 @@ impl ExportRouter {
         Ok(dropped)
     }
 
-    fn admit_detach(&self, name: &str, inc: Option<u128>, (generation, lease_revision): (u64, u64)) -> Result<(), RouterError> {
+    fn admit_detach(&self, name: &str, inc: Option<u128>, token: Option<(u64, u64)>) -> Result<(), RouterError> {
         use glidefs_kernels::fence_kernel::{Detach, detach_admit};
         validate_export_name(name)?;
         let resident = self.exports.get(name).map(|e| (e.value().inc, e.value().cache.held_token()));
         let other_inc = resident.zip(inc).is_some_and(|((here, _), named)| here != named);
         // The attach that stands: the resident export's, else the one the directory records. A request with no token asks neither.
         let held = match resident {
-            _ if (generation, lease_revision) == (0, 0) => (0, 0),
+            _ if token.is_none() => (0, 0),
             Some((_, held)) => held,
             None => WriteCache::<crate::block::state::Initializing>::read_held_token(&WriteCacheConfig {
                 cache_dir: self.cache_dir.clone(),
@@ -7536,9 +7536,12 @@ impl ExportRouter {
             })?,
         };
         let compose = crate::block::fence::compose_token;
-        match detach_admit(other_inc, compose(held.0, held.1), compose(generation, lease_revision)) {
+        match detach_admit(other_inc, compose(held.0, held.1), token.map(|(generation, lease_revision)| compose(generation, lease_revision))) {
             Detach::Ends => Ok(()),
-            Detach::OlderAttach => Err(RouterError::Fenced { name: name.to_string(), op: "detach", generation, lease_revision }),
+            Detach::OlderAttach => {
+                let (generation, lease_revision) = token.unwrap_or_default();
+                Err(RouterError::Fenced { name: name.to_string(), op: "detach", generation, lease_revision })
+            }
             Detach::OtherIncarnation => Err(RouterError::StaleRecord(name.to_string())),
         }
     }
@@ -9450,7 +9453,7 @@ mod tests {
         // b is still attached and acknowledges a write it can never publish: the rollback gave its session up, so the detach releases the export
         // (`cache_loss::superseded`) and says what it dropped.
         b.get_handler("vol-race").await.unwrap().write(0, &[0xAB; 4096], false).await.unwrap();
-        assert_eq!(b.release_export("vol-race", None, None, (0, 0)).await.unwrap(), 1, "the fenced writer's write is dropped, and said");
+        assert_eq!(b.release_export("vol-race", None, None, None).await.unwrap(), 1, "the fenced writer's write is dropped, and said");
         let end = head_of(&c, "vol-race").await;
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
     }

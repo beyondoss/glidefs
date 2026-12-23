@@ -82,6 +82,26 @@ async fn a_late_detach_of_an_older_attach_is_refused() {
     assert!(router.get_handler("vol").await.is_none());
 }
 
+/// A fork's child is first attached with no token, cut, detached, and attached again with the caller's. That first detach, delivered late, names the
+/// token of its attach, zero: the oldest there is, not a request with none.
+#[tokio::test]
+async fn a_late_detach_of_a_forks_first_attach_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let router = router(&dir).await;
+    let (first, own) = ("&generation=0&lease_revision=0", "&generation=3&lease_revision=1");
+    let (status, body) =
+        request(&router, Method::PUT, "/api/exports/vol?intent=create&holder=1:1&class=instance".into(), r#"{"size_gb": 0.01, "flush_mode": "manual"}"#.into()).await;
+    assert!(status.is_success(), "{status} {body}");
+    let vol = format!("&pool={}&inc={}", body["pool"].as_str().unwrap(), body["inc"].as_str().unwrap());
+    assert_eq!(delete(&router, &vol, first).await.0, StatusCode::OK, "its own detach ends it");
+    put(&router, "attach", &vol, 3).await;
+
+    let (status, body) = delete(&router, &vol, first).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(router.get_handler("vol").await.is_some(), "the caller's attach still serves");
+    assert_eq!(delete(&router, &vol, own).await.0, StatusCode::OK);
+}
+
 /// The record gate passed before the volume was purged and created again (its head read was answered late): under the name's hold the detach
 /// is judged against the export that is here.
 #[tokio::test]
@@ -91,7 +111,7 @@ async fn a_late_detach_of_a_purged_volume_is_refused() {
     put(&router, "create", "", 1).await;
     let inc = router.get_export_info("vol").await.unwrap().inc;
 
-    let late = router.release_export("vol", Some("vol"), Some(inc ^ 1), (0, 0)).await;
+    let late = router.release_export("vol", Some("vol"), Some(inc ^ 1), None).await;
     assert!(matches!(late, Err(RouterError::StaleRecord(_))), "{late:?}");
     assert!(router.get_handler("vol").await.is_some(), "the export that is here still serves");
 }

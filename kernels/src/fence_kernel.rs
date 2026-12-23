@@ -509,10 +509,10 @@ pub enum Detach {
     OtherIncarnation,
 }
 
-pub open spec fn detach_admit_spec(other_inc: bool, held: u128, caller: u128) -> Detach {
+pub open spec fn detach_admit_spec(other_inc: bool, held: u128, caller: Option<u128>) -> Detach {
     if other_inc {
         Detach::OtherIncarnation
-    } else if caller != 0 && caller < held {
+    } else if caller is Some && caller->Some_0 < held {
         Detach::OlderAttach
     } else {
         Detach::Ends
@@ -521,16 +521,20 @@ pub open spec fn detach_admit_spec(other_inc: bool, held: u128, caller: u128) ->
 
 /// `other_inc`: the export attached here is not the incarnation the request's record names, read under the name's hold (the route's record gate
 /// runs before the hold, on a head read that a create may have passed). `held`: the token of the attach that stands here (0 with none); `caller`:
-/// the request's (0: it carries none, as before). The row's text: a detach ends an export only of the incarnation it names, and, when it carries a
-/// token, only an attach no newer than that token.
-pub fn detach_admit(other_inc: bool, held: u128, caller: u128) -> (r: Detach)
+/// the request's (`None`: it carries none and is not judged by one; `Some(0)` is the token of a fork's own first attach, older than any other). The
+/// row's text: a detach ends an export only of the incarnation it names, and, when it carries a token, only an attach no newer than that token.
+pub fn detach_admit(other_inc: bool, held: u128, caller: Option<u128>) -> (r: Detach)
     ensures
         r == detach_admit_spec(other_inc, held, caller),
-        r == Detach::Ends ==> !other_inc && (caller == 0 || held <= caller),
+        r == Detach::Ends ==> !other_inc && (caller is None || held <= caller->Some_0),
 {
+    let older = match caller {
+        Some(token) => token < held,
+        None => false,
+    };
     if other_inc && !cfg!(feature = "mut_detach_ignores_inc") {
         Detach::OtherIncarnation
-    } else if caller != 0 && caller < held && !cfg!(feature = "mut_detach_ignores_token") {
+    } else if older && !cfg!(feature = "mut_detach_ignores_token") {
         Detach::OlderAttach
     } else {
         Detach::Ends
@@ -540,8 +544,8 @@ pub fn detach_admit(other_inc: bool, held: u128, caller: u128) -> (r: Detach)
 /// Liveness partner: the detach of the attach that stands ends it, with its token or with none.
 pub proof fn lemma_the_attachs_own_detach_ends_it(held: u128)
     ensures
-        detach_admit_spec(false, held, held) == Detach::Ends,
-        detach_admit_spec(false, held, 0) == Detach::Ends,
+        detach_admit_spec(false, held, Some(held)) == Detach::Ends,
+        detach_admit_spec(false, held, None) == Detach::Ends,
 {
 }
 
@@ -617,8 +621,10 @@ mod w_tests {
     /// Red under `mut_detach_ignores_token` and `mut_detach_ignores_inc`.
     #[test]
     fn a_detach_ends_only_the_attach_it_names() {
-        assert_eq!(detach_admit(false, 5, 4), Detach::OlderAttach);
-        assert_eq!(detach_admit(true, 5, 0), Detach::OtherIncarnation);
-        assert_eq!((detach_admit(false, 5, 5), detach_admit(false, 5, 6), detach_admit(false, 5, 0)), (Detach::Ends, Detach::Ends, Detach::Ends));
+        assert_eq!((detach_admit(false, 5, Some(4)), detach_admit(false, 5, Some(0))), (Detach::OlderAttach, Detach::OlderAttach));
+        assert_eq!(detach_admit(true, 5, None), Detach::OtherIncarnation);
+        for caller in [Some(5), Some(6), None] {
+            assert_eq!(detach_admit(false, 5, caller), Detach::Ends);
+        }
     }
 }
