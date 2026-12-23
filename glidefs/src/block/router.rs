@@ -2203,8 +2203,9 @@ impl ExportRouter {
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), s.inc)
         };
 
-        // A flush in flight finishes first: the new handle replaces V_own, and a commit under the old one must not interleave with the swap.
-        let _flush = cache.flush_lock().lock().await;
+        // A flush in flight ends first: the new handle replaces V_own, and a commit under the old one must not interleave with the swap. One that
+        // is uploading gives up and starts again after this attach (`CacheError::AttachWaits`), so a wake does not wait for a slow link.
+        let _flush = cache.flush_lock().lock_for_attach().await;
         let held = crate::block::fence::compose_token(my_gen, my_lease);
         // A cache that already holds the head at this very token (the create that just made it, a re-attach of the same writer) is granted by the
         // kernel's own verdict on the head it holds, with no read: an equal token writes nothing (`attach_seize`: `seize` false). A newer holder

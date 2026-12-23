@@ -4,7 +4,22 @@
 use std::marker::PhantomData;
 
 /// An export's `flush_lock`: the only thing that makes a [`CutGuard`], so the only thing a [`CutHold`] can come from.
-pub struct CutLock(tokio::sync::Mutex<()>);
+///
+/// A flush holds it across its uploads, which on a slow link takes minutes, and an attach needs it for a moment. So an attach that waits says so
+/// ([`Self::lock_for_attach`]) and a flush stops uploading for it ([`Self::attach_waits`]).
+pub struct CutLock {
+    lock: tokio::sync::Mutex<()>,
+    attaches_waiting: tokio::sync::watch::Sender<usize>,
+}
+
+/// An attach that waits for the lock, until it has it or gives up.
+struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
 
 /// The held lock: made only by [`CutLock::lock`] / [`CutLock::try_lock`], released when dropped.
 pub struct CutGuard<'g>(#[allow(dead_code)] tokio::sync::MutexGuard<'g, ()>);
@@ -15,13 +30,27 @@ impl CutLock {
     /// (`mut_hop_cut_unlocked`, `mut_owner_check_outside_lock`) and tests/benches of `glidefs` (a separate crate: `cfg(test)` of
     /// `kernels` does not reach them). A fresh lock cannot make a hold of an export's lock, only of its own, so a hold from `new()` guards nothing else.
     pub fn new() -> CutLock {
-        CutLock(tokio::sync::Mutex::new(()))
+        CutLock { lock: tokio::sync::Mutex::new(()), attaches_waiting: tokio::sync::watch::Sender::new(0) }
     }
     pub async fn lock(&self) -> CutGuard<'_> {
-        CutGuard(self.0.lock().await)
+        CutGuard(self.lock.lock().await)
+    }
+    /// The lock for an attach: a flush that holds it gives up its uploads.
+    pub async fn lock_for_attach(&self) -> CutGuard<'_> {
+        self.attaches_waiting.send_modify(|n| *n += 1);
+        let _waiting = Waiting(&self.attaches_waiting);
+        self.lock().await
+    }
+    /// Resolves once an attach waits for the lock.
+    pub async fn attach_waits(&self) {
+        // Mutant `mut_attach_waits_for_upload`: nobody hears of it.
+        if cfg!(feature = "mut_attach_waits_for_upload") {
+            return std::future::pending().await;
+        }
+        self.attaches_waiting.subscribe().wait_for(|n| *n > 0).await.expect("the sender lives in this lock, so the channel is open");
     }
     pub fn try_lock(&self) -> Result<CutGuard<'_>, tokio::sync::TryLockError> {
-        self.0.try_lock().map(CutGuard)
+        self.lock.try_lock().map(CutGuard)
     }
 }
 

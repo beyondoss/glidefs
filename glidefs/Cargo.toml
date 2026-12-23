@@ -862,6 +862,8 @@ mut_exists_retries_put = ["glidefs-kernels/mut_exists_retries_put"]
 mut_window_handed_over_whole = []
 # A read waits for a read-ahead window however slow the link is: `a_read_asks_for_its_own_block_when_the_link_cannot_carry_the_window` must fail.
 mut_window_never_too_slow = []
+# A flush does not hear that an attach waits for its lock, so a wake waits for the whole upload: `an_attach_does_not_wait_for_an_upload` must fail.
+mut_attach_waits_for_upload = []
 
 [dependencies]
 glidefs-kernels = { path = "../kernels" }

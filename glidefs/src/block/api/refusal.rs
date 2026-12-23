@@ -94,7 +94,7 @@ fn cache_answer(e: &RouterError, c: &CacheError) -> Answer {
         // A writer latched with no newer owner seen refuses with the same variant: that may pass (a re-attach judges it).
         C::Fenced { newer_owner, .. } if says_superseded(Failure::Fenced, *newer_owner) => Superseded { gone: false, why: c.to_string() },
         C::ContentStore(s) => store_answer(c, s),
-        C::HeadMoved => RetryLater(c.to_string()),
+        C::HeadMoved | C::AttachWaits => RetryLater(c.to_string()),
         // The head was written under the cut: nothing is acknowledged, and the request repeated cuts again.
         C::CutRefused { .. } => RetryLater(format!("retry_later: {c}")),
         C::OwnerClosed(_) => conflict(c.to_string()),
