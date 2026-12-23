@@ -134,6 +134,18 @@ impl PackEpoch {
     }
 }
 
+/// The volume packs appended to this manifest that no commit has named yet ([`VolumeManifest::unnamed`]). Only [`VolumeManifest::append_pack`]
+/// and the pack swaps add to it, so none can be appended without being tracked; a manifest replaced wholesale (a reload from the store) has none.
+/// Not part of the manifest: never serialized, always equal.
+#[derive(Debug, Clone, Default, Eq)]
+pub struct Unnamed(Vec<PackRef>);
+
+impl PartialEq for Unnamed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeManifest {
     /// Device size in bytes.
@@ -168,6 +180,8 @@ pub struct VolumeManifest {
     /// The mark of the last change to the packs this manifest names (`append_pack`, `replace_packs_cas`). The cache compares it with the mark of
     /// the manifest it last stored: a manifest ahead of the stored one is PUT before any block is evicted (`manifest_cover::needs_put`).
     pub pack_epoch: PackEpoch,
+    /// The packs a commit of this manifest names for the first time.
+    pub(crate) unnamed: Unnamed,
     /// A random nonce a create/fork stamps on the manifest it PUTs under a new name (`0` = none, and then nothing is written). Two creators
     /// of one name from one source otherwise PUT byte-identical manifests, and a create-only PUT refused for one reads as its own bytes
     /// (`manifest_publish::on_conflict` `Adopt`); with a nonce a creator never adopts or deletes another creator's object
@@ -307,6 +321,7 @@ impl VolumeManifest {
             generation: 0,
             lease_revision: 0,
             pack_epoch: PackEpoch(0),
+            unnamed: Unnamed::default(),
             writer: 0,
         }
     }
@@ -385,7 +400,20 @@ impl VolumeManifest {
             .or_insert_with(|| ChunkEntry { packs: Vec::new(), live_blocks: Some(0) });
         entry.packs.push(pack_id);
         entry.live_blocks = live_blocks;
+        if matches!(pack_id, PackRef::Vol { .. }) {
+            self.unnamed.0.push(pack_id);
+        }
         self.pack_epoch = PackEpoch::next();
+    }
+
+    /// The volume packs this manifest names that no commit has named yet.
+    pub fn unnamed(&self) -> &[PackRef] {
+        &self.unnamed.0
+    }
+
+    /// A commit named `packs`: they are committed.
+    pub fn named(&mut self, packs: &[PackRef]) {
+        self.unnamed.0.retain(|r| !packs.contains(r));
     }
 
     /// Record a chunk's live-block count, computed from `packs`, if it is still
@@ -464,6 +492,8 @@ impl VolumeManifest {
         let cur = self.chunks.get(&chunk_idx).map(|e| ids.ids(&e.packs));
         let (old, new) = (ids.ids(old_packs), ids.ids(&new_packs));
         let merged = ids.refs(&glidefs_kernels::compaction_kernel::swap_packs(cur.as_deref(), &old, &new)?);
+        self.unnamed.0.retain(|r| !old_packs.contains(r) || merged.contains(r));
+        self.unnamed.0.extend(new_packs.iter().filter(|r| matches!(r, PackRef::Vol { .. }) && !old_packs.contains(r)));
 
         if merged.is_empty() {
             self.chunks.remove(&chunk_idx);
@@ -816,6 +846,7 @@ impl VolumeManifest {
             generation,
             lease_revision,
             pack_epoch: PackEpoch(0),
+            unnamed: Unnamed::default(),
             writer,
         })
     }

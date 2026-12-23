@@ -876,39 +876,45 @@ impl WriteCache<Active> {
         if cfg!(feature = "mut_hop_snapshot_before_head") && DEFER_HEAD_COMMIT.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
-        // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
-        // stay (`ContentStore::begin_publish`, theorem G).
-        let ticket = content_store.begin_publish();
-        let (bytes, epoch, named, refs) = {
-            let vm = volume_manifest.read();
-            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids(), vm.all_pack_ids())
-        };
+        // A commit of this writer that landed unanswered named its packs: they are committed, not to be named again at a slot it passed.
         let held = crate::block::fence::compose_token(
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),
         );
-        let (head, _) = handle.current().await;
-        let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
+        let (head, body) = handle.settled(held).await.map_err(|e| CacheError::ContentStore(e.into()))?;
+        let passed = volume_manifest.read().unnamed().iter().any(|r| matches!(r, crate::block::pack_ref::PackRef::Vol { seq, .. } if *seq <= head.published));
+        if passed && let Ok(stored) = crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+            let committed: Vec<_> = stored.all_pack_ids().into_iter().map(|(_, r)| r).collect();
+            volume_manifest.write().named(&committed);
+        }
+        // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
+        // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
+        // stay (`ContentStore::begin_publish`, theorem G).
+        let ticket = content_store.begin_publish();
+        let (bytes, epoch, named, unnamed) = {
+            let vm = volume_manifest.read();
+            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids(), vm.unnamed().to_vec())
+        };
+        let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, unnamed.iter());
         match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut, keys }).await {
             Ok(done) => {
                 self.inner.staged_keys.lock().clear();
+                volume_manifest.write().named(&unnamed);
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it, under the token the head holds.
                 *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: done.published, tok: done.tok });
-                let named: Vec<_> = named;
                 content_store.end_publish(ticket, &named).await;
                 Ok(Some(done))
             }
-            // One foreign commit on the attach version (`head_kernel::on_conflict`, `SlotLost`): the head adopted it. This pass's packs sit at a slot the
-            // head has passed, so they cannot be named (`may_name`); rebuild from the stored head and re-stage (s4.3).
+            // The packs cannot be named over the head the writer holds (`Error::SlotLost`: one foreign commit on the attach version, or the token or
+            // the slot moved since they were named): rebuild from that head and re-stage (s4.3).
             Err(crate::head::Error::SlotLost(stored)) => Err(self.restage_after_slot_lost(volume_manifest, &stored)),
             Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
 
-    /// `SlotLost` (s4.3): rebuild the in-memory manifest from the stored head (it carries the one foreign commit: the dead predecessor's last
-    /// flush, whose acknowledged writes are kept), name the next pack at the slot after it, and re-stage exactly the blocks
+    /// `SlotLost` (s4.3): rebuild the in-memory manifest from the head the writer holds (after a foreign commit it carries the dead predecessor's
+    /// last flush, whose acknowledged writes are kept), name the next pack at the slot after it, and re-stage exactly the blocks
     /// `manifest_publish::restage_plan` returns: the failed pass gives those back to the flush (`flush_dirty_inner` requeues the plan, nothing
     /// else) and the next pass uploads them at the new slot. Every block this writer holds that is not Clean is on the SSD (`manifest_cover`:
     /// eviction needs the stored head to name the block), so none is lost. A block's key is the pack its data was last uploaded in and no commit
@@ -953,7 +959,8 @@ impl WriteCache<Active> {
             export = %self.inner.export_name,
             published = head.published,
             restaged = restage.len(),
-            "the head moved by one foreign commit: rebuilt the manifest from it, this pass's packs are unnamed, its blocks are re-staged at the next slot"
+            tok = head.tok,
+            "packs named before the head or the token moved cannot be named: rebuilt the manifest from the head, their blocks are re-staged"
         );
         CacheError::SlotLost { restage }
     }
