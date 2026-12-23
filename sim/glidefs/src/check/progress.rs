@@ -465,7 +465,8 @@ impl Progress {
         v.moves += u32::from(moves(c.request));
         if c.request == Request::Purge && matches!(answer, Answer::Refused { code, .. } if code == "fenced") {
             v.given_up = true;
-        } else if attaches(c.request) && done(answer) {
+        } else if attaches(c.request) && done(answer) && !c.late {
+            // One the network delivers late has no caller: nobody wants the volume again.
             v.given_up = false;
         }
         if matches!(answer, Answer::Refused { status: ..500, .. }) {
@@ -971,6 +972,19 @@ mod tests {
         };
         assert_eq!(given_up(false), None);
         assert_eq!(given_up(true).as_deref(), Some("stuck_after_settle"), "its guest runs on");
+        let attached = |late: bool| {
+            let (mut h, create) = (made(), Control::Create { on: 0 });
+            h.push(What::GaveUp { step: 9, vol: 0, used: false });
+            if late {
+                h.push(What::Late { step: h.step, call: 9 }).again(9, N0, 0, create, Request::Create, 1).answer(9, Answer::Ok);
+            } else {
+                h.call(N0, 0, create, Request::Create, 1).ok();
+            }
+            h.push(What::Settled);
+            h.judge()
+        };
+        assert_eq!(attached(true), None, "a create nobody waits for");
+        assert_eq!(attached(false).as_deref(), Some("stuck_after_settle"), "its caller is back");
     }
 
     #[test]
