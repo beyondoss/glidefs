@@ -894,6 +894,39 @@ impl object_store::ObjectStore for LostReplyStore {
     }
 }
 
+/// A flush whose commit never landed leaves its pack named under the token of the time. A re-attach that raises the token must not leave that ref
+/// in what a later commit offers: the writer rebuilds from the head, uploads the block again, and publishes. No acknowledged write is lost.
+#[tokio::test]
+async fn packs_named_under_an_older_token_are_uploaded_again_after_a_re_attach() {
+    let store = Arc::new(LostReplyStore {
+        inner: InMemory::new(),
+        down: std::sync::atomic::AtomicBool::new(false),
+        // Every manifest PUT of the outage is lost without landing.
+        landed_once: std::sync::atomic::AtomicBool::new(true),
+    });
+    let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
+    h.attach(1, 0).await;
+    h.cache.write(0, &[0xA1; 4096]).unwrap();
+    h.try_flush().await.expect("the first flush");
+    store.down.store(true, Ordering::SeqCst);
+    h.cache.write(4096, &[0xB2; 4096]).unwrap();
+    h.try_flush().await.expect_err("the commit is lost");
+    store.down.store(false, Ordering::SeqCst);
+    h.attach(1, 4).await;
+    let first = h.try_flush().await;
+    assert!(matches!(first, Ok(_) | Err(CacheError::SlotLost { .. })), "{first:?}");
+    h.try_flush().await.expect("the next flush publishes");
+    assert_eq!(h.cache.dirty_block_count(), 0);
+    let stored = h.stored_head().await;
+    assert_eq!(&stored.body.manifest[..], &h.manifest().serialize().unwrap()[..]);
+    for (_, pack) in h.manifest().all_pack_ids() {
+        assert!(h.content_store.head_chunk_pack(0, pack).await.unwrap(), "a committed ref names a stored pack: {pack}");
+        let crate::block::pack_ref::PackRef::Vol { src, seq, .. } = pack else { panic!("{pack}") };
+        assert!(src.tok == crate::block::fence::compose_token(1, 4) || seq == 1, "no ref of the old token but the committed one: {pack}");
+    }
+    assert_eq!(&h.read(4096, 4096).await[..], &[0xB2; 4096][..]);
+}
+
 /// A publish that found its key deleted under it ends the writer; it is never retried (retrying re-creates what a purge removed).
 /// A plain store error stays transient.
 #[test]
