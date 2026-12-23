@@ -90,7 +90,7 @@ impl ReadBenchHarness {
     }
 
     /// Read every block sequentially. Returns total data read in bytes.
-    async fn read_all_blocks(&self, clean_cache: &dyn BlockCache) -> u64 {
+    async fn read_all_blocks(&self, clean_cache: &Arc<dyn BlockCache>) -> u64 {
         let mut bytes_read = 0u64;
         for i in 0..self.num_blocks {
             let offset = i * BLOCK_SIZE as u64;
@@ -147,7 +147,7 @@ fn bench_cold_read(c: &mut Criterion) {
                                 Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
                             let start = std::time::Instant::now();
-                            harness.read_all_blocks(clean_cache.as_ref()).await;
+                            harness.read_all_blocks(&clean_cache).await;
                             total += start.elapsed();
                         }
 
@@ -181,7 +181,7 @@ fn bench_warm_read(c: &mut Criterion) {
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         // Prime the cache with one full read pass.
-        rt.block_on(harness.read_all_blocks(clean_cache.as_ref()));
+        rt.block_on(harness.read_all_blocks(&clean_cache));
 
         group.bench_with_input(
             BenchmarkId::new("sequential", format!("{num_blocks}_blocks")),
@@ -190,7 +190,7 @@ fn bench_warm_read(c: &mut Criterion) {
                 let clean_cache = &clean_cache;
                 b.to_async(&rt).iter_custom(|iters| {
                     let harness = &harness;
-                    let clean_cache = clean_cache.as_ref();
+
                     async move {
                         let mut total = Duration::ZERO;
 

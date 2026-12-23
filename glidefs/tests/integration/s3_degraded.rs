@@ -21,7 +21,7 @@ use object_store::{
 };
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
 use glidefs::block::volume_manifest::VolumeManifest;
@@ -258,7 +258,7 @@ async fn create_cache_with_store(
     ContentStore,
     Arc<glidefs::block::pack_index_cache::PackIndexCache>,
     Arc<parking_lot::RwLock<VolumeManifest>>,
-    Arc<SimpleBlockCache>,
+    Arc<dyn BlockCache>,
     Arc<ExportMetrics>,
 ) {
     let config = WriteCacheConfig {
@@ -275,7 +275,7 @@ async fn create_cache_with_store(
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
-    let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = cache.skip_recovery_for_test();
@@ -354,7 +354,7 @@ async fn test_s3_slow_uploads_dont_block_writes() {
             .read(
                 (i * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,
@@ -433,7 +433,7 @@ async fn test_s3_slow_downloads_bounded_latency() {
                 .read(
                     (i * BLOCK_SIZE) as u64,
                     BLOCK_SIZE,
-                    rcc.as_ref(),
+                    &rcc,
                     &rpic,
                     &rvm,
                     &rcs,
@@ -554,7 +554,7 @@ async fn test_s3_intermittent_failures_eventual_success() {
             .read(
                 (i * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,
@@ -624,7 +624,7 @@ async fn test_s3_download_semaphore_exhaustion() {
         VolumeManifest::deserialize(&manifest_bytes).unwrap(),
     ));
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-    let cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let cc: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let metrics = Arc::new(ExportMetrics::new());
 
     let cache = Arc::new(WriteCache::open_fresh_active(config).unwrap());
@@ -643,7 +643,7 @@ async fn test_s3_download_semaphore_exhaustion() {
                 .read(
                     (i * BLOCK_SIZE) as u64,
                     BLOCK_SIZE,
-                    cc.as_ref(),
+                    &cc,
                     &pic,
                     &vm,
                     &cs,
@@ -690,7 +690,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
-    let _cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let _cc: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let _metrics = Arc::new(ExportMetrics::new());
 
     let cache = WriteCache::open(config).unwrap();
@@ -727,7 +727,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
             .read(
                 (i * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,
@@ -798,7 +798,7 @@ async fn test_s3_manifest_put_fails_after_pack_upload() {
             .read(
                 (i * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,

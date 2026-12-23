@@ -20,7 +20,7 @@ use object_store::{
 };
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
@@ -188,7 +188,7 @@ async fn create_test_cache(
     ContentStore,
     Arc<PackIndexCache>,
     Arc<parking_lot::RwLock<VolumeManifest>>,
-    Arc<SimpleBlockCache>,
+    Arc<dyn BlockCache>,
     Arc<ExportMetrics>,
 ) {
     let config = WriteCacheConfig {
@@ -205,7 +205,7 @@ async fn create_test_cache(
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
-    let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::open(config).expect("Failed to open cache");
     let cache = cache.skip_recovery_for_test();
@@ -236,7 +236,7 @@ async fn create_reader_from_manifest(
     ContentStore,
     Arc<PackIndexCache>,
     Arc<parking_lot::RwLock<VolumeManifest>>,
-    Arc<SimpleBlockCache>,
+    Arc<dyn BlockCache>,
     Arc<ExportMetrics>,
 ) {
     let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
@@ -260,7 +260,7 @@ async fn create_reader_from_manifest(
     let metrics = Arc::new(ExportMetrics::new());
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(volume_manifest));
-    let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     // open_fresh_active creates a WriteCache with an empty local block map.
     // read resolves remote data via VolumeManifest + PackIndexCache.
@@ -376,7 +376,7 @@ async fn test_s3_failure_during_read_returns_error() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_clean_cache.as_ref(),
+            &reader_clean_cache,
             &reader_pack_index_cache,
             &reader_volume_manifest,
             &reader_content_store,
@@ -394,7 +394,7 @@ async fn test_s3_failure_during_read_returns_error() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_clean_cache.as_ref(),
+            &reader_clean_cache,
             &reader_pack_index_cache,
             &reader_volume_manifest,
             &reader_content_store,
@@ -452,7 +452,7 @@ async fn test_write_during_sync_preserves_new_data() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_clean_cache.as_ref(),
+            &reader_clean_cache,
             &reader_pack_index_cache,
             &reader_volume_manifest,
             &reader_content_store,
@@ -624,7 +624,7 @@ async fn test_mixed_zero_nonzero_batch() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_volume_manifest,
                 &reader_content_store,
@@ -695,7 +695,7 @@ async fn test_data_integrity_after_failure_recovery() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_volume_manifest,
                 &reader_content_store,
@@ -768,7 +768,7 @@ async fn test_concurrent_drain_safety() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_volume_manifest,
                 &reader_content_store,
@@ -865,7 +865,7 @@ async fn test_partial_pack_upload_preserves_dirty() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_volume_manifest,
                 &reader_content_store,

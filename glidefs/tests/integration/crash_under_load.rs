@@ -29,7 +29,7 @@ use parking_lot::Mutex;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::state::Initializing;
 use glidefs::block::volume_manifest::VolumeManifest;
@@ -217,7 +217,7 @@ async fn test_crash_mid_flush_concurrent_writers_no_data_loss() {
         let s3 = Arc::new(CrashingObjectStore::new(0));
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
-        let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let num_writers = 8u8;
         let blocks_per_writer = 50u32;
@@ -435,7 +435,7 @@ async fn test_crash_recover_then_flush_to_s3() {
                 .read(
                     block_idx as u64 * BLOCK_SIZE as u64,
                     BLOCK_SIZE,
-                    clean_cache.as_ref(),
+                    &clean_cache,
                     &pack_index_cache,
                     &volume_manifest,
                     &content_store,
@@ -468,7 +468,7 @@ async fn test_wal_only_recovery_under_concurrent_load() {
     {
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
-        let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let num_writers = 4u8;
         let writes_per_writer = 25u32;

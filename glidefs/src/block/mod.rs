@@ -21,6 +21,7 @@ pub mod pack;
 pub mod pack_ref;
 pub mod pack_index_cache;
 pub mod readahead;
+mod read_window;
 pub mod registry;
 pub mod scrubber;
 

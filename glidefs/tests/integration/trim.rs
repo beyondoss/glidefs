@@ -10,7 +10,7 @@ use std::sync::Arc;
 use object_store::memory::InMemory;
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
 use glidefs::block::state::Initializing;
@@ -42,7 +42,7 @@ async fn test_trim_partial_range() {
 
     // Read full block — trimmed region must be zeros, rest must be 0xAA
     let data = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &metrics)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &metrics)
         .await
         .unwrap();
 
@@ -95,7 +95,7 @@ async fn test_trim_then_flush_to_s3() {
         super::create_cold_reader(&reader_dir, "trim-flush", Arc::clone(&s3)).await;
 
     let data = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic2, &vm, &cs, &metrics)
+        .read(0, BLOCK_SIZE, &cc, &pic2, &vm, &cs, &metrics)
         .await
         .unwrap();
 
@@ -144,7 +144,7 @@ async fn test_trim_fork_semantics() {
         let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let vm = Arc::new(parking_lot::RwLock::new(parent_manifest));
         super::hold_head(&cache, &cs, "trim-fork-child", &vm).await;
-        let cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let cc: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let metrics = Arc::new(ExportMetrics::new());
 
         // TRIM block 0 on child
@@ -152,7 +152,7 @@ async fn test_trim_fork_semantics() {
 
         // Child must read zeros
         let child_data = cache
-            .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &metrics)
+            .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &metrics)
             .await
             .unwrap();
         assert!(
@@ -171,7 +171,7 @@ async fn test_trim_fork_semantics() {
         super::create_cold_reader(&parent_reader_dir, "trim-fork-parent", Arc::clone(&s3)).await;
 
     let parent_data = pcache
-        .read(0, BLOCK_SIZE, pcc.as_ref(), &ppic, &pvm, &pcs, &pmetrics)
+        .read(0, BLOCK_SIZE, &pcc, &ppic, &pvm, &pcs, &pmetrics)
         .await
         .unwrap();
     assert!(
@@ -185,7 +185,7 @@ async fn test_trim_fork_semantics() {
         super::create_cold_reader(&child_reader_dir, "trim-fork-child", Arc::clone(&s3)).await;
 
     let child_cold_data = ccache
-        .read(0, BLOCK_SIZE, ccc.as_ref(), &cpic, &cvm, &ccs, &cmetrics)
+        .read(0, BLOCK_SIZE, &ccc, &cpic, &cvm, &ccs, &cmetrics)
         .await
         .unwrap();
     assert!(
@@ -279,7 +279,7 @@ async fn test_trim_large_range() {
             .read(
                 (i * BLOCK_SIZE) as u64,
                 BLOCK_SIZE,
-                cc.as_ref(),
+                &cc,
                 &pic,
                 &vm,
                 &cs,

@@ -5,6 +5,7 @@
 
 use crate::circuit_breaker::CircuitBreaker;
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetRange, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion};
 use std::sync::Arc;
@@ -580,6 +581,15 @@ impl From<object_store::Error> for ContentStoreError {
     }
 }
 
+/// Record the outcome of an S3 call to the circuit breaker.
+fn record_on<T>(breaker: &CircuitBreaker, result: &Result<T, object_store::Error>) {
+    match result {
+        Ok(_) => breaker.record_success(),
+        Err(e) if is_connectivity_error(e) => breaker.record_failure(),
+        Err(_) => breaker.record_success(), // NotFound/Precondition = S3 is reachable
+    }
+}
+
 /// Returns true for errors that indicate S3 connectivity failure (network,
 /// timeout, 5xx). NotFound, Precondition, etc. are valid S3 responses and
 /// prove the backend is reachable — everything else is assumed to be a
@@ -613,6 +623,8 @@ pub struct ContentStore {
     upload_semaphore: Option<Arc<Semaphore>>,
     /// Global S3 download concurrency limit shared across all exports (read path).
     download_semaphore: Option<Arc<Semaphore>>,
+    /// The read-ahead downloads under way (`fetch_with_window`).
+    pub(super) windows: Arc<super::read_window::Windows>,
     /// Markers of this store's uploads not yet released by a published manifest.
     pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
     /// Keys whose PUT errored (so it may have landed) and whose take-back DELETE failed too: still owed a delete (a collector claim; a failed upload's
@@ -722,6 +734,7 @@ impl ContentStore {
             circuit_breaker: None,
             upload_semaphore: None,
             download_semaphore: None,
+            windows: Arc::default(),
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -815,11 +828,7 @@ impl ContentStore {
     #[inline]
     fn record_s3_result<T>(&self, result: &Result<T, object_store::Error>) {
         if let Some(cb) = &self.circuit_breaker {
-            match result {
-                Ok(_) => cb.record_success(),
-                Err(e) if is_connectivity_error(e) => cb.record_failure(),
-                Err(_) => cb.record_success(), // NotFound/Precondition = S3 is reachable
-            }
+            record_on(cb, result);
         }
     }
 
@@ -1954,6 +1963,43 @@ impl ContentStore {
         })?;
         self.record_s3_result(&s3_result);
         Ok(s3_result?)
+    }
+
+    /// A byte range of a chunk pack, its bytes handed on as they arrive ([`super::bounded_store::AsItArrives`]). The future borrows nothing: it
+    /// is awaited on a task of its own. It holds a download permit until the stream is dropped.
+    pub(super) fn stream_chunk_range(
+        &self,
+        chunk_idx: u32,
+        pack: PackRef,
+        range: std::ops::Range<u32>,
+    ) -> Result<impl Future<Output = object_store::Result<BoxStream<'static, object_store::Result<bytes::Bytes>>>> + Send + 'static, ContentStoreError> {
+        self.check_circuit()?;
+        let path = ObjectPath::from(pack.key(&self.base_path, chunk_idx));
+        let (sem, store, breaker) = (self.download_semaphore.clone(), Arc::clone(&self.object_store), self.circuit_breaker.clone());
+        Ok(async move {
+            let permit = match sem {
+                Some(s) => Some(s.acquire_owned().await.map_err(|_| object_store::Error::Generic {
+                    store: "semaphore",
+                    source: "download semaphore closed".into(),
+                })?),
+                None => None,
+            };
+            let mut options = GetOptions { range: Some(GetRange::Bounded(u64::from(range.start)..u64::from(range.end))), ..Default::default() };
+            options.extensions.insert(super::bounded_store::AsItArrives);
+            let reply = store.get_opts(&path, options).await;
+            if let Some(cb) = &breaker {
+                record_on(cb, &reply);
+            }
+            Ok(reply?
+                .into_stream()
+                .inspect(move |chunk| {
+                    let _held_until_the_stream_is_dropped = &permit;
+                    if let (Some(cb), Err(_)) = (&breaker, chunk) {
+                        record_on(cb, chunk);
+                    }
+                })
+                .boxed())
+        })
     }
 
     /// Fetch the last `suffix_len` bytes from an S3 key.

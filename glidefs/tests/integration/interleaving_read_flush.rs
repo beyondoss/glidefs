@@ -63,7 +63,7 @@ async fn rf03_gated_read_syncing_during_compute() {
     let cc_r = Arc::clone(&cc);
     let m_r = Arc::new(ExportMetrics::new());
     let read_handle = tokio::spawn(async move {
-        cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
+        cache_r.read(0, BLOCK_SIZE, &cc_r, &pic_r, &vm_r, &cs_r, &m_r).await
     });
 
     // Read hits locate_block state check — should see SYNCING.
@@ -134,7 +134,7 @@ async fn rf04_gated_read_recheck_during_eviction() {
     let cc_r = Arc::clone(&cc);
     let m_r = Arc::new(ExportMetrics::new());
     let read_handle = tokio::spawn(async move {
-        cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
+        cache_r.read(0, BLOCK_SIZE, &cc_r, &pic_r, &vm_r, &cs_r, &m_r).await
     });
 
     // Read sees SYNCING at state check.
@@ -196,7 +196,7 @@ async fn rw01_gated_read_during_write_claim() {
     let cc_r = Arc::clone(&cc2);
     let m_r = Arc::new(ExportMetrics::new());
     let read_handle = tokio::spawn(async move {
-        cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
+        cache_r.read(0, BLOCK_SIZE, &cc_r, &pic_r, &vm_r, &cs_r, &m_r).await
     });
 
     // Read hits state check — block is NP.
@@ -239,7 +239,7 @@ async fn rf02_read_after_rotation_completes() {
 
     // Read after rotation — block is SYNCING, read uses flushing file.
     let data = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert!(
@@ -266,7 +266,7 @@ async fn rf08_s3_fetch_during_flush_cleanup() {
     // This is "after F9" — flush fully complete, flushing file gone.
     assert_eq!(cache.block_state(0), 0);
     let data = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert!(
@@ -630,7 +630,7 @@ async fn rf01_read_blocks_rotation() {
 
     let (read_result, flush_result) = tokio::join!(
         tokio::spawn(async move {
-            cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
+            cache_r.read(0, BLOCK_SIZE, &cc_r, &pic_r, &vm_r, &cs_r, &m_r).await
         }),
         tokio::spawn(async move {
             cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await

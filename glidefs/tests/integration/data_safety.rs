@@ -27,7 +27,7 @@ use object_store::{
 };
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
 use glidefs::block::pack_index_cache::PackIndexCache;
@@ -290,7 +290,7 @@ async fn create_cache_with_store(
     ContentStore,
     Arc<PackIndexCache>,
     Arc<parking_lot::RwLock<VolumeManifest>>,
-    Arc<SimpleBlockCache>,
+    Arc<dyn BlockCache>,
     Arc<ExportMetrics>,
 ) {
     super::create_test_cache(temp_dir, name, s3).await
@@ -306,7 +306,7 @@ async fn create_reader(
     ContentStore,
     Arc<PackIndexCache>,
     Arc<parking_lot::RwLock<VolumeManifest>>,
-    Arc<SimpleBlockCache>,
+    Arc<dyn BlockCache>,
     Arc<ExportMetrics>,
 ) {
     super::create_cold_reader(temp_dir, name, s3).await
@@ -517,7 +517,7 @@ async fn test_s3_data_corruption_detected_by_blake3() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_cc.as_ref(),
+            &reader_cc,
             &reader_pic,
             &reader_vm,
             &reader_cs,
@@ -550,7 +550,7 @@ async fn test_s3_data_corruption_detected_by_blake3() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_cc2.as_ref(),
+            &reader_cc2,
             &reader_pic2,
             &reader_vm2,
             &reader_cs2,
@@ -724,14 +724,14 @@ async fn test_pack_index_corruption_returns_error() {
         block_size: BLOCK_SIZE,
     };
     let reader_cache = WriteCache::open_fresh_active(reader_config).unwrap();
-    let reader_cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let reader_cc: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let reader_m = Arc::new(ExportMetrics::new());
 
     let result = reader_cache
         .read(
             0,
             BLOCK_SIZE,
-            reader_cc.as_ref(),
+            &reader_cc,
             &fresh_pic,
             &reader_vm,
             &reader_cs,
@@ -841,7 +841,7 @@ async fn test_concurrent_compaction_and_flush() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_cc.as_ref(),
+            &reader_cc,
             &reader_pic,
             &reader_vm,
             &reader_cs,
@@ -936,7 +936,7 @@ async fn test_multipart_finish_failure_preserves_dirty() {
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.skip_recovery_for_test();
 
-    let _clean = Arc::new(SimpleBlockCache::new(1024));
+    let _clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(1024));
     let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -999,7 +999,7 @@ async fn test_multipart_finish_failure_preserves_dirty() {
             .read(
                 i as u64 * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -1099,7 +1099,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
         .read(
             0,
             BLOCK_SIZE,
-            reader_cc.as_ref(),
+            &reader_cc,
             &reader_pic,
             &reader_vm,
             &reader_cs,
@@ -1233,7 +1233,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
 
     let config = test_config_flushed(dir.path(), "manifest-drain-fail");
 
-    let _clean = Arc::new(SimpleBlockCache::new(1024));
+    let _clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(1024));
     let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -1313,7 +1313,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
             .read(
                 (i as u64) * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -1429,7 +1429,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
             super::create_cold_reader(&reader_dir, "wal-dup-3", Arc::clone(&s3)).await;
 
         let result = reader
-            .read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+            .read(0, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
             .await
             .unwrap();
         assert_eq!(
@@ -1462,7 +1462,7 @@ async fn test_concurrent_same_block_no_torn_write() {
     // Run many rounds to exercise the race
     for _ in 0..50 {
         let cache_ref = &cache;
-        let _cc_ref = cc.as_ref();
+        let _cc_ref = &cc;
         let pa = &pattern_a;
         let pb = &pattern_b;
 
@@ -1493,7 +1493,7 @@ async fn test_concurrent_same_block_no_torn_write() {
         super::create_cold_reader(&reader_dir, "torn-write", Arc::clone(&s3)).await;
 
     let result = reader
-        .read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+        .read(0, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
         .await
         .unwrap();
     assert!(
@@ -1551,7 +1551,7 @@ async fn test_within_batch_dedup_all_offsets_readable() {
     // Every deduplicated offset must independently return correct data
     for &offset in &offsets {
         let data = reader
-            .read(offset, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+            .read(offset, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
             .await
             .unwrap();
         assert_eq!(
@@ -1610,7 +1610,7 @@ async fn test_within_batch_dedup_mixed_unique_and_duplicate() {
     for (data, idx) in expected {
         let offset = idx * BLOCK_SIZE as u64;
         let result = reader
-            .read(offset, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+            .read(offset, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
             .await
             .unwrap();
         assert_eq!(
@@ -1690,7 +1690,7 @@ async fn test_compaction_during_active_writes() {
             .read(
                 block * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,
@@ -1754,7 +1754,7 @@ async fn test_compaction_crash_midway() {
     // Old packs should still be on S3 — compaction doesn't delete them
     // (GC handles deletion). So the old manifest should read correctly.
     let data = reader
-        .read(0, BLOCK_SIZE, reader_cc.as_ref(), &reader_pic, &reader_vm, &reader_cs, &reader_m)
+        .read(0, BLOCK_SIZE, &reader_cc, &reader_pic, &reader_vm, &reader_cs, &reader_m)
         .await
         .unwrap();
     assert_eq!(
@@ -1778,7 +1778,7 @@ async fn test_compaction_crash_midway() {
         create_reader(&reader_dir2, "compact-crash", Arc::clone(&s3)).await;
 
     let data2 = reader2
-        .read(0, BLOCK_SIZE, rcc2.as_ref(), &rpic2, &rvm2, &rcs2, &rm2)
+        .read(0, BLOCK_SIZE, &rcc2, &rpic2, &rvm2, &rcs2, &rm2)
         .await
         .unwrap();
     assert_eq!(
@@ -1865,7 +1865,7 @@ async fn test_compaction_dedup_correctness() {
             .read(
                 i * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                rcc.as_ref(),
+                &rcc,
                 &rpic,
                 &rvm,
                 &rcs,
@@ -2015,7 +2015,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
             .read(
                 block_idx * BLOCK_SIZE as u64,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -2044,7 +2044,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 #[tokio::test]
 async fn test_full_chunk_cold_wake() {
 use super::BLOCK_SIZE;
-    use glidefs::block::cache::SimpleBlockCache;
+    use glidefs::block::cache::{BlockCache, SimpleBlockCache};
     use glidefs::block::content_store::ContentStore;
     use glidefs::block::metrics::ExportMetrics;
     use glidefs::block::volume_manifest::VolumeManifest;
@@ -2071,7 +2071,7 @@ use super::BLOCK_SIZE;
     let volume_manifest = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(FULL_CHUNK_DEVICE_SIZE, BLOCK_SIZE as u32),
     ));
-    let _clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let _clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let _metrics = Arc::new(ExportMetrics::new());
 
     let cache = WriteCache::open(config).expect("open cache");
@@ -2135,7 +2135,7 @@ use super::BLOCK_SIZE;
 
     // Fresh pack index cache for the reader (simulates cold start)
     let reader_pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
-    let reader_cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let reader_cc: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let reader_m = Arc::new(ExportMetrics::new());
 
     // === Phase 3: Verify ALL 1024 blocks ===
@@ -2147,7 +2147,7 @@ use super::BLOCK_SIZE;
             .read(
                 offset,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -2179,7 +2179,7 @@ use super::BLOCK_SIZE;
 /// on local SSD during writes. Only drain evicts after all writes complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_cold_wake_stress_concurrent_writes() {
-    use glidefs::block::cache::SimpleBlockCache;
+    use glidefs::block::cache::{BlockCache, SimpleBlockCache};
     use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
     use glidefs::block::router::{ExportRouter, RouterConfig};
     use glidefs::config::ExportConfig;
@@ -2537,7 +2537,7 @@ async fn test_c2_flush_error_recovery_preserves_data() {
 /// Runs multiple iterations to increase race probability.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_sub_block_writes_same_not_present_block() {
-    use glidefs::block::cache::SimpleBlockCache;
+    use glidefs::block::cache::{BlockCache, SimpleBlockCache};
     use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
     use glidefs::block::router::{ExportRouter, RouterConfig};
     use glidefs::config::ExportConfig;
@@ -2825,7 +2825,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     let expect = vec![0x33u8; BLOCK_SIZE];
     for i in 0..100u64 {
         let got = reader
-            .read(i * BLOCK_SIZE as u64, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+            .read(i * BLOCK_SIZE as u64, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
             .await.unwrap();
         assert_eq!(got.as_ref(), &expect[..], "block {i} latest data after compaction");
     }
@@ -2869,7 +2869,7 @@ async fn test_cooldown_pack_cap_overrides_hot_chunk() {
     let (reader, rcs, rpic, rvm, rcc, rm) =
         create_reader(&rdir, "cooldown-cap", Arc::clone(&s3)).await;
     let got = reader
-        .read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+        .read(0, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
         .await.unwrap();
     assert_eq!(got.as_ref(), &vec![latest; BLOCK_SIZE][..]);
 }
