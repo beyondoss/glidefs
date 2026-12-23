@@ -801,6 +801,8 @@ mut_oci6_today = []
 mut_oci7_today = []
 # `manifest_names` (area O). Red in Verus on `manifest_names::lemma_an_admitted_name_is_never_skipped_as_a_root` and in `kernels/tests/manifest_names.rs`.
 # Origin's name check (characters only): a sidecar-shaped name and a bless scratch key are admitted, so the collector skips such a manifest as a root.
+mut_h_partial_list_adopted = []
+mut_h_cut_datagram_read = []
 mut_oci5_today = []
 # A base's sidecar key is minted for any name (`../x`, or a name that is itself a sidecar): Verus red on `manifest_names::sidecar_admitted`; `kernels/tests/manifest_names.rs`.
 mut_sidecar_key_any_name = []

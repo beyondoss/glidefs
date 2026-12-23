@@ -52,6 +52,7 @@ pub mod manifest_names;
 pub mod oci_blobs;
 pub mod oci_layer;
 pub mod object_owner;
+pub mod handoff_list_kernel;
 pub mod handoff_phase;
 pub mod head_kernel;
 pub mod cache_loss;
