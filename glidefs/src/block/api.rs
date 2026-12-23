@@ -3388,6 +3388,38 @@ mod tests {
         assert!(resp.status().is_success(), "the second wake's re-attach: {} {:?}", resp.status(), body_json(resp).await);
     }
 
+    /// An attach that seizes the head and then cannot keep its token (the write of `.token` fails) leaves this directory's mark under a token the
+    /// directory does not hold. A late detach of the attach before it opens the directory fenced and can clear nothing: it must keep the id the mark
+    /// names, or every later attach on this node is `cache_lost` over writes that never existed. Red under `mut_id_gone_unsent`.
+    #[tokio::test]
+    async fn a_late_detach_after_a_failed_attach_keeps_the_marks_owner() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_with_store(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        let body = |lease: u64| format!(r#"{{"size_gb": 0.01, "generation": 1, "lease_revision": {lease}}}"#);
+        assert_eq!(request(&router, Method::PUT, "/api/exports/vol1", Some(&body(1))).await.status(), StatusCode::CREATED);
+        let pool = router.get_export_info("vol1").await.expect("attached").pool;
+        let detach = "/api/exports/vol1?generation=1&lease_revision=1";
+        assert_eq!(request(&router, Method::DELETE, detach, None).await.status(), StatusCode::OK);
+        let attach = format!("/api/exports/vol1?{}", attach_q(&router, "vol1", &pool).await);
+
+        // The attach at lease 2 cannot write its token: a directory holds the temporary file's name.
+        let blocked = temp.path().join("vol1.token.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let failed = request(&router, Method::PUT, &attach, Some(&body(2))).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        std::fs::remove_dir(&blocked).unwrap();
+
+        assert_eq!(request(&router, Method::DELETE, detach, None).await.status(), StatusCode::OK);
+        for lease in [2, 3] {
+            let resp = request(&router, Method::PUT, &attach, Some(&body(lease))).await;
+            assert!(resp.status().is_success(), "lease {lease}: {} {:?}", resp.status(), body_json(resp).await);
+            let own = format!("/api/exports/vol1?generation=1&lease_revision={lease}");
+            assert_eq!(request(&router, Method::DELETE, &own, None).await.status(), StatusCode::OK);
+        }
+        // A detach that could clear did: the directory owns no mark.
+        assert!(!temp.path().join("vol1.attach").exists(), "the last detach cleared its mark");
+    }
+
     /// A create PUT that finds its own head on another node (its reply was lost, or it is redelivered) adopts it: the same `{pool, inc}`, 200,
     /// and no second head (T4.2). A create of another definition under the name is `409 name_exists:`, never adopted
     /// (red under `mut_create_retry_adopts_other`).
