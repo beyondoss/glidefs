@@ -190,3 +190,30 @@ fn a_reissued_write_answered_ok_has_landed() {
         Err(v) => assert_eq!(v.rule, "data", "{}", v.text),
     }
 }
+
+/// A cut delivered again is answered with the first one: what was written between is published by neither. A new cut publishes it.
+#[test]
+fn a_repeated_cut_publishes_nothing_new() {
+    for again_the_same in [true, false] {
+        let mut h = H::default();
+        done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+        let cut = done(&mut h, CUT, Request::Snapshot, 1, Answer::Snapshot(1));
+        let wrote = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: false, fill: Default::default() });
+        h.answer(wrote, Answer::Ok);
+        if again_the_same {
+            again(&mut h, cut, 9, CUT, Request::Snapshot, 1, Answer::Snapshot(1));
+        } else {
+            done(&mut h, CUT, Request::Snapshot, 1, Answer::Snapshot(2));
+        }
+        h.down(0, DiskLeft::Nothing);
+        let refused = h.request(1, 0, Control::Takeover { to: 1, accept_loss: false }, Request::Attach, 2);
+        h.answer(refused, Answer::Refused { status: 409, code: "cache_lost".into() });
+        let rollback = h.request(1, 0, Control::Takeover { to: 1, accept_loss: true }, Request::Rollback, 2);
+        h.answer(rollback, Answer::Ok);
+        let attach = h.request(1, 0, Control::Takeover { to: 1, accept_loss: true }, Request::Attach, 2);
+        h.answer(attach, Answer::Ok);
+        let read = h.send(1, 0, Io::Read { page: 0, pages: 1 });
+        h.answer(read, Answer::Pages(vec![Page::Zero]));
+        if again_the_same { legal(&h) } else { broken(&h, "data", "lost_flushed_write") }
+    }
+}

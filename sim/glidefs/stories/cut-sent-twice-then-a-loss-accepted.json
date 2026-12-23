@@ -1,0 +1,18 @@
+{
+  "seed": 12868102255173462277,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"lost_flushed_write","text":"step 153 read page 32737 of volume 1 and found Zero, never written; it could hold {Written(149)}; since: step 3 Create on node 1: Ok | step 3 Snapshot on node 1: Snapshot(1) | step 106 Attach on node 0: Refused { status: 409, code: \"cache_lost\" } | step 106 Rollback on node 0: Ok | step 106 Attach on node 0: Ok | step 122 Snapshot on node 0: Snapshot(2) | step 148 Attach on node 1: Refused { status: 409, code: \"cache_lost\" } | step 122 Snapshot on node 0: Snapshot(2) | step 148 Rollback on node 1: Ok | step 148 Attach on node 1: Ok"},
+  "plan": {
+    "seed": 12868102255173462277,
+    "nodes": 2,
+    "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":7},
+    "steps": [
+      {"id":3,"gap_ms":0,"act":{"Control":[1,{"Create":{"on":1}}]}},
+      {"id":106,"gap_ms":0,"act":{"Control":[1,{"Takeover":{"to":0,"accept_loss":true}}]}},
+      {"id":122,"gap_ms":0,"act":{"Control":[1,"Snapshot"]}},
+      {"id":132,"gap_ms":0,"act":{"Control":[1,{"Deliver":{"back":0,"with_next":true}}]}},
+      {"id":148,"gap_ms":4466,"act":{"Control":[1,{"Takeover":{"to":1,"accept_loss":true}}]}},
+      {"id":149,"gap_ms":2267,"act":{"Guest":[1,{"Write":{"page":32737,"pages":1,"fua":false,"fill":"Own"}}]}}
+    ]
+  }
+}

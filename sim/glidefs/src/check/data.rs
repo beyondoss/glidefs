@@ -550,7 +550,10 @@ impl Data {
             Request::Drain if here => v.cover(at, true),
             Request::Snapshot => {
                 if here {
-                    v.cover(at, true);
+                    // A cut asked for again is answered with the first one (`ARCHITECTURE.md`, "An owned cut is idempotent"), which holds nothing
+                    // written since it was first asked for.
+                    let asked = self.first.iter().find(|(s, r, _)| *s == step && *r == request).map_or(at, |f| f.2);
+                    v.cover(asked.min(at), true);
                 }
                 if let (Control::Snapshot, Answer::Snapshot(seq)) = (op, answer)
                     && !self.stale.contains(&step)
