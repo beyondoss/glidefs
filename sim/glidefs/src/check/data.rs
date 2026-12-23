@@ -42,7 +42,8 @@ struct Volume {
     /// The steps whose rollback was answered Ok.
     rolled: BTreeSet<StepId>,
     /// The fork that may have made it, while none is answered Ok.
-    forking: Option<Forking>,
+    /// The forks asked of it and not answered Ok, one of each source.
+    forking: Vec<Forking>,
     snapshots: Vec<(u64, Rc<Cut>)>,
     /// What happened to the volume besides guest I/O, for a violation's text.
     story: Vec<String>,
@@ -124,6 +125,8 @@ pub struct Data {
     late: BTreeSet<(StepId, u32)>,
     /// The attaches and creates answered Ok, by the process that answered and the token.
     opened: BTreeSet<(Boot, Vol, Token)>,
+    /// The volumes a process was last answered it serves, and the token it holds each at.
+    resident: BTreeMap<(Boot, Vol), Token>,
     /// The process of each node that was told to hand over, and has not been killed or stopped since: the next one takes what it holds.
     handing: BTreeMap<NodeId, u32>,
     /// When a purge of each name was last answered Ok, until a create is sent again.
@@ -415,14 +418,19 @@ impl Data {
         let at = if late { now } else { first };
         match request {
             Request::Create => drop(self.purged.remove(&vol)),
-            Request::Attach if late && self.purged.contains_key(&vol) => drop(self.of_nothing.insert(key)),
+            // The process that serves it still says so again from the head it holds, reading nothing (`attach_fence_of`): a purge another node ran
+            // shows at its next commit.
+            Request::Attach if late && self.purged.contains_key(&vol) && self.resident.get(&(on, vol)) != Some(&token) => drop(self.of_nothing.insert(key)),
             _ => {}
         }
         if request == Request::Create {
             let v = self.volumes.entry(vol).or_insert_with(|| Volume { born: now, ..Volume::default() });
             match op {
                 Control::Fork { from, .. } if v.owner.holder.is_none() => {
-                    v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), purged: false, or_blank: false }).open += 1;
+                    match v.forking.iter_mut().find(|f| f.from == from) {
+                        Some(f) => f.open += 1,
+                        None => v.forking.push(Forking { from, sent: now, open: 1, had: Vec::new(), purged: false, or_blank: false }),
+                    }
                 }
                 Control::Fork { .. } => {}
                 _ => v.forking.iter_mut().for_each(|f| f.or_blank = true),
@@ -472,15 +480,16 @@ impl Data {
         {
             self.published(step, base, copy)?;
         }
+        if matches!(request, Request::Detach | Request::Purge) && matches!(answer, Answer::Ok | Answer::Dropped(_)) {
+            self.resident.remove(&(on, vol));
+        }
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
         if !matches!(answer, Answer::Ok | Answer::Snapshot(_) | Answer::Listed(_) | Answer::Dropped(_)) {
             // A refusal below 500 did nothing; anything else may have.
-            if let (Request::Create, Control::Fork { .. }, Answer::Refused { status: ..500, .. }, Some(f)) = (request, op, answer, &mut v.forking) {
-                f.open = f.open.saturating_sub(1);
-                if f.open == 0 {
-                    v.forking = None;
-                }
+            if let (Request::Create, Control::Fork { from, .. }, Answer::Refused { status: ..500, .. }) = (request, op, answer) {
+                v.forking.iter_mut().filter(|f| f.from == from).for_each(|f| f.open = f.open.saturating_sub(1));
+                v.forking.retain(|f| f.open > 0);
             }
             if let Answer::Refused { code, .. } = answer
                 && code == "cache_lost"
@@ -527,6 +536,7 @@ impl Data {
         let here = v.owner.holds(on.node) && v.owner.reign == reign;
         match request {
             Request::Create | Request::Attach => {
+                self.resident.insert((on, vol), token);
                 // A process that serves the volume answers the same attach again from what it holds, reading nothing from the store (`ARCHITECTURE.md`,
                 // "Restamp"), so a repeat claims nothing: the holder is whoever it was.
                 if !self.opened.insert((on, vol, token)) && late {
@@ -548,13 +558,26 @@ impl Data {
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
                 self.serve(vol, served);
-                if let Some(f) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
+                // A head made for another source is another volume's, and never adopted (`RouterError::HeadConflict`): an Ok is of the source this
+                // request names. A plain create names none.
+                let mut forks = std::mem::take(&mut self.volumes.get_mut(&vol).expect("it was here").forking);
+                if let Control::Fork { from, .. } = op {
+                    forks.retain(|f| f.from == from);
+                }
+                let mut origin: Option<Rc<Cut>> = None;
+                for f in forks {
                     let from = f.from;
-                    let Some(origin) = self.source(&f) else {
+                    let Some(copy) = self.source(&f) else {
                         let text = format!("step {step}: node {} answered a fork of {from:?} Ok, which was purged before the fork was asked for", on.node);
                         return Err(broken("data", "fork_of_nothing", text));
                     };
-                    self.volumes.get_mut(&vol).expect("it was here").origin = Some(origin);
+                    origin = Some(match origin {
+                        Some(other) => other.either(&copy),
+                        None => copy,
+                    });
+                }
+                if origin.is_some() {
+                    self.volumes.get_mut(&vol).expect("it was here").origin = origin;
                 }
             }
             Request::Detach => {
@@ -589,7 +612,7 @@ impl Data {
                 self.keep(vol);
                 self.volumes.remove(&vol);
                 self.hits.retain(|h| h.vol != vol);
-                for f in self.volumes.values_mut().filter_map(|v| v.forking.as_mut()) {
+                for f in self.volumes.values_mut().flat_map(|v| &mut v.forking) {
                     f.purged |= matches!(f.from, Source::Volume(from) | Source::Snapshot(from, _) if from == vol);
                 }
             }
@@ -637,22 +660,21 @@ impl Data {
     fn keep(&mut self, of: Vol) {
         let rot = self.uploaded(of);
         let Some(src) = self.volumes.get(&of) else { return };
-        let cuts: Vec<(Vol, Rc<Cut>)> = self
+        let cuts: Vec<(Vol, Source, Rc<Cut>)> = self
             .volumes
             .iter()
-            .filter_map(|(child, v)| match &v.forking {
-                Some(f) => match f.from {
-                    Source::Volume(from) if from == of => Some((*child, Cut::of(of, &src.pages, rot.clone(), src.origin.as_ref(), f.sent, self.now))),
-                    Source::Snapshot(from, nth) if from == of => src.snapshots.get(usize::from(nth)).map(|(_, copy)| (*child, Rc::clone(copy))),
-                    _ => None,
-                },
-                None => None,
+            .flat_map(|(child, v)| v.forking.iter().map(|f| (*child, f)))
+            .filter_map(|(child, f)| match f.from {
+                Source::Volume(from) if from == of => {
+                    Some((child, f.from, Cut::of(of, &src.pages, rot.clone(), src.origin.as_ref(), f.sent, self.now)))
+                }
+                Source::Snapshot(from, nth) if from == of => src.snapshots.get(usize::from(nth)).map(|(_, copy)| (child, f.from, Rc::clone(copy))),
+                _ => None,
             })
             .collect();
-        for (child, cut) in cuts {
-            if let Some(f) = self.volumes.get_mut(&child).and_then(|v| v.forking.as_mut()) {
-                f.had.push(cut);
-            }
+        for (child, from, cut) in cuts {
+            let forking = &mut self.volumes.get_mut(&child).expect("just listed").forking;
+            forking.iter_mut().find(|f| f.from == from).expect("just listed").had.push(cut);
         }
     }
 
@@ -730,6 +752,8 @@ impl Data {
             let next = Boot { boot: boot.boot + 1, ..boot };
             let taken: Vec<_> = self.opened.iter().filter(|(on, ..)| *on == boot).map(|&(_, vol, token)| (next, vol, token)).collect();
             self.opened.extend(taken);
+            let served: Vec<_> = self.resident.iter().filter(|((on, _), _)| *on == boot).map(|(&(_, vol), &token)| ((next, vol), token)).collect();
+            self.resident.extend(served);
         }
         let died = self.died.entry(boot.node).or_default();
         *died = (*died).max(boot.boot);

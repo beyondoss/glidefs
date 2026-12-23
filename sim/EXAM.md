@@ -85,6 +85,7 @@ A finding of the control, not fixed: a `glidefs bless --image` run again after i
 | f18 | #170 F18: recovery copied flushing data over newer writes | newer data replaced by older | `mut_f18_today` | **Found**: `data/lost_flushed_write`, 4 seeds | `test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it` |
 | f19 | #170 F19: recovery read zeros for a block written before a rotation | acknowledged writes lost after a crash | `mut_f19_today` | **Found**: `data/lost_flushed_write`, 71 seeds | `test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it` |
 | failed-sync | #444: after a failed fsync the next FLUSH succeeded | flushed writes lost on power loss | `mut_failed_sync_forgotten` | **Found**: `data/lost_flushed_write`, 9 seeds | `a_failed_sync_is_never_forgotten` |
+| shared-link | #506: each part of an upload was given the time one part alone needs | on a slow uplink a volume's first snapshot never succeeds, and no sandbox starts | `mut_request_bound_ignores_the_link` | **Found**: `progress/unexplained_error`, 1 seed of 750 (300649) | `parts_that_share_a_slow_link_are_all_waited_for` |
 
 "kernels tests" are `glidefs-kernels`'s own, run with the feature.
 Rows that ask for `progress.rs` to be registered come from one gap: `check::rules()` holds `Data` and `Storage` only, so no `progress/*` key can show.

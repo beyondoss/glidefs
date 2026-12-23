@@ -99,9 +99,10 @@ enum Shape {
     CreateCut,
     PromoteAndPurge,
     Parts,
+    NarrowUpload,
 }
 
-const SHAPES: [Shape; 14] = [
+const SHAPES: [Shape; 15] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -116,6 +117,7 @@ const SHAPES: [Shape; 14] = [
     Shape::CreateCut,
     Shape::PromoteAndPurge,
     Shape::Parts,
+    Shape::NarrowUpload,
 ];
 
 /// What one story switches on.
@@ -237,16 +239,23 @@ impl Gen {
                 let store = [Store::Both, Store::Both, Store::Objects, Store::Heads][self.rng.below(4)];
                 // With S3 heads both are keys of one bucket, which can fail request by request and cannot be down or slow for one of them.
                 let by_request = store != Store::Both && self.setup.heads == Heads::S3;
-                let what = match self.below(if by_request { 3 } else { 5 }) {
+                // One line carries both, so it is never narrow for one of them.
+                let what = match self.below(if by_request { 3 } else if store == Store::Both { 6 } else { 5 }) {
                     0 => LinkFault::Errors { one_in: 2 + self.below(8) as u8 },
                     1 => LinkFault::LostReplies { one_in: 2 + self.below(8) as u8 },
                     2 => LinkFault::Damaged { one_in: 2 + self.below(8) as u8 },
                     3 => LinkFault::Down,
+                    5 => self.narrow(),
                     _ => LinkFault::Slow { ms: if self.chance(20) { 12_000 } else { 50 + self.below(3000) } },
                 };
                 Fault::Link { node, store, what, for_ms: 100 + self.below(40_000) }
             }
         }
+    }
+
+    /// From the slowest link GlideFS promises to work on, with some room for the time each request takes, to a fair home uplink.
+    fn narrow(&mut self) -> LinkFault {
+        LinkFault::Narrow { kib_s: 1_280 + self.below(4_864) }
     }
 
     /// A fault of an enabled kind, if any, landing within 50 ms of now on `node`.
@@ -761,6 +770,23 @@ impl Gen {
                 }
                 self.call(vol, Control::Drain);
             }
+            // 36 to 60 MiB that does not compress, cut and moved over a link where its parts, sent together, take longer than any one would alone:
+            // late, and never an error. Big, so only in stories that do not flush early.
+            Shape::NarrowUpload => {
+                if self.setup.flush_blocks.is_some() {
+                    return;
+                }
+                let what = LinkFault::Narrow { kib_s: 1_280 + self.below(1_024) };
+                self.emit(Act::Chaos(Fault::Link { node, store: Store::Both, what, for_ms: 300_000 }));
+                let pages = 24 * BLOCK_PAGES;
+                for n in 0..12 + self.below(9) {
+                    self.emit(Act::Guest(vol, Io::Write { page: n * pages, pages, fua: false, fill: Fill::Noise }));
+                }
+                self.now += 100;
+                self.call(vol, Control::Snapshot);
+                self.after(vol);
+                self.read_back(vol, &[(0, pages)]);
+            }
         }
     }
 }
@@ -807,6 +833,10 @@ pub fn plan(seed: u64) -> Plan {
     let mut g = Gen { rng, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
     g.call(0, Control::Create { on: 0 });
     g.settle_calls();
+    // Picked per beat like the other shapes, it came up in one story of a hundred, too few to find the bug it is for.
+    if setup.flush_blocks.is_none() && g.chance(33) {
+        g.shape(Shape::NarrowUpload);
+    }
     while g.steps.len() < len {
         // Nothing is drawn for this in a story that blesses nothing.
         if g.profile.bless > 0 && g.chance(g.profile.bless) {
@@ -929,6 +959,7 @@ mod tests {
                 Fault::Link { what: LinkFault::LostReplies { .. }, .. } => "lost replies",
                 Fault::Link { what: LinkFault::Slow { .. }, .. } => "slow link",
                 Fault::Link { what: LinkFault::Damaged { .. }, .. } => "damaged replies",
+                Fault::Link { what: LinkFault::Narrow { .. }, .. } => "narrow link",
                 Fault::Stop { .. } => "stop",
                 Fault::FailReads { .. } => "failed reads",
                 Fault::FlipBits { .. } => "flipped bits",
@@ -1057,7 +1088,7 @@ mod tests {
                 // What must hold of a step whatever other steps are removed: nothing in it names another step, and its own values are in range.
                 match &s.act {
                     Act::Guest(v, Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } | Io::Read { page, pages }) => {
-                        assert!(*v < 4 && *pages > 0 && *pages <= 3 * BLOCK_PAGES, "{seed}: {s:?}");
+                        assert!(*v < 4 && *pages > 0 && *pages <= 24 * BLOCK_PAGES, "{seed}: {s:?}");
                         assert!(page + pages <= VOLUME_PAGES + 150 * 64 * BLOCK_PAGES, "{seed}: {s:?}");
                     }
                     Act::Control(v, Control::Create { on } | Control::Fork { on, .. } | Control::Attach { on } | Control::Takeover { to: on, .. }) => {

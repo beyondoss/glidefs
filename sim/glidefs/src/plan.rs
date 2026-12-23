@@ -230,4 +230,7 @@ pub enum LinkFault {
     /// One reply's body in `n` arrives cut short or with a bit flipped.
     Damaged { one_in: u8 },
     Slow { ms: u32 },
+    /// Everything in flight on the link shares this rate, each way. It makes answers late and nothing else: GlideFS promises to work on a link that
+    /// carries 1 MiB/s in all (`glidefs_kernels::request_bound`), so a rate below that is not drawn.
+    Narrow { kib_s: u32 },
 }

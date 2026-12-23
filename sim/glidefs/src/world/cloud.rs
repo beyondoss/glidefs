@@ -82,6 +82,17 @@ struct Line {
     denied: [bool; 2],
     /// How often the process at this end has died.
     deaths: u32,
+    /// When what is already on the wire has crossed, up and down, while a [`LinkFault::Narrow`] says how fast it does.
+    clear_at: [Option<tokio::time::Instant>; 2],
+}
+
+/// A narrow link carries this much of one body before the next in line: so those in flight share it evenly.
+const TURN: u64 = 64 * 1024;
+
+#[derive(Clone, Copy)]
+enum Way {
+    Up,
+    Down,
 }
 
 /// What becomes of a request once it has crossed the network.
@@ -173,13 +184,39 @@ impl Cloud {
         lock(&self.net).lines.get(&who).copied().unwrap_or_default()
     }
 
-    /// Carry one request: `land` runs on the cloud's thread when the request gets there, told what the bucket had seen when it was sent. `failed`
+    /// Wait until `bytes` have crossed the link. `false`: its sender gave up on it or died first, so the rest was never sent.
+    async fn cross(&self, (who, side): (LinkId, Side), way: Way, bytes: u64, given_up: impl Fn() -> bool) -> bool {
+        let deaths = self.line(who).deaths;
+        let mut left = bytes;
+        while left > 0 {
+            let until = {
+                let mut net = lock(&self.net);
+                let line = net.lines.entry(who).or_default();
+                let Some(LinkFault::Narrow { kib_s }) = line.faults[side as usize] else { return true };
+                if given_up() || line.deaths != deaths {
+                    return false;
+                }
+                let turn = left.min(TURN);
+                left -= turn;
+                let from = line.clear_at[way as usize].map_or_else(tokio::time::Instant::now, |at| at.max(tokio::time::Instant::now()));
+                let until = from + Duration::from_micros(turn * 1_000_000 / (u64::from(kib_s.max(1)) * 1024));
+                line.clear_at[way as usize] = Some(until);
+                until
+            };
+            tokio::time::sleep_until(until).await;
+        }
+        true
+    }
+
+    /// Carry one request of `up` bytes, whose answer has `down`: `land` runs on the cloud's thread when the request gets there, told what the bucket had seen when it was sent. `failed`
     /// is the store's error answer (`true`: its refusal of the sender's credentials), `damaged` what a reply becomes on a bad path.
     /// `None`: no answer within `bound`, which says nothing about whether it landed, or still will.
     async fn carry<T, F>(
         self: &Arc<Self>,
         (who, side): (Option<LinkId>, Side),
         bound: Duration,
+        up: u64,
+        down: impl FnOnce(&T) -> u64 + Send + 'static,
         failed: impl FnOnce(&mut Rng, bool) -> T + Send + 'static,
         damaged: impl FnOnce(&mut Rng, T) -> T + Send + 'static,
         land: impl FnOnce(Arc<Cloud>, u64) -> F + Send + 'static,
@@ -201,6 +238,9 @@ impl Cloud {
                 Some(LinkFault::Slow { ms }) => Duration::from_millis(ms.into()),
                 _ => Duration::ZERO,
             };
+            if !cloud.cross((who, side), Way::Up, up, || reply.is_closed()).await {
+                return;
+            }
             let out = slow + lock(&cloud.net).delay();
             tokio::time::sleep(out).await;
             let at = cloud.line(who);
@@ -235,6 +275,9 @@ impl Cloud {
                     failed(&mut lock(&cloud.net).rng, false)
                 }
             };
+            if !cloud.cross((who, side), Way::Down, down(&answer), || reply.is_closed()).await {
+                return;
+            }
             let back = lock(&cloud.net).delay();
             tokio::time::sleep(back).await;
             // The sender may have given up, or died.
@@ -436,6 +479,7 @@ impl HttpService for Wire {
             (r, Some(cut))
         };
         let to = (self.link.who, self.link.side(&request));
+        let up = request.body.len() as u64;
         let land = |cloud: Arc<Cloud>, sent| async move {
             // The cloud's clock: `last_modified` is S3's, never a node's, and to the second as the HTTP date carries it.
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("after 1970").as_secs();
@@ -443,7 +487,8 @@ impl HttpService for Wire {
             let conflict = lock(&cloud.net).one_in(2);
             (lock(&cloud.bucket).apply(&request, sent, now, conflict), None)
         };
-        let Some((r, cut)) = self.link.cloud.carry(to, self.bound, failed, damaged, land).await else {
+        let down = |(r, _): &(s3::Response, Option<usize>)| r.body.len() as u64;
+        let Some((r, cut)) = self.link.cloud.carry(to, self.bound, up, down, failed, damaged, land).await else {
             return Err(HttpError::new(HttpErrorKind::Timeout, std::io::Error::from(std::io::ErrorKind::TimedOut)));
         };
         let mut response = hyper::http::Response::builder().status(r.status);
@@ -481,8 +526,10 @@ impl DdbApi for Table {
         // DynamoDB is only reached over TLS (`HttpApi::new`), so a damaged reply never parses: the read of the body fails.
         let damaged = |_: &mut Rng, _| Err("connection closed before message completed".to_string());
         let target = target.to_string();
-        let land = |cloud: Arc<Cloud>, _| async move { cloud.table.call(&target, body).await };
         let to = (self.link.who, Side::Heads);
-        self.link.cloud.carry(to, self.bound, failed, damaged, land).await.unwrap_or_else(|| Err("no answer within the request timeout".into()))
+        let up = body.to_string().len() as u64;
+        let land = |cloud: Arc<Cloud>, _| async move { cloud.table.call(&target, body).await };
+        // A head is small: what its answer weighs is left out.
+        self.link.cloud.carry(to, self.bound, up, |_| 0, failed, damaged, land).await.unwrap_or_else(|| Err("no answer within the request timeout".into()))
     }
 }

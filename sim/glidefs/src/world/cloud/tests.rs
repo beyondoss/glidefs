@@ -273,6 +273,39 @@ fn a_lost_reply_leaves_the_write_applied() {
     assert_eq!(distinct(got), set(&["refused by itself", "no answer"]));
 }
 
+/// Two bodies of 4 MiB on a link of 2 MiB/s take the 4 s of both, a head read between them does not wait for either, and what its sender gave up on
+/// leaves the link to the rest and never lands.
+#[test]
+fn a_narrow_link_is_shared() {
+    story("a_narrow_link_is_shared", 0..1, async |cloud| {
+        let link = cloud.link(0);
+        let (s3, heads) = (link.objects(), link.metastore().await);
+        link.set(Store::Both, Some(LinkFault::Narrow { kib_s: 2048 }));
+        let put = |key: &'static str, mib: usize| {
+            let s3 = Arc::clone(&s3);
+            async move { s3.put(&path(key), PutPayload::from(vec![7u8; mib << 20])).await.map(|_| simos::now()) }
+        };
+        let sent = simos::now();
+        let head = async {
+            heads.get("h/k").await.unwrap();
+            simos::now()
+        };
+        let (a, b, h) = tokio::join!(put("a", 4), put("b", 4), head);
+        for at in [a.unwrap(), b.unwrap()] {
+            assert!((Duration::from_millis(3_900)..Duration::from_secs(10)).contains(&(at - sent)), "{:?}", at - sent);
+        }
+        assert!(h - sent < Duration::from_millis(3_800), "{:?}", h - sent);
+        // 40 MiB would hold the link for 20 s.
+        assert!(tokio::time::timeout(Duration::from_secs(1), put("big", 40)).await.is_err());
+        let sent = simos::now();
+        put("c", 2).await.unwrap();
+        assert!(simos::now() - sent < Duration::from_secs(8), "{:?}", simos::now() - sent);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(read(&s3, "big").await.is_none());
+        "ok".into()
+    });
+}
+
 #[test]
 fn a_slow_link_delays_and_answers() {
     story("a_slow_link_delays_and_answers", 0..1, async |cloud| {

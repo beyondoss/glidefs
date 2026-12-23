@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 62] = [
+const SITUATIONS: [(&str, &str); 63] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -14,6 +14,7 @@ const SITUATIONS: [(&str, &str); 62] = [
     ("wrote past the flush threshold", "flush threshold"),
     ("wrote bytes that do not compress", ""),
     ("upload sent in parts", ""),
+    ("store link narrowed", ""),
     // Collection while guests write.
     ("gc deleted something", ""),
     ("write during a gc pass", ""),
@@ -382,6 +383,9 @@ impl Seen {
                 self.hit("store link failed");
                 if store != Store::Both {
                     self.hit("one store's link failed");
+                }
+                if matches!(what, LinkFault::Narrow { .. }) {
+                    self.hit("store link narrowed");
                 }
                 if matches!(what, LinkFault::Damaged { .. }) {
                     self.hit("replies damaged");

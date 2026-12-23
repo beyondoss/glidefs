@@ -68,7 +68,8 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 ## Layer 2: the world
 
 * **Cloud** (`world/cloud.rs`): one store and one table, strongly consistent, conditional writes as S3's and DynamoDB's. Each node reaches it through its own `Link`,
-  where requests wait, fail, or land and lose their reply. The production `DdbMetaStore` talks to the fake table through its transport trait (`DdbApi`).
+  where requests wait, fail, or land and lose their reply. A narrow link (`LinkFault::Narrow`) has a rate that every transfer on it shares, so parts sent
+  together slow each other down: it may make an answer late, never an error. The production `DdbMetaStore` talks to the fake table through its transport trait (`DdbApi`).
 * **Node** (`world/node.rs`): one `Proc` running the production `ExportRouter` behind the production request handler (`block::api`), and one disk that
   outlives it. Guest I/O (`world/guest.rs`) goes to `BlockHandler`, as the NBD server's does, or along ublk's zero-copy path into the cache file. That path's
   `dispatch` needs a queue only a ublk worker can make, so its arms are walked again in `guest.rs`, naming the line of each: a change to an arm is made in both.
@@ -127,6 +128,7 @@ that a small, polite story would not. `gen::reach` counts each one in every run,
 | Stores equal content once | Write the same bytes twice, so an upload meets a deletion of the same content | generator, data rule |
 | Replaces a node whose guest is still running | Let the old holder's guest keep writing and flushing after a takeover, and the old node's calls overlap the new one's | control, ownership rule |
 | Restarts the daemon under running guests: upgrade (handoff), stop (SIGTERM), crash | Do all three, and re-attach only when Beyond's instd would | node, control |
+| Uploads many parts at once over a slow uplink (the lab, v0.12.0) | Send a big volume's first snapshot over a narrow link shared by all its parts | cloud, progress rule |
 | Uses DynamoDB heads on AWS and S3 heads elsewhere | Draw the head store. S3 and DynamoDB fail separately | cloud |
 | Forks blessed bases | Bless a base and fork it | control |
 | Reads what disks and networks damage | Flip bits, fail reads, cut bodies short: the answer is an error, never wrong bytes (but the local rot the data rules allow) | disk, cloud |

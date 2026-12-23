@@ -370,6 +370,7 @@ fn fault_text(fault: Fault, nodes: NodeId) -> String {
                 LinkFault::Errors { one_in } => format!("fails 1 request in {one_in}"),
                 LinkFault::LostReplies { one_in } => format!("loses 1 reply in {one_in}"),
                 LinkFault::Slow { ms } => format!("slow by {ms} ms"),
+                LinkFault::Narrow { kib_s } => format!("down to {kib_s} KiB/s in all"),
                 LinkFault::Damaged { one_in } => format!("damages 1 reply in {one_in}"),
             };
             format!("link of {}{store} {what} for {for_ms} ms", party(node, nodes))

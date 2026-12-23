@@ -264,6 +264,8 @@ fn smaller(act: &Act) -> Vec<Act> {
                 Fault::Link { node, store, what, for_ms } => {
                     let slower = match what {
                         LinkFault::Slow { ms } => down(ms).map(|ms| LinkFault::Slow { ms }).collect(),
+                        // A wider link is the simpler one.
+                        LinkFault::Narrow { kib_s } => (kib_s < 8192).then_some(LinkFault::Narrow { kib_s: kib_s * 2 }).into_iter().collect(),
                         LinkFault::Down | LinkFault::Errors { .. } | LinkFault::LostReplies { .. } | LinkFault::Damaged { .. } => Vec::new(),
                     };
                     let shorter = down(for_ms).map(|for_ms| Fault::Link { node, store, what, for_ms });

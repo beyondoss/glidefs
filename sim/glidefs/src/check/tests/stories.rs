@@ -962,6 +962,45 @@ fn a_plain_create_after_a_fork_that_failed_may_be_blank_or_the_copy() {
     h.illegal("future_or_foreign_write");
 }
 
+/// Seed 203420: a fork of a snapshot failed, the snapshot went, and the name was then forked from a base. A head made for the first would have
+/// refused the second (`name_exists`), so what was answered Ok is the second's copy and never the first's.
+#[test]
+fn a_fork_is_of_the_source_its_own_request_named() {
+    for second in [true, false] {
+        let mut h = H::new();
+        let first = h.write(0);
+        h.snapshot();
+        let other = h.write(0);
+        h.snapshot();
+        h.ctl(0, 0, Control::Promote { nth: 1, base: 7 }, 1);
+        let failed = h.call(0, 1, Control::Fork { on: 0, from: Source::Snapshot(0, 0) }, 1);
+        h.answer(failed, Answer::Refused { status: 500, code: "unnamed".into() });
+        h.fork(1, Source::Base(7));
+        h.read_at(0, 1, w(if second { other } else { first }));
+        if second { h.legal() } else { h.illegal("copy_missed_write") }
+    }
+}
+
+/// Two forks of different sources failed, and either may have made what a plain create then answers.
+#[test]
+fn a_plain_create_after_two_forks_that_failed_may_be_either() {
+    for pick in 0..4 {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.snapshot();
+        let b = h.write(0);
+        h.snapshot();
+        let c = h.write(0);
+        for nth in [0, 1] {
+            let failed = h.call(0, 1, Control::Fork { on: 0, from: Source::Snapshot(0, nth) }, 1);
+            h.answer(failed, Answer::Refused { status: 500, code: "unnamed".into() });
+        }
+        h.ctl(0, 1, Control::Create { on: 0 }, 1);
+        h.read_at(0, 1, [w(a), w(b), ZERO, w(c)][pick]);
+        if pick < 3 { h.legal() } else { h.illegal("copy_changed") }
+    }
+}
+
 #[test]
 fn a_fork_of_a_volume_purged_before_it_was_asked_for_is_refused() {
     let mut h = H::new();

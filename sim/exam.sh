@@ -58,6 +58,7 @@ f18|mut_f18_today|data/
 f19|mut_f19_today|data/
 failed-sync|mut_failed_sync_forgotten|data/
 restart|mut_restart_is_power_loss|data/
+shared-link|mut_request_bound_ignores_the_link|progress/
 "
 
 names=" $(cut -d'|' -f1 <<<"$BUGS" | xargs) "

@@ -46,6 +46,7 @@
 //! | Excuse | Opened by | Closed by |
 //! |---|---|---|
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
+//! | a deadline, and no error | a `Narrow` link: what shares it is late, and that is all | its end plus `RECOVERY`; `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | a power cut or a new disk on its node (a restart of the daemon keeps the latch); an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
@@ -99,6 +100,8 @@ fn clear(spans: &Spans, node: NodeId, from: Duration, to: Duration) -> bool {
 pub struct Progress {
     /// When each node was unhealthy.
     sick: Spans,
+    /// When each node's link was narrow: answers may be late, and an error has no more excuse than on any other.
+    narrow: Spans,
     /// When a node's disk may still have a sync to fail. An open span ends at `Duration::MAX` until an event closes it.
     failing: Spans,
     /// The volumes whose cache on a node may have taken a failed sync.
@@ -280,6 +283,11 @@ impl Progress {
         clear(&self.sick, node, from, to)
     }
 
+    /// Healthy, and on a link wide enough, so that a late answer has no excuse.
+    fn prompt(&self, node: NodeId, from: Duration, to: Duration) -> bool {
+        self.healthy(node, from, to) && clear(&self.narrow, node, from, to)
+    }
+
     /// Healthy enough that an error has no excuse; `syncs` says whether a failed sync could have caused it.
     fn well(&self, node: NodeId, from: Duration, to: Duration, syncs: bool) -> bool {
         self.healthy(node, from, to) && !(syncs && !clear(&self.failing, node, from, to))
@@ -287,6 +295,10 @@ impl Progress {
 
     fn fault(&mut self, at: Duration, fault: Fault) {
         let (node, lasts) = match fault {
+            Fault::Link { node, what: LinkFault::Narrow { .. }, for_ms, .. } => {
+                let ends = at + Duration::from_millis(u64::from(for_ms)) + RECOVERY;
+                return self.narrow.entry(node).or_default().push((at, ends));
+            }
             Fault::Link { node, what, for_ms, .. } => {
                 let lasts = Duration::from_millis(u64::from(for_ms));
                 let extra = match what {
@@ -693,7 +705,7 @@ impl Progress {
         let what = format!("step {step}, {:?} of volume {} on node {}", c.request, c.vol, c.on.node);
         let limit = within(c.request);
         if *answer == Answer::TimedOut || at - c.at > limit {
-            if self.healthy(c.on.node, c.at, c.at + limit) {
+            if self.prompt(c.on.node, c.at, c.at + limit) {
                 return broken("no_answer", format!("{what}: no answer within {limit:?} on a healthy node"));
             }
             return Ok(());
@@ -731,7 +743,7 @@ impl Progress {
     fn judge_io(&self, at: Duration, step: StepId, g: &Guest, answer: &Answer) -> Result<(), Violation> {
         let what = format!("step {step}, {:?} of volume {} on node {}", g.io, g.vol, g.on.node);
         if *answer == Answer::TimedOut || at - g.at > IO_WITHIN {
-            if self.healthy(g.on.node, g.at, g.at + IO_WITHIN) {
+            if self.prompt(g.on.node, g.at, g.at + IO_WITHIN) {
                 return broken("no_answer", format!("{what}: no answer within {IO_WITHIN:?} on a healthy node"));
             }
             return Ok(());
@@ -798,6 +810,7 @@ impl Rule for Progress {
             What::Settled => {
                 self.settled = true;
                 self.sick.clear();
+                self.narrow.clear();
                 self.failing.clear();
                 self.withheld.clear();
                 self.unreadable.clear();
@@ -868,12 +881,12 @@ impl Rule for Progress {
 
     fn end(&mut self) -> Result<(), Violation> {
         for (&(step, _), c) in &self.calls {
-            if self.healthy(c.on.node, c.at, c.at + within(c.request)) {
+            if self.prompt(c.on.node, c.at, c.at + within(c.request)) {
                 return broken("no_answer", format!("step {step}, {:?} of volume {} on node {}: never answered", c.request, c.vol, c.on.node));
             }
         }
         for (&step, g) in &self.ios {
-            if self.healthy(g.on.node, g.at, g.at + IO_WITHIN) {
+            if self.prompt(g.on.node, g.at, g.at + IO_WITHIN) {
                 return broken("no_answer", format!("step {step}, {:?} of volume {} on node {}: never answered", g.io, g.vol, g.on.node));
             }
         }
@@ -1257,6 +1270,18 @@ mod tests {
         let mut h = made();
         h.fault(Fault::Link { node: 1, store: crate::plan::Store::Both, what: LinkFault::Down, for_ms: 100 }).io(N0, W, Answer::TimedOut);
         assert_eq!(h.judge().as_deref(), Some("no_answer"), "another node's link excuses nothing");
+    }
+
+    #[test]
+    fn a_narrow_link_excuses_a_late_answer_and_no_error() {
+        let drain = |secs, answer: Answer| {
+            let mut h = made();
+            h.fault(Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Narrow { kib_s: 2048 }, for_ms: 100_000 });
+            h.call(N0, 0, Control::Drain, Request::Drain, 1).wait(secs).answer(0, answer);
+            h.judge()
+        };
+        assert_eq!(drain(30, Answer::TimedOut), None);
+        assert_eq!(drain(5, Answer::Refused { status: 500, code: "Cache error".into() }).as_deref(), Some("unexplained_error"));
     }
 
     #[test]

@@ -88,6 +88,19 @@ impl Cut {
         Rc::new(Cut { answered: self.answered, of: self.of, pages, rot: self.rot.clone(), origin })
     }
 
+    /// This copy or `other`, for a volume that may have been made from either. Its cells are its own, as those of `or_blank`.
+    pub fn either(&self, other: &Cut) -> Rc<Cut> {
+        let zero = BTreeSet::from([Page::Zero]);
+        let at = |c: &Cut, page| c.cell(page).map_or_else(|| (zero.clone(), zero.clone()), |c| (c.borrow().values.clone(), c.borrow().cut.clone()));
+        let cell = |page| {
+            let ((a, was_a), (b, was_b)) = (at(self, page), at(other, page));
+            Rc::new(RefCell::new(Cell { values: &a | &b, cut: &was_a | &was_b }))
+        };
+        let pages: BTreeMap<_, _> = self.named().union(&other.named()).map(|&page| (page, cell(page))).collect();
+        let rot = pages.keys().copied().filter(|&page| self.rotten(page) || other.rotten(page)).collect();
+        Rc::new(Cut { answered: self.answered.max(other.answered), of: None, pages, rot, origin: None })
+    }
+
     /// Whether what `vol` holds is in this copy's ancestry.
     pub fn descends(&self, vol: Vol) -> bool {
         self.of == Some(vol) || self.origin.as_ref().is_some_and(|o| o.descends(vol))

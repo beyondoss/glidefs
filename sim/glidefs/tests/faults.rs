@@ -436,6 +436,21 @@ fn an_index_entry_left_by_a_delete_that_died_is_not_lost_data() {
     assert!(settled["findings"].as_array().expect("findings").iter().any(dangling), "the kill no longer lands between the two: {settled}");
 }
 
+/// 48 MiB in parts that share a narrow link: the snapshot is late, and is taken. v0.12.0 waited for each part as if it were alone and answered 500.
+#[test]
+fn a_snapshot_over_a_narrow_link_is_late_and_taken() {
+    let mut steps = vec![create(), chaos(10_000, json!({"Link": {"node": 0, "what": {"Narrow": {"kib_s": 1536}}, "for_ms": 300_000}}))];
+    for n in 0..16 {
+        let gap = if n == 0 { 11_000 } else { 0 };
+        steps.push(json!([gap, {"Guest": [0, {"Write": {"page": n * 768, "pages": 768, "fua": false, "fill": "Noise"}}]}]));
+    }
+    steps.push(json!([12_000, {"Control": [0, "Snapshot"]}]));
+    let step = steps.len() as u64;
+    let (h, _) = history("narrow", 1, &steps);
+    let (said, _) = answer(&h, step).expect("an answer");
+    assert!(!said["Snapshot"].is_null(), "{said}");
+}
+
 /// Every fault at once on a busy volume, over 500 seeds, each run twice.
 #[test]
 fn every_fault_repeats() {
@@ -455,6 +470,7 @@ fn every_fault_repeats() {
         link(json!({"Errors": {"one_in": 2}})),
         link(json!({"LostReplies": {"one_in": 2}})),
         link(json!({"Slow": {"ms": 500}})),
+        link(json!({"Narrow": {"kib_s": 2048}})),
         link(json!("Down")),
         json!({"LoseDisk": {"node": 0, "down_ms": 500}}),
     ];

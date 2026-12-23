@@ -90,7 +90,7 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
         Fault::Link { node: id, store, what, for_ms } => {
             let Some(line) = world.lines.get(usize::from(id)) else { return skipped() };
             // S3 heads are keys on the objects' own service: it can fail them one request at a time, but has no endpoint of theirs to be down or slow.
-            if world.cloud.heads() == Heads::S3 && store != Store::Both && matches!(what, LinkFault::Down | LinkFault::Slow { .. }) {
+            if world.cloud.heads() == Heads::S3 && store != Store::Both && matches!(what, LinkFault::Down | LinkFault::Slow { .. } | LinkFault::Narrow { .. }) {
                 return skipped();
             }
             record();

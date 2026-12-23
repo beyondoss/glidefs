@@ -155,6 +155,30 @@ fn an_attach_delivered_after_a_purge_attaches_nothing() {
     }
 }
 
+/// Seed 203934: another node purged the volume. The one that still serves it repeats its own answer from the head it holds and reads nothing; one
+/// that has let go of it has nothing to repeat.
+#[test]
+fn an_attach_is_answered_again_by_a_node_that_did_not_see_the_purge() {
+    let to = |to| Control::Takeover { to, accept_loss: true };
+    for let_go in [false, true] {
+        let mut h = H::default();
+        done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+        done(&mut h, Control::Detach, Request::Detach, 1, Answer::Ok);
+        let attach = h.request(1, 0, to(1), Request::Attach, 2);
+        h.answer(attach, Answer::Ok);
+        if let_go {
+            let detach = h.request(1, 0, Control::Detach, Request::Detach, 2);
+            h.answer(detach, Answer::Ok);
+        }
+        done(&mut h, Control::Purge, Request::Purge, 2, Answer::Ok);
+        h.push(What::Late { step: attach, call: 9 });
+        let token = Token { generation: 2, lease: 0 };
+        h.push(What::Control { step: attach, call: 9, vol: 0, on: h.boot(1), op: to(1), request: Request::Attach, token });
+        h.push(What::Answer { step: attach, call: 9, answer: Answer::Ok });
+        if let_go { broken(&h, "data", "attached_a_purged_volume") } else { legal(&h) }
+    }
+}
+
 /// A purge of an earlier life, delivered again, is answered Ok and takes nothing of the new one: what was written there stays a promise.
 #[test]
 fn a_purge_delivered_again_leaves_the_name_made_since() {
