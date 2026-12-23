@@ -935,6 +935,9 @@ unsafe extern "C" fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int,
 fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     let seen = seen_or!(dirfd, path, How::change(false), -1);
     let path = seen.ptr();
+    if flags & libc::AT_REMOVEDIR != 0 {
+        crate::node::drop_control_files(&seen);
+    }
     let call = || sys(libc::SYS_unlinkat, [i64::from(dirfd), path as i64, i64::from(flags), 0, 0, 0]);
     // SAFETY: the caller's C string, as libc's contract.
     let name = unsafe { CStr::from_ptr(path) };

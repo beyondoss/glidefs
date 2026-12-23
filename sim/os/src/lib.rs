@@ -16,6 +16,7 @@ mod hooks;
 mod hooks_fs;
 mod hooks_net;
 mod hooks_sync;
+mod node;
 mod paths;
 mod pids;
 mod proc;
@@ -100,6 +101,11 @@ pub fn set_wall_skew(proc: Proc, skew: std::time::Duration, ahead: bool) {
 /// The machine `node` (the processes `node * 1000 ..`) lost power: from now its processes read another boot id.
 pub fn reboot(node: u32) {
     hooks_fs::reboot(node);
+}
+
+/// What `/proc/<pid>/maps` of `proc` says from now; it is empty until then. `proc` was given a program ([`exec`]).
+pub fn set_maps(proc: Proc, maps: String) {
+    pids::set_maps(proc, maps);
 }
 
 /// Give machine `node` a root directory, as `chroot(2)` gives a process: the paths its threads name lead under `dir` from now, and `/` is their

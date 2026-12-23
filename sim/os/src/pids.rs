@@ -16,6 +16,7 @@ struct Process {
     proc: Proc,
     cmdline: String,
     comm: String,
+    maps: String,
     uid: u32,
     ended: bool,
     /// The pipe's two ends, and the device and inode that name it. The write end closes when the process ends.
@@ -61,6 +62,7 @@ pub fn exec(proc: Proc, argv: &[impl AsRef<str>], uid: u32) -> u32 {
             proc,
             cmdline: argv.iter().flat_map(|a| [a.as_ref(), "\0"]).collect(),
             // As the kernel keeps it: 15 bytes.
+            maps: String::new(),
             comm: name.chars().scan(0, |len, c| {
                 *len += c.len_utf8();
                 (*len <= 15).then_some(c)
@@ -94,6 +96,10 @@ pub(crate) fn ended(c: &mut Ctx, proc: Proc) {
 
 // --- /proc ---
 
+pub(crate) fn set_maps(proc: Proc, maps: String) {
+    table().iter_mut().find(|p| p.proc == proc).expect("a process with a program").maps = maps;
+}
+
 /// The user `proc` runs as, if [`exec`] gave it one.
 pub(crate) fn uid_of(proc: Proc) -> Option<u32> {
     table().iter().find(|p| p.proc == proc).map(|p| p.uid)
@@ -103,6 +109,8 @@ enum Found {
     /// Names, and whether each is a directory; and who owns it.
     Dir(Vec<(String, u8)>, u32),
     File(String),
+    /// A file of this many zero bytes, none of them stored.
+    Zeros(i64),
     Gone,
 }
 
@@ -145,6 +153,9 @@ fn at(c: &Ctx, path: &[u8]) -> Option<Found> {
                 }
                 ["cmdline"] => Found::File(p.cmdline.clone()),
                 ["comm"] => Found::File(format!("{}\n", p.comm)),
+                ["maps"] => Found::File(p.maps.clone()),
+                // One `u64` a page of the address space: none is present, so none is private.
+                ["pagemap"] => Found::Zeros(1 << 39),
                 ["stat"] => threads.first().map_or(Found::Gone, |t| Found::File(stat_line(pid, &p.comm, t.state))),
                 ["task"] => Found::Dir(threads.iter().map(|t| (t.tid.to_string(), libc::DT_DIR)).collect(), p.uid),
                 ["task", tid] if thread(tid).is_some() => Found::Dir(vec![("stat".into(), libc::DT_REG)], p.uid),
@@ -169,6 +180,11 @@ pub(crate) unsafe fn open(path: *const c_char, flags: c_int) -> Option<c_int> {
         c.preempt(Event::Open, flags as u64);
         Some(match at(c, path)? {
             Found::File(said) => in_memory(&said),
+            Found::Zeros(len) => {
+                let fd = in_memory("");
+                sys(libc::SYS_ftruncate, [fd, len, 0, 0, 0, 0]);
+                fd
+            }
             Found::Gone => i64::from(-libc::ENOENT),
             Found::Dir(..) => unsimulated(format_args!("an open of a directory of /proc")),
         })
@@ -190,7 +206,7 @@ pub(crate) unsafe fn seen_as(path: *const c_char) -> Option<(*const c_char, Opti
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     match enter(|c| at(c, bytes)).flatten() {
         Some(Found::Dir(_, uid)) => Some((c"/".as_ptr(), Some(uid))),
-        Some(Found::File(_)) => Some((c"/proc/version".as_ptr(), None)),
+        Some(Found::File(_) | Found::Zeros(_)) => Some((c"/proc/version".as_ptr(), None)),
         Some(Found::Gone) => None,
         // SAFETY: the caller's.
         None => (!unsafe { of_the_machine(path) }).then_some((path, None)),
@@ -238,7 +254,7 @@ unsafe extern "C" fn opendir(path: *const c_char) -> *mut libc::DIR {
             streams().push((dir as usize, Box::new(Listing { left: entries.into_iter(), entry })));
             dir
         }
-        Some(Found::File(_)) => {
+        Some(Found::File(_) | Found::Zeros(_)) => {
             set_errno(libc::ENOTDIR);
             std::ptr::null_mut()
         }
@@ -328,7 +344,7 @@ pub(crate) fn by_number(n: c_long, a: [c_long; 4]) -> Option<c_long> {
     }
 }
 
-/// Only to ask whether a process has ended: one pidfd, no wait. Any other `poll` would be a wait the scheduler cannot see.
+/// To ask whether a process has ended (one pidfd, no wait), or for what is ready now. Any other `poll` would be a wait the scheduler cannot see.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: c_int) -> c_int {
     if simulated() {
@@ -339,8 +355,13 @@ unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: c_in
             named_by(fd)
         }))
         .flatten();
+        // A spawned program's pipes, all written and closed before its spawn returned, are ready however long the caller would wait.
         if pidfd.is_none() {
-            unsimulated(format_args!("poll"));
+            let ready = sys(libc::SYS_poll, [fds as i64, n as i64, 0, 0, 0, 0]);
+            if ready <= 0 {
+                unsimulated(format_args!("poll"));
+            }
+            return errno_result(ready) as c_int;
         }
     }
     errno_result(sys(libc::SYS_poll, [fds as i64, n as i64, i64::from(timeout), 0, 0, 0])) as c_int
