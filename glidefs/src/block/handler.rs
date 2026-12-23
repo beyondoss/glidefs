@@ -11,7 +11,7 @@
 
 use super::block_map::phase_of_raw;
 use super::cache::BlockCache;
-use super::content_store::ContentStore;
+use super::content_store::{ContentStore, ContentStoreError};
 use super::error::{CommandError, CommandResult};
 use crate::task;
 use super::write_cache::CacheError;
@@ -24,8 +24,9 @@ use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
 use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
-use glidefs_kernels::backfill_kernel;
+use glidefs_kernels::{backfill_kernel, chunk_delta};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -170,6 +171,23 @@ impl ZcWriteHold {
     }
 }
 
+/// What [`BlockHandler::blocks_differing_from`] found.
+pub struct Differing {
+    block_size: u64,
+    blocks_per_chunk: u64,
+    all: bool,
+    chunks: HashSet<u32>,
+    blocks: HashSet<u64>,
+}
+
+impl Differing {
+    /// Whether the block holding device byte `offset` is the same in both volumes. `false`: not known.
+    pub fn same(&self, offset: u64) -> bool {
+        let block = offset / self.block_size;
+        !self.all && !self.blocks.contains(&block) && !self.chunks.contains(&((block / self.blocks_per_chunk) as u32))
+    }
+}
+
 /// Transport-agnostic: used by both NBD and ublk frontends.
 pub struct BlockHandler {
     /// The write-behind cache (must be in Active state)
@@ -212,6 +230,10 @@ pub struct BlockHandler {
     /// triggers WAL replay + flush recovery from S3, which is the only
     /// safe way back to a known-good state.
     degraded: AtomicBool,
+
+    /// Tests: the next mutating entry panics once it is inside (`entered`).
+    #[cfg(test)]
+    panic_next: AtomicBool,
 
     /// The write gate through a graceful daemon handoff (`handoff::gate`, the proven `handoff_phase` kernel): `freeze_all` freezes it, drains the
     /// writes in flight and cuts it; a frozen or cut gate admits no write (`write`, `trim`, `write_zeroes` and the zero-copy entries wait at it);
@@ -314,6 +336,8 @@ impl BlockHandler {
             device_size: AtomicU64::new(device_size),
             readonly: AtomicBool::new(readonly),
             degraded: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_next: AtomicBool::new(false),
             gate: Arc::default(),
             closed: tokio_util::sync::CancellationToken::new(),
             metrics,
@@ -372,6 +396,35 @@ impl BlockHandler {
         self
     }
 
+    /// The blocks of this volume that may hold other bytes than `base`'s, read off the two manifests (`chunk_delta`): a delta push skips
+    /// the rest without reading it. A writable handler, another store or another layout answers "any block".
+    pub async fn blocks_differing_from(&self, base: &BlockHandler) -> Result<Differing, ContentStoreError> {
+        let (old, new) = (base.volume_manifest.read().clone(), self.volume_manifest.read().clone());
+        let block_size = u64::from(new.block_size);
+        let mut differing = Differing { block_size, blocks_per_chunk: u64::from(new.blocks_per_chunk()), all: false, chunks: HashSet::new(), blocks: HashSet::new() };
+        // A local write is in neither manifest.
+        let settled = |h: &BlockHandler| h.is_readonly() && h.cache.dirty_block_count() == 0 && h.cache.syncing_block_count() == 0;
+        if !settled(self) || !settled(base) || !Arc::ptr_eq(&self.content_store, &base.content_store)
+            || (old.block_size, old.chunk_size) != (new.block_size, new.chunk_size)
+        {
+            differing.all = true;
+            return Ok(differing);
+        }
+        for chunk in old.chunks.keys().chain(new.chunks.keys()).copied().collect::<std::collections::BTreeSet<u32>>() {
+            let (was, is) = (old.chunk_pack_ids(chunk).unwrap_or_default(), new.chunk_pack_ids(chunk).unwrap_or_default());
+            let common = was.iter().zip(is).take_while(|(a, b)| a == b).count();
+            let Some(from) = chunk_delta::appended_from(was.len(), is.len(), common) else {
+                differing.chunks.insert(chunk);
+                continue;
+            };
+            for &pack in &is[from..] {
+                let first = u64::from(chunk) * differing.blocks_per_chunk;
+                differing.blocks.extend(self.content_store.get_pack_index(chunk, pack).await?.iter().map(|e| first + u64::from(e.chunk_offset)));
+            }
+        }
+        Ok(differing)
+    }
+
     /// Check if this handler is readonly.
     pub fn is_readonly(&self) -> bool {
         self.readonly.load(Ordering::Acquire)
@@ -384,6 +437,24 @@ impl BlockHandler {
         // transition is promptly visible to other threads (e.g. weakly-ordered
         // aarch64 cloud instances), not just on x86's strong ordering.
         self.readonly.store(readonly, Ordering::Release);
+    }
+
+    /// Every mutating entry holds this for as long as it runs: a panic that unwinds through it marks the export degraded, whichever
+    /// transport called, and none has to remember to. It runs during the unwind of a plain call and of a future's poll alike.
+    #[inline]
+    fn entered(&self, op: &'static str) -> PanicDegrades<'_> {
+        let guard = PanicDegrades(self, op);
+        #[cfg(test)]
+        if self.panic_next.swap(false, Ordering::AcqRel) {
+            panic!("injected panic in {op}");
+        }
+        guard
+    }
+
+    /// Tests: the next mutating entry panics once it is inside.
+    #[cfg(test)]
+    pub(crate) fn panic_in_next_entry(&self) {
+        self.panic_next.store(true, Ordering::Release);
     }
 
     /// True iff a mutating handler previously panicked. While set, every
@@ -1142,6 +1213,7 @@ impl BlockHandler {
         buf: &mut [u8],
     ) -> CommandResult<usize> {
         let start = Instant::now();
+        self.check_not_degraded()?;
 
         // Match read() behavior: OOB reads return zeros instead of errors.
         // The kernel sends reads past the device boundary during partition
@@ -1172,6 +1244,7 @@ impl BlockHandler {
         // caller buffer. Zero allocation, zero memcpy.
         if let Some(result) = self.cache.try_pread_local(offset, clamped_len as usize, buf) {
             let n = result?;
+            whole_read(clamped_len, n)?;
             // Zero-pad if we clamped.
             if clamped_len < length {
                 buf[n..length as usize].fill(0);
@@ -1193,8 +1266,9 @@ impl BlockHandler {
                 &self.metrics,
             )
             .await?;
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
+        whole_read(clamped_len, data.len())?;
+        let n = data.len();
+        buf[..n].copy_from_slice(&data);
 
         // Zero-pad if we clamped.
         if clamped_len < length {
@@ -1236,6 +1310,7 @@ impl BlockHandler {
     /// Returns error if the export is readonly or SSD is near-full and
     /// the write touches blocks not yet present on SSD.
     pub async fn write(&self, offset: u64, data: &[u8], fua: bool) -> CommandResult<()> {
+        let _panics = self.entered("write");
         let start = Instant::now();
         // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
@@ -1310,6 +1385,7 @@ impl BlockHandler {
     /// methods (fallocate on Linux, static buffer fallback elsewhere).
     /// Returns error if the export is readonly.
     pub async fn trim(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
+        let _panics = self.entered("trim");
         // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
@@ -1340,6 +1416,7 @@ impl BlockHandler {
     ///
     /// Returns error if the export is readonly.
     pub async fn write_zeroes(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
+        let _panics = self.entered("write-zeroes");
         // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
@@ -1383,6 +1460,7 @@ impl BlockHandler {
     ///
     /// S3 sync happens asynchronously in the background via the sync worker.
     pub fn flush(&self) -> CommandResult<()> {
+        let _panics = self.entered("flush");
         // Not a write: it syncs what the gate already admitted, so a frozen handler still flushes (`freeze_all` flushes after its cut).
         self.check_not_degraded()?;
         self.cache.flush().map_err(CommandError::from)
@@ -1393,9 +1471,23 @@ impl BlockHandler {
     async fn flush_off_runtime(&self) -> CommandResult<()> {
         self.check_not_degraded()?;
         let cache = Arc::clone(&self.cache);
-        match tokio::task::spawn_blocking(move || cache.flush()).await {
+        #[cfg(test)]
+        let panic = self.panic_next.swap(false, Ordering::AcqRel);
+        match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            assert!(!panic, "injected panic in the FUA sync");
+            cache.flush()
+        })
+        .await
+        {
             Ok(r) => r.map_err(CommandError::from),
-            Err(_) => Err(CommandError::IoError),
+            // The sync panicked on the blocking pool: no unwind reaches this task's own guard.
+            Err(e) => {
+                if e.is_panic() && !cfg!(feature = "mut_panic_keeps_serving") {
+                    self.mark_degraded("fua-sync");
+                }
+                Err(CommandError::IoError)
+            }
         }
     }
 
@@ -1418,6 +1510,10 @@ impl BlockHandler {
     /// concurrent flush rotation before the I/O reaches the kernel.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn zc_all_dirty_under_gate(&self, start_block: u64, end_block: u64) -> bool {
+        // A degraded export has no hot path: the read goes to `resolve_read`, which refuses it.
+        if self.is_degraded() {
+            return false;
+        }
         self.cache.zc_all_dirty(start_block, end_block)
     }
 
@@ -1481,6 +1577,7 @@ impl BlockHandler {
     /// the async runtime entirely when no S3 traffic is needed.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn pre_write_sync(&self, offset: u64, length: u64, fua: bool) -> Option<CommandResult<ClaimSet>> {
+        let _panics = self.entered("pre-write");
         // Under the caller's rotation-gate guard (see `cut_for_handoff`): the handoff gate's answer: `None` (take the async path, which waits at the gate) when it admits no write.
         if !self.gate.admits() {
             return None;
@@ -1560,6 +1657,7 @@ impl BlockHandler {
         offset: u64,
         data: &[u8],
     ) -> std::io::Result<()> {
+        let _panics = self.entered("backfill-pwrite");
         self.cache.inner().pwrite_data_file(data, offset)
     }
 
@@ -1569,6 +1667,7 @@ impl BlockHandler {
     /// present and clears CRC32. Call BEFORE the data write.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn pre_write(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<ClaimSet> {
+        let _panics = self.entered("pre-write");
         let mut claims = self.cache.claim_set();
         if self.admit_write(offset, length, fua, true)?.is_none() {
             return Ok(claims);
@@ -1586,6 +1685,7 @@ impl BlockHandler {
     /// A zero-copy write that failed: see `WriteCache::discard_failed_write`.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn discard_failed_write(&self, df: &crate::block::write_cache::SyncFile, offset: u64, length: u64) {
+        let _panics = self.entered("discard");
         self.cache.discard_failed_write(df, offset, length);
     }
 
@@ -1605,6 +1705,7 @@ impl BlockHandler {
         offset: u64,
         length: u64,
     ) -> CommandResult<crate::block::write_cache::Promoted> {
+        let _panics = self.entered("promote");
         self.cache
             .zc_promote_for_write_with(df, offset, length)
             .map_err(|e| match e {
@@ -1650,6 +1751,7 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<ZcWriteHold> {
+        let _panics = self.entered("prepare-write");
         use glidefs_kernels::attempts::{bound, next_try, zc_evict_pause_ms, zc_refused_next, Next, Site};
         use glidefs_kernels::backfill_kernel::{slot_wait, SlotWait};
         // The blocks the write covers pin against eviction from before the first state read to the return (the gate held by the returned hold
@@ -1808,6 +1910,7 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<bool> {
+        let _panics = self.entered("commit");
         // The admission again, now that the kernel's write has landed: the export may have been fenced or degraded since `pre_write`.
         // The blocks are present by now, so the SSD-space refusal cannot apply.
         let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
@@ -1843,6 +1946,7 @@ impl BlockHandler {
         offset: u64,
         length: u32,
     ) -> CommandResult<super::write_cache::ReadPlan> {
+        self.check_not_degraded()?;
         if offset.checked_add(u64::from(length)).is_none_or(|end| end > self.device_size()) {
             return Err(CommandError::InvalidArgument);
         }
@@ -1910,6 +2014,28 @@ impl BlockHandler {
     }
 }
 
+/// See [`BlockHandler::entered`].
+struct PanicDegrades<'a>(&'a BlockHandler, &'static str);
+
+impl Drop for PanicDegrades<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !cfg!(feature = "mut_panic_keeps_serving") {
+            self.0.mark_degraded(self.1);
+        }
+    }
+}
+
+/// A read answers every byte asked for or fails, on this path as on NBD's (`completion_kernel::read_reply`): the ublk buffers are
+/// pooled across devices, so a short one would show another volume's bytes.
+fn whole_read(asked: u32, got: usize) -> CommandResult<()> {
+    let got = u32::try_from(got).unwrap_or(u32::MAX);
+    if glidefs_kernels::completion_kernel::read_reply(0, asked, got).error != 0 {
+        tracing::error!(asked, got, "read: the cache answered a different length; failing the read");
+        return Err(CommandError::IoError);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1967,6 +2093,58 @@ pub(crate) mod tests {
         );
 
         (handler, temp_dir)
+    }
+
+    /// A delta push may skip a block only when both manifests read it from the same pack, or neither has it.
+    #[tokio::test]
+    async fn a_delta_skips_only_what_both_manifests_hold() {
+        let (writer, _temp) = test_handler().await;
+        writer.cache.hold_blank_head(&writer.content_store, &writer.volume_manifest).await;
+        let block = |i: u64| i * 4096;
+        let flush = || writer.cache.flush_to_s3(&writer.content_store, &writer.pack_index_cache, &writer.volume_manifest);
+        writer.write(block(0), &[1u8; 4096], false).await.unwrap();
+        writer.write(block(1), &[2u8; 4096], false).await.unwrap();
+        flush().await.unwrap();
+        let first = writer.volume_manifest.read().chunks[&0].packs.clone();
+        writer.write(block(1), &[3u8; 4096], false).await.unwrap();
+        flush().await.unwrap();
+        let both = writer.volume_manifest.read().chunks[&0].packs.clone();
+        assert!(both.len() == first.len() + 1 && both.starts_with(&first), "{first:?} {both:?}");
+
+        // Read-only handlers over one store, as a push opens them, with these packs for chunk 0.
+        let mut temps = Vec::new();
+        let mut open = async |packs: &[crate::block::pack_ref::PackRef]| {
+            let temp = TempDir::new().unwrap();
+            let config = WriteCacheConfig { cache_dir: temp.path().to_path_buf(), device_name: "push".into(), device_size: 1024 * 1024, block_size: 4096 };
+            let cache = WriteCache::open(config).unwrap().skip_recovery_for_test();
+            let mut manifest = writer.volume_manifest.read().clone();
+            manifest.chunks.get_mut(&0).unwrap().packs = packs.to_vec();
+            let handler = BlockHandler::new(
+                Arc::new(cache),
+                Arc::clone(&writer.content_store),
+                Arc::new(SimpleBlockCache::new(1024 * 1024)),
+                Arc::new(PackIndexCache::open(temp.path()).await.unwrap()),
+                Arc::new(parking_lot::RwLock::new(manifest)),
+                1024 * 1024,
+                true,
+                Arc::new(ExportMetrics::new()),
+                Arc::new(AtomicU64::new(0f64.to_bits())),
+                Arc::new(Notify::const_new()),
+                DEFAULT_FLUSH_THRESHOLD,
+                None,
+            );
+            temps.push(temp);
+            handler
+        };
+        let (base, target) = (open(&first).await, open(&both).await);
+        let differing = target.blocks_differing_from(&base).await.unwrap();
+        assert!(differing.same(block(0)) && differing.same(block(2)), "only the appended pack's block can differ");
+        assert!(!differing.same(block(1)));
+        // A compaction put other packs in the base's place: nothing is known.
+        let compacted = open(&both[first.len()..]).await;
+        assert!(!compacted.blocks_differing_from(&base).await.unwrap().same(block(0)));
+        // A writable handler may hold writes its manifest does not have.
+        assert!(!writer.blocks_differing_from(&base).await.unwrap().same(block(0)));
     }
 
     #[tokio::test]
@@ -2712,6 +2890,59 @@ pub(crate) mod tests {
         claims.settle(-5);
         drop(claims);
         assert!(!handler.cache.block_state(5).is_clean(), "a failed write's claim is released");
+    }
+
+    /// Every entry that mutates, called as a transport calls it: a panic inside marks the export degraded. Red under
+    /// `mut_panic_keeps_serving`.
+    #[tokio::test]
+    async fn a_panic_in_any_mutating_entry_degrades_the_export() {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        macro_rules! panics {
+            ($name:literal, |$h:ident| $call:expr) => {{
+                let ($h, _temp) = test_handler().await;
+                $h.panic_in_next_entry();
+                let out = AssertUnwindSafe(async { let _ = $call; }).catch_unwind().await;
+                assert!(out.is_err(), "{}: the injected panic did not fire", $name);
+                assert!($h.is_degraded(), "{}: the export keeps serving after the panic", $name);
+            }};
+        }
+        panics!("write", |h| h.write(0, &[1; 4096], false).await);
+        panics!("trim", |h| h.trim(0, 4096, false).await);
+        panics!("write_zeroes", |h| h.write_zeroes(0, 4096, false).await);
+        panics!("flush", |h| h.flush());
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        {
+            panics!("pre_write_sync", |h| h.pre_write_sync(0, 4096, false));
+            panics!("pre_write", |h| h.pre_write(0, 4096, false, Instant::now()).await);
+            panics!("zc_prepare_write", |h| h.zc_prepare_write(0, 4096, false).await);
+            panics!("zc_backfill_pwrite", |h| h.zc_backfill_pwrite(0, &[1; 4096]));
+            panics!("zc_promote", |h| h.zc_promote_for_write_with(&h.zc_inflight_enter(), 0, 4096));
+            panics!("discard_failed_write", |h| h.discard_failed_write(&h.zc_inflight_enter(), 0, 4096));
+        }
+        // The FUA sync runs on the blocking pool: its panic is an error here, not an unwind.
+        let (h, _temp) = test_handler().await;
+        h.panic_in_next_entry();
+        assert!(h.flush_off_runtime().await.is_err());
+        assert!(h.is_degraded(), "the FUA sync: the export keeps serving after the panic");
+    }
+
+    /// The ublk read entries, as NBD's `read`: a degraded export answers none of them.
+    #[tokio::test]
+    async fn a_degraded_export_answers_no_ublk_read() {
+        let (handler, _temp) = test_handler().await;
+        handler.write(0, &[7; 4096], false).await.unwrap();
+        handler.mark_degraded("test");
+        let mut buf = vec![0u8; 4096];
+        assert!(handler.read_into(0, 4096, &mut buf).await.is_err(), "read_into");
+        assert!(handler.read_into(1 << 40, 4096, &mut buf).await.is_err(), "read_into past the device");
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        {
+            assert!(handler.resolve_read(0, 4096).await.is_err(), "resolve_read");
+            let gate = handler.zc_inflight_enter();
+            assert!(!handler.zc_all_dirty_under_gate(0, 0), "the zero-copy hot path");
+            drop(gate);
+        }
     }
 
     #[tokio::test]

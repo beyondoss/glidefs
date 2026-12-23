@@ -1652,7 +1652,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 let handle = handle.clone();
                 self.runtime.spawn(async move {
                     let mut guard = SubmitGuard::new(tag, handle);
-                    let res = run_mutating("ublk-zc-write-zeroes", &handler, || {
+                    let res = run_mutating("ublk-zc-write-zeroes", || {
                         handler.write_zeroes(offset, length, fua)
                     })
                     .await;
@@ -2583,18 +2583,11 @@ async fn io_task_user_copy(
     }
 }
 
-/// Run a mutating ublk handler call with panic isolation.
+/// Run a mutating ublk handler call with panic isolation: a panic answers `-EIO` and leaves the queue running. The export is marked
+/// degraded by the handler entry the panic unwound through (`BlockHandler::entered`), as on every transport.
 ///
-/// Mirrors the NBD-side `run_mutating_request` contract: a panic in
-/// `BlockHandler::write/trim/write_zeroes/flush` would otherwise leave
-/// `WriteCache` state poisoned (set_present called before pwrite + WAL
-/// append). Catching the panic here, marking the export degraded, and
-/// returning -EIO ensures peer ublk queues (or a re-attached device after
-/// next-daemon recovery) can't observe the poisoned state — every
-/// subsequent op short-circuits via `BlockHandler::check_not_degraded`.
-///
-/// `name` is the static op label used in logs/metrics (e.g. "ublk-write").
-async fn run_mutating<F, Fut>(name: &'static str, handler: &BlockHandler, op: F) -> i32
+/// `name` is the static op label used in logs (e.g. "ublk-write").
+async fn run_mutating<F, Fut>(name: &'static str, op: F) -> i32
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), crate::block::error::CommandError>>,
@@ -2611,7 +2604,6 @@ where
                 "ublk mutating handler panicked: {}",
                 task::panic_message(payload.as_ref()),
             );
-            handler.mark_degraded(name);
             -libc::EIO
         }
     }
@@ -2619,7 +2611,7 @@ where
 
 /// Synchronous variant for `BlockHandler::flush`. Same contract; uses
 /// `std::panic::catch_unwind` instead of the async `.catch_unwind()`.
-fn run_mutating_sync<F>(name: &'static str, handler: &BlockHandler, op: F) -> i32
+fn run_mutating_sync<F>(name: &'static str, op: F) -> i32
 where
     F: FnOnce() -> Result<(), crate::block::error::CommandError>,
 {
@@ -2634,7 +2626,6 @@ where
                 "ublk mutating handler panicked: {}",
                 task::panic_message(payload.as_ref()),
             );
-            handler.mark_degraded(name);
             -libc::EIO
         }
     }
@@ -2652,12 +2643,12 @@ async fn dispatch_cold(
     handler: &BlockHandler,
 ) -> i32 {
     match op {
-        sys::UBLK_IO_OP_FLUSH => run_mutating_sync("ublk-flush", handler, || handler.flush()),
+        sys::UBLK_IO_OP_FLUSH => run_mutating_sync("ublk-flush", || handler.flush()),
         sys::UBLK_IO_OP_DISCARD => {
-            run_mutating("ublk-trim", handler, || handler.trim(offset, length, fua)).await
+            run_mutating("ublk-trim", || handler.trim(offset, length, fua)).await
         }
         sys::UBLK_IO_OP_WRITE_ZEROES => {
-            run_mutating("ublk-write-zeroes", handler, || {
+            run_mutating("ublk-write-zeroes", || {
                 handler.write_zeroes(offset, length, fua)
             })
             .await
@@ -2693,9 +2684,9 @@ async fn handle_io(
             debug_assert_eq!(buf.len(), length as usize, "write buf/length mismatch");
             // Run through the panic-isolating wrapper so a write_cache
             // panic marks the export degraded instead of poisoning peer
-            // queues (parallel to NBD's run_mutating_request).
+            // queues (as NBD closes its connection).
             let result =
-                run_mutating("ublk-write", handler, || handler.write(offset, buf, fua)).await;
+                run_mutating("ublk-write", || handler.write(offset, buf, fua)).await;
             if result == 0 {
                 i32::try_from(length).unwrap_or(-libc::EIO)
             } else {
@@ -2914,51 +2905,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_mutating_catches_panic_and_marks_degraded() {
-        // Exercises the wrapper directly with an injected panic — verifies
-        // that a panic in a mutating ublk op (a) doesn't escape, (b) returns
-        // -EIO so the kernel sees a clean error, and (c) marks the export
-        // degraded so peer queues short-circuit on the next op.
-        let (handler, _dir) = make_handler(false).await;
-        assert!(!handler.is_degraded());
-
-        let result = run_mutating("ublk-test-panic", &handler, || async {
-            panic!("simulated ublk handler panic");
-            #[allow(unreachable_code)]
-            Ok(())
-        })
-        .await;
-
-        assert_eq!(result, -libc::EIO);
-        assert!(handler.is_degraded(), "panic must mark export degraded");
-
-        // Next mutating op short-circuits via check_not_degraded inside
-        // BlockHandler — confirms the protection actually fires for ublk
-        // requests, not just NBD.
-        let mut buf = vec![0x42u8; BLOCK_SIZE];
-        let next = handle_io(
-            ublk_core::sys::UBLK_IO_OP_WRITE,
-            0,
-            BLOCK_SIZE as u32,
-            false,
-            &mut buf,
-            &handler,
-        )
-        .await;
-        assert_eq!(next, -libc::EIO);
-    }
-
-    #[tokio::test]
-    async fn run_mutating_sync_catches_panic_and_marks_degraded() {
-        let (handler, _dir) = make_handler(false).await;
-        assert!(!handler.is_degraded());
-
-        let result = run_mutating_sync("ublk-test-panic-sync", &handler, || {
-            panic!("simulated sync flush panic");
-        });
-
-        assert_eq!(result, -libc::EIO);
-        assert!(handler.is_degraded());
+    async fn a_panic_in_a_ublk_op_answers_eio_and_the_export_refuses_the_next() {
+        for op in [ublk_core::sys::UBLK_IO_OP_WRITE, ublk_core::sys::UBLK_IO_OP_FLUSH, ublk_core::sys::UBLK_IO_OP_DISCARD] {
+            let (handler, _dir) = make_handler(false).await;
+            handler.panic_in_next_entry();
+            let mut buf = vec![0x42u8; BLOCK_SIZE];
+            assert_eq!(handle_io(op, 0, BLOCK_SIZE as u32, false, &mut buf, &handler).await, -libc::EIO, "op {op}");
+            assert!(handler.is_degraded(), "op {op}: the panic must mark the export degraded");
+            let next = handle_io(ublk_core::sys::UBLK_IO_OP_READ, 0, BLOCK_SIZE as u32, false, &mut buf, &handler).await;
+            assert_eq!(next, -libc::EIO, "op {op}: a degraded export answers no read");
+        }
     }
 
     #[tokio::test]
