@@ -8278,14 +8278,15 @@ impl ExportRouter {
             // Before the mark goes: a drained cache whose local sync failed leaves no state behind for a later open to replay over the store.
             let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state(go.discard_go()).map_err(CacheError::Io) } else { Ok(()) };
             let cleared = match discarded {
-                // The id goes only once the clear is acknowledged: from then on no later process asks the store about this directory.
+                // The id goes only once the clear is acknowledged: from then on no later process asks the store about this directory. A clear
+                // that was never sent (a fenced writer) is not owed: the detach is reported and the id stays with the mark.
                 Ok(()) => {
                     use glidefs_kernels::local_debt::{ClearAnswer, id_cleared};
                     let answer = cache.clear_writer_mark(go).await;
-                    let seen = if answer.is_ok() { ClearAnswer::Acked } else { ClearAnswer::Failed };
+                    let seen = *answer.as_ref().unwrap_or(&ClearAnswer::Failed);
                     match (id_cleared(seen), answer) {
-                        (Some(gone), Ok(())) => cache.forget_attach_id(gone).map_err(CacheError::Io),
-                        (_, answer) => answer,
+                        (Some(gone), Ok(_)) => cache.forget_attach_id(gone).map_err(CacheError::Io),
+                        (_, answer) => answer.map(drop),
                     }
                 }
                 Err(e) => Err(e),

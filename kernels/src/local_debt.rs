@@ -25,7 +25,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` red, and `kernels/tests/local_debt.rs` red): `mut_debt_forgets_disk` (what the node no
 //! longer holds in memory owes nothing), `mut_debt_ignores_mark` (a standing mark with no block owes nothing), `mut_debt_unknown_is_nothing`,
-//! `mut_debt_never_taken_up` (liveness: an owed detach is refused), `mut_dir_opens_as_any_volume`, `mut_rollback_over_owed`, `mut_id_gone_unacked`.
+//! `mut_debt_never_taken_up` (liveness: an owed detach is refused), `mut_dir_opens_as_any_volume`, `mut_rollback_over_owed`, `mut_id_gone_unacked`, `mut_id_gone_unsent`.
 
 use vstd::prelude::*;
 
@@ -189,11 +189,16 @@ pub struct IdGone {
     sealed: (),
 }
 
-/// What the store answered to the teardown's clear of the writer mark.
+/// What became of the teardown's clear of the writer mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearAnswer {
+    /// The clear landed, or the head was seen to hold no mark.
     Acked,
+    /// It was sent and no answer says where the mark is.
     Failed,
+    /// No clear reached the head: this writer holds no handle on it (its open was fenced), or a newer token refused the clear. The mark may be
+    /// this directory's own: an attach that seized the head and then failed to keep its token leaves exactly that.
+    Unsent,
 }
 
 /// The id of a directory found to owe nothing goes: nothing later asks the store about it.
@@ -208,7 +213,8 @@ pub fn id_done(d: Debt) -> (r: Option<IdGone>)
 }
 
 pub open spec fn id_may_go_after(a: ClearAnswer) -> bool {
-    a == ClearAnswer::Acked || cfg!(feature = "mut_id_gone_unacked")
+    a == ClearAnswer::Acked || (a == ClearAnswer::Failed && cfg!(feature = "mut_id_gone_unacked"))
+        || (a == ClearAnswer::Unsent && cfg!(feature = "mut_id_gone_unsent"))
 }
 
 /// The id of a teardown goes only once its clear is acknowledged: until then the mark may still stand.
@@ -219,13 +225,23 @@ pub fn id_cleared(a: ClearAnswer) -> (r: Option<IdGone>)
     match a {
         ClearAnswer::Acked => Some(IdGone { sealed: () }),
         ClearAnswer::Failed => if cfg!(feature = "mut_id_gone_unacked") { Some(IdGone { sealed: () }) } else { None },
+        ClearAnswer::Unsent => if cfg!(feature = "mut_id_gone_unsent") { Some(IdGone { sealed: () }) } else { None },
     }
 }
 
-/// Safety: the id is never removed on an unanswered or refused clear.
+/// Safety: the id is never removed on an unanswered, refused or unsent clear, so a directory keeps the id of every mark that may still stand
+/// and its next attach is that mark's owner (`cache_loss::attach_verdict`: `Replay`).
 pub proof fn thm_the_id_goes_only_after_an_acknowledged_clear()
     ensures
         !id_may_go_after(ClearAnswer::Failed),
+        !id_may_go_after(ClearAnswer::Unsent),
+{
+}
+
+/// Liveness (completeness): an acknowledged clear lets the id go.
+pub proof fn lemma_an_acknowledged_clear_lets_the_id_go()
+    ensures
+        id_may_go_after(ClearAnswer::Acked),
 {
 }
 

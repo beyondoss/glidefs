@@ -709,3 +709,4 @@ mut_debt_never_taken_up	y	kernels+glidefs:a_detach_after_a_restart_publishes_wha
 mut_dir_opens_as_any_volume	y	kernels+glidefs:a_directory_that_owes_is_not_opened_as_another_volume	-
 mut_rollback_over_owed	y	kernels+glidefs:a_rollback_on_the_node_that_owes_is_refused	-
 mut_id_gone_unacked	y	kernels	-
+mut_id_gone_unsent	y	kernels+glidefs:a_late_detach_after_a_failed_attach_keeps_the_marks_owner	-
