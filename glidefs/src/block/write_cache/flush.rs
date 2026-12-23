@@ -2152,6 +2152,7 @@ impl WriteCache<Active> {
         >;
         let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = UploadResult> + Send + '_>>> =
             FuturesUnordered::new();
+        let mut uploaded: Vec<UploadResult> = Vec::new();
 
         for (chunk_idx, chunk_blocks) in per_chunk {
             // Compute batch (pread + CRC32 + BLAKE3 + LZ4)
@@ -2159,11 +2160,18 @@ impl WriteCache<Active> {
             let inner = Arc::clone(&self.inner);
             let clean_cache_clone = clean_cache.map(Arc::clone);
             let crcs = Arc::clone(&crcs);
-            let mut batch = crate::task::spawn_blocking_named("flush-compute", move || {
+            let mut compute = crate::task::spawn_blocking_named("flush-compute", move || {
                 compute_flush_batch(&inner, &chunk_blocks, zero_hash, clean_cache_clone, &crcs)
-            })
-            .await
-            .map_err(|e| CacheError::Io(std::io::Error::other(e)))??;
+            });
+            // An upload moves only while it is polled, and a compute can take seconds (a bless compresses at the highest level): one left alone
+            // that long fails on the store's connect timeout. A failed upload is looked at once the compute has ended, never beside it: the
+            // failure path puts the claimed blocks back, and the compute is still reading them.
+            let mut batch = loop {
+                tokio::select! {
+                    done = &mut compute => break done.map_err(|e| CacheError::Io(std::io::Error::other(e)))??,
+                    Some(result) = in_flight.next(), if !in_flight.is_empty() => uploaded.push(result),
+                }
+            };
 
             total_stats.blocks_claimed += batch.stats.blocks_claimed;
             total_stats.blocks_deduped += batch.stats.blocks_deduped;
@@ -2379,6 +2387,9 @@ impl WriteCache<Active> {
 
             // Drain completed uploads to bound memory (don't block compute).
             while let Some(result) = in_flight.next().now_or_never().flatten() {
+                uploaded.push(result);
+            }
+            for result in uploaded.drain(..) {
                 let (ci, pid, live, index_entries): (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
                 total_stats.packs_uploaded += 1;
                 total_stats.bytes_uploaded += index_entries
@@ -2392,6 +2403,9 @@ impl WriteCache<Active> {
 
         // Wait for remaining in-flight uploads.
         while let Some(result) = in_flight.next().await {
+            uploaded.push(result);
+        }
+        for result in uploaded {
             let (chunk_idx, pack_id, live, index_entries) = result?;
             total_stats.packs_uploaded += 1;
             total_stats.bytes_uploaded += index_entries
