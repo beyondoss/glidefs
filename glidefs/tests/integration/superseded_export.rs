@@ -823,3 +823,92 @@ async fn a_rollback_gets_a_volume_out_of_the_refusal_a_torn_record_after_a_faile
     n0.drain(&vol).await;
     assert_eq!(n0.read(3).await, 0xA3);
 }
+
+impl Node {
+    /// `vol` as it is here becomes the base `golden`.
+    async fn promote_to_golden(&self, r: &Record) {
+        let (status, body) = self.call(Method::POST, r, "/snapshot", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let uri = format!("/api/exports/vol/promote-base?pool={}&inc={}", r.pool, r.inc);
+        let (status, body) = self.request(Method::POST, uri, format!(r#"{{"sequence": {}, "base_name": "golden"}}"#, body["sequence"])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// A create of `vol` as a fork of the base `golden`.
+    async fn create_from_golden(&self, generation: u64) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/api/exports/vol?intent=create&holder={}:1&class=instance", self.id);
+        let body = format!(r#"{{"size_gb": {SIZE_GB}, "generation": {generation}, "flush_mode": "manual", "from": "image:golden"}}"#);
+        self.request(Method::PUT, uri, body).await
+    }
+}
+
+/// node0 served `vol`; node1 took it over, so node0's restart cannot recover it and keeps retrying. node1 then purges it. The retry is a
+/// recovery: it opens the head that is there and never makes one. On main it made a blank head from the definition it had kept, served it, and
+/// the next create of the name on node0 answered Ok with that blank disk.
+#[tokio::test]
+async fn a_retried_recovery_does_not_bring_back_a_purged_volume() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    let config = n0.config(&vol).await;
+    n1.take_over(&s3, &vol, 2).await;
+    let n0 = n0.restart(&s3).await;
+    n0.router.boot_recover(config).await;
+    assert_eq!(n0.router.withheld_count(), 1, "node1 is writing it");
+    n1.write(5, 0xB5).await;
+    n1.promote_to_golden(&vol).await;
+    n1.detach(&vol).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    n0.router.retry_withheld().await;
+    assert!(n0.router.get_export_info("vol").await.is_none(), "a purged volume is served again");
+    let path = Path::from(format!("test/exports/{}/{}", vol.pool, glidefs::head::key_of("vol")));
+    assert!(s3.get(&path).await.is_err(), "a recovery made a head");
+
+    let (status, body) = n0.create_from_golden(3).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(n0.read(5).await, 0xB5, "the new volume holds what its source holds");
+}
+
+/// node0 still serves `vol` when another node takes it over and purges it. A create of the name on node0 is a new volume: the export it kept
+/// answers nothing and is closed, whatever token the create carries.
+#[tokio::test]
+async fn a_create_is_not_answered_by_an_export_of_a_purged_volume() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n1.take_over(&s3, &vol, 2).await;
+    n1.write(5, 0xB5).await;
+    n1.promote_to_golden(&vol).await;
+    n1.detach(&vol).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = n0.create_from_golden(3).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_ne!(body["inc"], vol.inc.as_str(), "the old export answered the create");
+    assert_eq!(n0.read(5).await, 0xB5, "the new volume holds what its source holds");
+}
+
+/// The same with a write node0 never published: it may be the only copy (a wrong bucket reads no head too), so the create is refused and the
+/// export and its files stay until a purge releases them.
+#[tokio::test]
+async fn a_create_over_a_resident_export_that_owes_writes_and_has_no_head_is_refused() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = n0.put("create", None, 10).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().starts_with("head_absent:"), "{body}");
+    assert!(n0.files_kept());
+    assert_eq!(n0.read(2).await, 0xA2);
+
+    n0.purge(&vol, 10, 1).await;
+    let new = n0.create(11).await;
+    assert_ne!(new.inc, vol.inc);
+}

@@ -36,7 +36,7 @@
 //! mark (every verdict is `Proceed`) and sets none (`mark_to_set` is `0`, so no `.attach` is written and no head gains a mark).
 //! `mut_attach_keeps_superseded_cache`: no cache is ever superseded (main before [`superseded`]: a kept cache goes on after another node's writes).
 //! `mut_rollback_leaves_cache`, `mut_absent_head_makes_blank`, `mut_create_ignores_what_is_owed`, `mut_reread_not_judged`: see [`superseded`],
-//! [`may_make_head`], [`map_still_current`].
+//! [`may_make_head`], [`map_still_current`]. `mut_recovery_makes_head`, `mut_resident_answers_any_create`: see [`may_make_head`], [`resident_on_create`].
 
 #[cfg_attr(not(verus_only), allow(unused_imports))] // used inside `verus!` only: a build without Verus strips the proofs that name them
 use crate::handoff_phase::WritesEnded;
@@ -442,34 +442,48 @@ pub fn superseded(head: Head, inc: Option<u128>, local: Local, me: Option<u128>,
 }
 
 /// Whether an open that read NO head may make one. `served`: this directory records that it has served an export of the name (`{name}.pool`,
-/// written before the export is served and removed with its files). `explicit_create`: the caller asked for a new volume (`intent=create`), not a
-/// boot, a retry or an attach. `owed`: the blocks recovery would count as unpublished in the directory, `None` when it cannot read them.
+/// written before the export is served and removed with its files). `recovery`: the open takes up a volume this process or an earlier one served (a
+/// boot, its retry, a detach left unfinished, a resize's reopen, a handoff). `explicit_create`: the caller asked for a new volume (`intent=create`).
+/// `owed`: the blocks recovery would count as unpublished in the directory, `None` when it cannot read them.
+///
+/// A recovery never makes a head: the volume it recovers had one, so none now is a purge (or a wrong store), and a head made from the definition it
+/// kept is a blank disk under the name, which the next create would be answered by. The directory's record is not what says this: a superseded
+/// open removes it.
 ///
 /// No head is what a wrong bucket, prefix or pool reads too, so a directory that has served is left alone, except by an explicit create over one
 /// that owes nothing: it holds no write that exists only here, and a create on any other node makes the same volume. The caller removes the
 /// leftover files before it makes the head.
-pub open spec fn may_make_head_spec(served: bool, explicit_create: bool, owed: Option<u64>) -> bool {
+pub open spec fn may_make_head_spec(served: bool, recovery: bool, explicit_create: bool, owed: Option<u64>) -> bool {
     // `mut_absent_head_makes_blank`: any open makes one. `mut_create_ignores_what_is_owed`: an explicit create does, whatever is owed.
-    !served || (explicit_create && (owed == Some(0u64) || cfg!(feature = "mut_create_ignores_what_is_owed")))
-        || cfg!(feature = "mut_absent_head_makes_blank")
+    // `mut_recovery_makes_head`: a recovery is judged by the directory's record alone.
+    ((!recovery || cfg!(feature = "mut_recovery_makes_head")) && (!served || (explicit_create && (owed == Some(0u64)
+        || cfg!(feature = "mut_create_ignores_what_is_owed"))))) || cfg!(feature = "mut_absent_head_makes_blank")
 }
 
-pub fn may_make_head(served: bool, explicit_create: bool, owed: Option<u64>) -> (b: bool)
+pub fn may_make_head(served: bool, recovery: bool, explicit_create: bool, owed: Option<u64>) -> (b: bool)
     ensures
-        b == may_make_head_spec(served, explicit_create, owed),
+        b == may_make_head_spec(served, recovery, explicit_create, owed),
 {
     let nothing_owed = match owed {
         Some(n) => n == 0,
         None => false,
     };
-    !served || (explicit_create && (nothing_owed || cfg!(feature = "mut_create_ignores_what_is_owed"))) || cfg!(feature = "mut_absent_head_makes_blank")
+    ((!recovery || cfg!(feature = "mut_recovery_makes_head")) && (!served || (explicit_create && (nothing_owed
+        || cfg!(feature = "mut_create_ignores_what_is_owed"))))) || cfg!(feature = "mut_absent_head_makes_blank")
 }
 
 /// Safety: no head is made over a directory that has served by anything but an explicit create, and by no open at all while the directory owes a
 /// block or cannot be read.
-pub proof fn thm_no_head_is_made_over_a_directory_that_owes(explicit_create: bool, owed: Option<u64>)
+pub proof fn thm_no_head_is_made_over_a_directory_that_owes(recovery: bool, explicit_create: bool, owed: Option<u64>)
     ensures
-        may_make_head_spec(true, explicit_create, owed) ==> explicit_create && owed == Some(0u64),
+        may_make_head_spec(true, recovery, explicit_create, owed) ==> explicit_create && owed == Some(0u64),
+{
+}
+
+/// Safety: no recovery makes a head, whatever the directory records.
+pub proof fn thm_a_recovery_makes_no_head(served: bool, explicit_create: bool, owed: Option<u64>)
+    ensures
+        !may_make_head_spec(served, true, explicit_create, owed),
 {
 }
 
@@ -477,8 +491,66 @@ pub proof fn thm_no_head_is_made_over_a_directory_that_owes(explicit_create: boo
 /// an explicit create over one that owes nothing may, whatever the node served before.
 pub proof fn lemma_a_directory_that_owes_nothing_may_make_a_head(served: bool, explicit_create: bool, owed: Option<u64>)
     ensures
-        may_make_head_spec(false, explicit_create, owed),
-        may_make_head_spec(served, true, Some(0u64)),
+        may_make_head_spec(false, false, explicit_create, owed),
+        may_make_head_spec(served, false, true, Some(0u64)),
+{
+}
+
+/// What an explicit create does with an export of the name this node already serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnCreate {
+    /// It is the volume the head names: the create is a repeat of the one that made it, or a collision, decided on that export.
+    Answers,
+    /// It is a volume that is gone: closed without a drain or a store write, and the create goes on as on a node that never had it.
+    Close,
+    /// No head, and writes that exist only here (or a wrong store reads the same): nothing is closed and nothing is created.
+    Refuse,
+}
+
+/// `head`: the incarnation of the head at the export's pool as it is now, `None` when there is none. `resident`: the export's. `owed`: its
+/// unpublished blocks. Another incarnation's head means the export's writes can never be published (`superseded`); no head is judged as for a
+/// directory left behind ([`may_make_head`]).
+pub open spec fn resident_on_create_spec(head: Option<u128>, resident: u128, owed: u64) -> OnCreate {
+    // `mut_resident_answers_any_create`: the export answers, whatever the head says.
+    if head == Some(resident) || cfg!(feature = "mut_resident_answers_any_create") {
+        OnCreate::Answers
+    } else if head is Some || may_make_head_spec(true, false, true, Some(owed)) {
+        OnCreate::Close
+    } else {
+        OnCreate::Refuse
+    }
+}
+
+pub fn resident_on_create(head: Option<u128>, resident: u128, owed: u64) -> (r: OnCreate)
+    ensures
+        r == resident_on_create_spec(head, resident, owed),
+{
+    if cfg!(feature = "mut_resident_answers_any_create") {
+        return OnCreate::Answers;
+    }
+    match head {
+        Some(h) if h == resident => OnCreate::Answers,
+        Some(_) => OnCreate::Close,
+        None => if may_make_head(true, false, true, Some(owed)) {
+            OnCreate::Close
+        } else {
+            OnCreate::Refuse
+        },
+    }
+}
+
+/// Safety: a create is answered only by an export of the incarnation the head names.
+pub proof fn thm_only_the_heads_incarnation_answers_a_create(head: Option<u128>, resident: u128, owed: u64)
+    ensures
+        resident_on_create_spec(head, resident, owed) == OnCreate::Answers ==> head == Some(resident),
+{
+}
+
+/// Liveness (completeness): the head's own export answers, and a gone volume's export that owes nothing is closed.
+pub proof fn lemma_a_create_is_answered_or_the_gone_export_closed(resident: u128, owed: u64)
+    ensures
+        resident_on_create_spec(Some(resident), resident, owed) == OnCreate::Answers,
+        resident_on_create_spec(None, resident, 0) == OnCreate::Close,
 {
 }
 

@@ -1012,6 +1012,10 @@ mut_rollback_leaves_cache = []
 # `mut_absent_head_makes_blank`: `cache_loss::may_make_head` is always true, so a blank head is made over a directory that served.
 mut_absent_head_makes_blank = []
 mut_create_ignores_what_is_owed = []
+# `mut_recovery_makes_head`: `cache_loss::may_make_head` lets a recovery make a head where the directory records nothing.
+mut_recovery_makes_head = []
+# `mut_resident_answers_any_create`: `cache_loss::resident_on_create` answers from the resident export whatever the head says.
+mut_resident_answers_any_create = []
 # `mut_reread_not_judged`: `cache_loss::map_still_current` is always true, so a head written after the map was read is seized over.
 mut_reread_not_judged = []
 # Bug 29. `mut_drain_alone_clears_mark`: the mark's clear needs no quiesced export (a drain of a writable export clears it).
