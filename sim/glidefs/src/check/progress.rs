@@ -46,7 +46,7 @@
 //! | Excuse | Opened by | Closed by |
 //! |---|---|---|
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
-//! | a deadline, and no error | a `Narrow` link: what shares it is late, and that is all | its end plus `RECOVERY`; `Settled` |
+//! | a deadline, and no error; not an attach's, which sends next to nothing | a `Narrow` link: what shares it is late, and that is all | its end plus `RECOVERY`; `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | a power cut or a new disk on its node (a restart of the daemon keeps the latch); an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
@@ -286,6 +286,14 @@ impl Progress {
     /// Healthy, and on a link wide enough, so that a late answer has no excuse.
     fn prompt(&self, node: NodeId, from: Duration, to: Duration) -> bool {
         self.healthy(node, from, to) && clear(&self.narrow, node, from, to)
+    }
+
+    /// Whether a late answer to the call has no excuse. An attach sends next to nothing, so that others fill the link excuses it nothing.
+    fn prompt_call(&self, c: &Call, limit: Duration) -> bool {
+        match c.request {
+            Request::Attach => self.healthy(c.on.node, c.at, c.at + limit),
+            _ => self.prompt(c.on.node, c.at, c.at + limit),
+        }
     }
 
     /// Healthy enough that an error has no excuse; `syncs` says whether a failed sync could have caused it.
@@ -708,7 +716,7 @@ impl Progress {
         let what = format!("step {step}, {:?} of volume {} on node {}", c.request, c.vol, c.on.node);
         let limit = within(c.request);
         if *answer == Answer::TimedOut || at - c.at > limit {
-            if self.prompt(c.on.node, c.at, c.at + limit) {
+            if self.prompt_call(c, limit) {
                 return broken("no_answer", format!("{what}: no answer within {limit:?} on a healthy node"));
             }
             return Ok(());
@@ -884,7 +892,7 @@ impl Rule for Progress {
 
     fn end(&mut self) -> Result<(), Violation> {
         for (&(step, _), c) in &self.calls {
-            if self.prompt(c.on.node, c.at, c.at + within(c.request)) {
+            if self.prompt_call(c, within(c.request)) {
                 return broken("no_answer", format!("step {step}, {:?} of volume {} on node {}: never answered", c.request, c.vol, c.on.node));
             }
         }
@@ -1311,6 +1319,10 @@ mod tests {
             h.judge()
         };
         assert_eq!(drain(30, Answer::TimedOut), None);
+        let mut h = made();
+        h.fault(Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Narrow { kib_s: 2048 }, for_ms: 100_000 });
+        h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).wait(31).answer(0, Answer::TimedOut);
+        assert_eq!(h.judge().as_deref(), Some("no_answer"), "an attach waits for no upload");
         assert_eq!(drain(5, Answer::Refused { status: 500, code: "Cache error".into() }).as_deref(), Some("unexplained_error"));
     }
 

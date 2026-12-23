@@ -101,9 +101,11 @@ enum Shape {
     Parts,
     NarrowUpload,
     CutAfterCheckpoint,
+    AttachInUpload,
+    ManyUpload,
 }
 
-const SHAPES: [Shape; 16] = [
+const SHAPES: [Shape; 18] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -120,6 +122,8 @@ const SHAPES: [Shape; 16] = [
     Shape::Parts,
     Shape::NarrowUpload,
     Shape::CutAfterCheckpoint,
+    Shape::AttachInUpload,
+    Shape::ManyUpload,
 ];
 
 /// What one story switches on.
@@ -500,6 +504,15 @@ impl Gen {
             .collect()
     }
 
+    /// `n` writes of 3 MiB each that do not compress, one after another from the volume's start; how many pages one has.
+    fn fill(&mut self, vol: Vol, n: u32) -> u32 {
+        let pages = 24 * BLOCK_PAGES;
+        for i in 0..n {
+            self.emit(Act::Guest(vol, Io::Write { page: i * pages, pages, fua: false, fill: Fill::Noise }));
+        }
+        pages
+    }
+
     fn put(&mut self, vol: Vol, page: u32, pages: u32) -> StepId {
         self.emit(Act::Guest(vol, Io::Write { page, pages, fua: false, fill: Fill::Own }))
     }
@@ -786,14 +799,57 @@ impl Gen {
                 }
                 let what = LinkFault::Narrow { kib_s: 1_280 + self.below(1_024) };
                 self.emit(Act::Chaos(Fault::Link { node, store: Store::Both, what, for_ms: 300_000 }));
-                let pages = 24 * BLOCK_PAGES;
-                for n in 0..12 + self.below(9) {
-                    self.emit(Act::Guest(vol, Io::Write { page: n * pages, pages, fua: false, fill: Fill::Noise }));
-                }
+                let n = 12 + self.below(9);
+                let pages = self.fill(vol, n);
                 self.now += 100;
                 self.call(vol, Control::Snapshot);
                 self.after(vol);
                 self.read_back(vol, &[(0, pages)]);
+            }
+            // The background flush has a minute of upload before it on a narrow link when instd, started again, attaches the volume it already
+            // holds. An attach sends almost nothing and so waits for nothing. The first few writes are small, so that the flush they start is
+            // done soon and the next one takes all the rest.
+            Shape::AttachInUpload => {
+                if self.setup.flush_blocks.is_none() {
+                    return;
+                }
+                let what = LinkFault::Narrow { kib_s: 1_280 + self.below(512) };
+                self.emit(Act::Chaos(Fault::Link { node, store: Store::Both, what, for_ms: 300_000 }));
+                let n = 24 + self.below(9);
+                let pages = self.fill(vol, n);
+                self.now += 2_000 + self.below(8_000);
+                self.call(vol, Control::Attach { on: node });
+                self.after(vol);
+                self.read_back(vol, &[(0, pages)]);
+            }
+            // Every volume of the node uploads at once over one narrow link: each gets a part of it, and none an error.
+            Shape::ManyUpload => {
+                if self.setup.flush_blocks.is_some() {
+                    return;
+                }
+                for v in 0..self.vols.len() {
+                    if self.vols[v].home == Home::Absent {
+                        self.call(v as Vol, Control::Create { on: node });
+                    }
+                }
+                self.now += 1_500;
+                let here: Vec<Vol> = (0..self.vols.len()).filter(|&v| self.vols[v].home == Home::On(node)).map(|v| v as Vol).collect();
+                let what = LinkFault::Narrow { kib_s: 1_280 + self.below(1_024) };
+                self.emit(Act::Chaos(Fault::Link { node, store: Store::Both, what, for_ms: 300_000 }));
+                let each = 32 / here.len() as u32;
+                for &v in &here {
+                    let n = each + self.below(4);
+                    self.fill(v, n);
+                }
+                self.now += 100;
+                for &v in &here {
+                    let op = if self.chance(50) { Control::Snapshot } else { Control::Drain };
+                    self.call(v, op);
+                }
+                for &v in &here {
+                    self.after(v);
+                    self.read_back(v, &[(0, 24 * BLOCK_PAGES)]);
+                }
             }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
             // log. More blocks than one sector of the log has records for (14), and a flush among them, so that the
@@ -868,11 +924,14 @@ pub fn plan(seed: u64) -> Plan {
     g.settle_calls();
     // Picked per beat like the other shapes, these came up in one story of a hundred, too few to find the bugs they are for.
     if setup.flush_blocks.is_none() {
-        match g.below(3) {
+        match g.below(4) {
             0 => g.shape(Shape::NarrowUpload),
             1 => g.shape(Shape::CutAfterCheckpoint),
+            2 => g.shape(Shape::ManyUpload),
             _ => {}
         }
+    } else if g.below(12) == 0 {
+        g.shape(Shape::AttachInUpload);
     }
     while g.steps.len() < len {
         // Nothing is drawn for this in a story that blesses nothing.
