@@ -382,11 +382,47 @@ pub enum RouterError {
     ManifestMissing(String),
 }
 
-/// Status of an in-flight OCI bless operation.
+/// Status of an OCI bless: `state` is `pulling` or `draining` while it runs, then `complete` or `failed`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlessStatus {
     pub state: String,
     pub oci_image: String,
+    /// Why it failed. Only with `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// How many failed blesses a node remembers. The oldest is forgotten first; one forgotten is a 404, as is one from before a restart.
+const FAILED_BLESSES_KEPT: usize = 256;
+
+/// The blesses a node knows of, by `"{s3_prefix}/{name}"`. A completed one is in neither: its base is in the store.
+#[derive(Default)]
+struct Blesses {
+    running: HashMap<String, BlessStatus>,
+    /// Oldest first, at most [`FAILED_BLESSES_KEPT`], none of them running.
+    failed: std::collections::VecDeque<(String, BlessStatus)>,
+}
+
+impl Blesses {
+    /// Start one, unless it runs already: then its status. A new try forgets the last one's failure.
+    fn start(&mut self, key: &str, status: &BlessStatus) -> Option<BlessStatus> {
+        if let Some(running) = self.running.get(key) {
+            return Some(running.clone());
+        }
+        self.failed.retain(|(k, _)| k != key);
+        self.running.insert(key.to_string(), status.clone());
+        None
+    }
+
+    fn end(&mut self, key: &str, failure: Option<String>) {
+        let Some(status) = self.running.remove(key) else { return };
+        if failure.is_some() {
+            if self.failed.len() == FAILED_BLESSES_KEPT {
+                self.failed.pop_front();
+            }
+            self.failed.push_back((key.to_string(), BlessStatus { state: "failed".to_string(), error: failure, ..status }));
+        }
+    }
 }
 
 /// Status of an in-flight boot-set profile operation.
@@ -1083,12 +1119,11 @@ pub struct ExportRouter {
     /// The per-node cache of base manifests and boot-sets, revalidated by the read that uses it (DESIGN-v5.2 T5; `block::base_cache`).
     base_cache: Arc<crate::block::base_cache::BaseCache>,
 
-    /// In-flight OCI bless tasks: "{s3_prefix}/{name}" → status.
-    /// Entries exist only while in-flight. Removed on completion or failure.
-    bless_tasks: RwLock<HashMap<String, BlessStatus>>,
+    /// The OCI blesses that run on this node, and the last ones that failed.
+    blesses: parking_lot::Mutex<Blesses>,
 
     /// In-flight boot-set profile tasks: "{s3_prefix}/{name}" → status.
-    /// Same lifecycle as `bless_tasks`: entries exist only while in-flight;
+    /// Entries exist only while in-flight;
     /// completion is observable via the `.boot-set.meta` sidecar in S3.
     profile_tasks: RwLock<HashMap<String, ProfileStatus>>,
 
@@ -1579,7 +1614,7 @@ impl ExportRouter {
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             ublk_settled: Arc::new(tokio::sync::Notify::new()),
             base_cache,
-            bless_tasks: RwLock::new(HashMap::new()),
+            blesses: parking_lot::Mutex::default(),
             profile_tasks: RwLock::new(HashMap::new()),
             profile_config: config.profile,
             #[cfg(test)]
@@ -4793,9 +4828,17 @@ impl ExportRouter {
             .map_err(RouterError::ContentStore)
     }
 
-    /// Get the status of an in-flight bless task.
-    pub async fn get_bless_status(&self, key: &str) -> Option<BlessStatus> {
-        self.bless_tasks.read().await.get(key).cloned()
+    /// The status of a bless of `bases/{name}`: running here, complete (the base is in the store, whoever put it there), or failed here.
+    /// `None`: this node knows of none.
+    pub async fn bless_status(&self, s3_prefix: &str, name: &str) -> Result<Option<BlessStatus>, RouterError> {
+        let key = format!("{s3_prefix}/{name}");
+        if let Some(running) = self.blesses.lock().running.get(&key) {
+            return Ok(Some(running.clone()));
+        }
+        if self.head_manifest(s3_prefix, &format!("bases/{name}")).await? {
+            return Ok(Some(BlessStatus { state: "complete".to_string(), oci_image: String::new(), error: None }));
+        }
+        Ok(self.blesses.lock().failed.iter().find(|(k, _)| *k == key).map(|(_, status)| status.clone()))
     }
 
     /// Get the status of an in-flight profile task.
@@ -5029,7 +5072,7 @@ impl ExportRouter {
     /// Returns immediately with the current status:
     /// - If the manifest already exists in S3, returns `{ state: "complete" }`.
     /// - If a bless is already in-flight for this key, returns the current status.
-    /// - Otherwise, spawns a background task and returns `{ state: "pulling" }`.
+    /// - Otherwise, also after a failure, spawns a background task and returns `{ state: "pulling" }`.
     ///
     /// The spawned task adapts the CLI bless flow (`cli/bless.rs:run_bless_oci`)
     /// to reuse the running router's shared S3/cache infrastructure.
@@ -5045,11 +5088,8 @@ impl ExportRouter {
         let key = format!("{s3_prefix}/{name}");
 
         // Check if already in-flight.
-        {
-            let tasks = self.bless_tasks.read().await;
-            if let Some(status) = tasks.get(&key) {
-                return Ok(status.clone());
-            }
+        if let Some(status) = self.blesses.lock().running.get(&key) {
+            return Ok(status.clone());
         }
 
         // Check if manifest already exists in S3.
@@ -5058,72 +5098,41 @@ impl ExportRouter {
             return Ok(BlessStatus {
                 state: "complete".to_string(),
                 oci_image: oci_image.to_string(),
+                error: None,
             });
         }
 
-        // Double-check under write lock and insert.
-        let status = BlessStatus {
-            state: "pulling".to_string(),
-            oci_image: oci_image.to_string(),
-        };
-        {
-            let mut tasks = self.bless_tasks.write().await;
-            if let Some(existing) = tasks.get(&key) {
-                return Ok(existing.clone());
-            }
-            tasks.insert(key.clone(), status.clone());
+        let status = BlessStatus { state: "pulling".to_string(), oci_image: oci_image.to_string(), error: None };
+        if let Some(running) = self.blesses.lock().start(&key, &status) {
+            return Ok(running);
         }
 
-        // Spawn the background ingest task. Supervised + RAII guard:
-        // a panic in `run_bless_oci_task` previously left the
-        // `bless_tasks` map entry orphaned forever (the cleanup at the
-        // end of the closure never ran). The guard removes the entry
-        // on Drop so cleanup fires on happy path, error, AND panic.
+        /// Ends the bless however its task ends. A task that panics or is dropped never says how it went: that is a failure.
+        struct BlessGuard {
+            router: Arc<ExportRouter>,
+            key: String,
+            failure: Option<String>,
+        }
+        impl Drop for BlessGuard {
+            fn drop(&mut self) {
+                if self.failure.is_some() {
+                    self.router.fail_bless();
+                }
+                self.router.blesses.lock().end(&self.key, self.failure.take());
+            }
+        }
+        let mut guard = BlessGuard { router: Arc::clone(self), key, failure: Some("the bless task ended without a result".to_string()) };
+
         let router = Arc::clone(self);
         let s3_prefix = s3_prefix.to_string();
-        let name_owned = name.to_string();
-        let oci_image_owned = oci_image.to_string();
-        let cleanup_key = key.clone();
+        let name = name.to_string();
+        let oci_image = oci_image.to_string();
         let _handle = spawn_supervised("bless-bg", async move {
-            // Guard: removes the bless_tasks entry on any exit (return,
-            // error, panic). spawn_supervised's catch_unwind drops this
-            // future on unwind; the guard's Drop runs before the catcher
-            // observes the panic, so the map is always cleaned up.
-            struct BlessGuard {
-                router: Arc<ExportRouter>,
-                key: String,
+            let done = router.run_bless_oci_task(&s3_prefix, &name, &oci_image, credentials, insecure).await;
+            if let Err(e) = &done {
+                error!(s3_prefix = %s3_prefix, name = %name, oci_image = %oci_image, error = %e, "bless OCI task failed");
             }
-            impl Drop for BlessGuard {
-                fn drop(&mut self) {
-                    // Use try_write/blocking removal: Drop is sync. If the
-                    // lock is contended at panic time we tolerate skipping
-                    // the cleanup (logged below) rather than blocking the
-                    // unwind. In practice bless_tasks contention is rare
-                    // and the next bless attempt with the same key will
-                    // observe the stale entry and either retry or surface
-                    // it as "already in progress".
-                    let router = Arc::clone(&self.router);
-                    let key = std::mem::take(&mut self.key);
-                    tokio::spawn(async move {
-                        router.bless_tasks.write().await.remove(&key);
-                    });
-                }
-            }
-            let _guard = BlessGuard { router: Arc::clone(&router), key: cleanup_key };
-
-            if let Err(e) = router
-                .run_bless_oci_task(&s3_prefix, &name_owned, &oci_image_owned, credentials, insecure)
-                .await
-            {
-                error!(
-                    s3_prefix = %s3_prefix,
-                    name = %name_owned,
-                    oci_image = %oci_image_owned,
-                    error = %e,
-                    "bless OCI task failed"
-                );
-                router.fail_bless();
-            }
+            guard.failure = done.err().map(|e| e.to_string());
         });
 
         Ok(status)
@@ -5307,12 +5316,8 @@ impl ExportRouter {
         .map_err(|e| RouterError::OciPull(format!("pull failed: {e}")))?;
 
         // --- Update status to draining ---
-        {
-            let key = format!("{s3_prefix}/{name}");
-            let mut tasks = self.bless_tasks.write().await;
-            if let Some(status) = tasks.get_mut(&key) {
-                status.state = "draining".to_string();
-            }
+        if let Some(status) = self.blesses.lock().running.get_mut(&format!("{s3_prefix}/{name}")) {
+            status.state = "draining".to_string();
         }
 
         // --- Drain to S3 ---
@@ -7317,7 +7322,7 @@ impl ExportRouter {
         self.pressure_flush_timeouts.load(Ordering::Relaxed)
     }
 
-    /// A background bless failed: counted, and the client sees the bless start again on its next poll.
+    /// A background bless failed: counted, and the client reads `failed` and why on its next poll ([`Self::bless_status`]).
     fn fail_bless(&self) {
         self.bless_failures.fetch_add(1, Ordering::Relaxed);
     }
@@ -8546,6 +8551,24 @@ mod tests {
         let r = router.run_bless_oci_task("pfx", "img", "127.0.0.1:1/never/there:tag", oci_registry::Credentials::Anonymous, true).await;
         assert!(r.is_err(), "the registry is unreachable");
         assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest was left in the pool");
+    }
+
+    /// What the node remembers of failed blesses is bounded, holds each name once, and a new try forgets the old failure.
+    #[test]
+    fn failed_blesses_are_remembered_up_to_a_bound() {
+        let status = BlessStatus { state: "pulling".to_string(), oci_image: "i".to_string(), error: None };
+        let mut b = Blesses::default();
+        for i in 0..FAILED_BLESSES_KEPT + 10 {
+            assert!(b.start(&format!("p/{i}"), &status).is_none());
+            b.end(&format!("p/{i}"), Some("no".to_string()));
+        }
+        assert_eq!((b.running.len(), b.failed.len()), (0, FAILED_BLESSES_KEPT));
+        assert_eq!(b.failed.front().unwrap().0, "p/10", "the oldest go first");
+        assert!(b.start("p/20", &status).is_none());
+        assert!(b.start("p/20", &status).is_some(), "it runs already");
+        assert!(b.failed.iter().all(|(k, _)| k != "p/20"));
+        b.end("p/20", None);
+        assert!(b.running.is_empty() && b.failed.iter().all(|(k, _)| k != "p/20"), "a completed bless is in the store, not here");
     }
 
     /// OCI-8 (`mut_oci8_today`): the HTTP bless checks the name is free when the request arrives and publishes minutes later. A base another

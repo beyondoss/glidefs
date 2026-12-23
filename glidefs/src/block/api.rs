@@ -1867,23 +1867,10 @@ where
                 return Ok(error_response(StatusCode::BAD_REQUEST, "Invalid path"));
             }
 
-            let key = format!("{s3_prefix}/{name}");
-            if let Some(status) = router.get_bless_status(&key).await {
-                json_response(StatusCode::OK, &status)
-            } else {
-                // No in-flight task — check S3 for completed manifest.
-                let manifest_name = format!("bases/{}", name);
-                match router.head_manifest(s3_prefix, &manifest_name).await {
-                    Ok(true) => json_response(
-                        StatusCode::OK,
-                        &crate::block::router::BlessStatus {
-                            state: "complete".to_string(),
-                            oci_image: String::new(),
-                        },
-                    ),
-                    Ok(false) => empty_response(StatusCode::NOT_FOUND),
-                    Err(e) => refusal(name, e),
-                }
+            match router.bless_status(s3_prefix, name).await {
+                Ok(Some(status)) => json_response(StatusCode::OK, &status),
+                Ok(None) => empty_response(StatusCode::NOT_FOUND),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -6436,6 +6423,37 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}");
         }
         drop((pending, hold));
+    }
+
+    /// A bless that failed in the background answers `failed` and why, not the 404 of a base nobody asked for; asking again starts it again.
+    #[tokio::test]
+    async fn a_failed_bless_says_so_until_it_is_asked_for_again() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let uri = "/api/bless/pfx/img";
+        assert_eq!(request(&router, Method::GET, uri, None).await.status(), StatusCode::NOT_FOUND, "nobody asked for it");
+        for _ in 0..2 {
+            let resp = request(&router, Method::POST, uri, Some(r#"{"oci_image": "127.0.0.1:1/never/there:tag", "insecure": true}"#)).await;
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+            let status = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let resp = request(&router, Method::GET, uri, None).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if status["state"] != "pulling" {
+                        return status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the bless ends");
+            assert_eq!(status["state"], "failed");
+            assert_eq!(status["oci_image"], "127.0.0.1:1/never/there:tag");
+            assert!(status["error"].as_str().unwrap().contains("OCI pull error"), "{status}");
+        }
+        assert_eq!(router.bless_failures(), 2);
     }
 
     /// An attach dropped on a thread with no runtime (reached only while a runtime is torn down) unwinds synchronously on a private runtime,
