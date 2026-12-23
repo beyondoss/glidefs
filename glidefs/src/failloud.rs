@@ -39,9 +39,11 @@ pub enum Leak {
     /// An attach was refused because the head holds a writer mark this cache directory does not own: acknowledged writes of that writer may be unpublished
     /// (`cache_loss::attach_verdict`). Nothing is opened; the operator accepts the loss with a rollback.
     CacheLost,
+    /// A handoff successor could not tell which volumes the node owes beyond the snapshot (a device map or the cache directory did not read).
+    DiscoveryFailed,
 }
 
-const KINDS: [(Leak, &str); 10] = [
+const KINDS: [(Leak, &str); 11] = [
     (Leak::ScratchManifest, "scratch_manifest"),
     (Leak::PendingMarker, "pending_marker"),
     (Leak::OciMarker, "oci_marker"),
@@ -52,6 +54,7 @@ const KINDS: [(Leak, &str); 10] = [
     (Leak::HeadCommitLost, "head_commit_lost"),
     (Leak::BlessExpired, "bless_expired"),
     (Leak::CacheLost, "cache_lost"),
+    (Leak::DiscoveryFailed, "discovery_failed"),
 ];
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
