@@ -161,7 +161,7 @@ async fn created(r: &HeadRegister, name: &str, tok: u128) -> HeadHandle {
 }
 
 fn commit(m: &str, held: u128) -> Commit {
-    Commit { manifest: b(m), held, cut: false, keys: vec![] }
+    Commit { manifest: b(m), held, cut: false, keys: vec![], ahead_of_disk: false }
 }
 
 /// The head's key is `key_grammar`'s `P/h/{h}/{vol}` (s1): it parses back as a head of that volume, and is the key this store always used.
@@ -305,7 +305,7 @@ async fn a_cut_commit_is_never_elided() {
     let h = created(&r, "vol", 10).await;
     h.commit(commit("m1", 10)).await.unwrap();
     let w = *m.writes.lock().unwrap();
-    let c = h.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
+    let c = h.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![], ahead_of_disk: false }).await.unwrap();
     assert_eq!(*m.writes.lock().unwrap(), w + 1, "a cut commits");
     assert_eq!(c.published, 2);
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().cut_hw, 2, "its own slot is its cut high-water");
@@ -522,7 +522,7 @@ async fn a_pack_named_under_an_older_token_is_slot_lost_not_a_refusal_for_good()
     let h = created(&r, "vol", 10).await;
     let (head, _) = h.current().await;
     let keys = vec![PackKey { vol: head.vol, inc: head.inc, tok: 9, seq: 1 }];
-    let Err(Error::SlotLost(read)) = h.commit(Commit { manifest: b("m1"), held: 10, cut: false, keys }).await else { panic!("slot lost") };
+    let Err(Error::SlotLost(read)) = h.commit(Commit { manifest: b("m1"), held: 10, cut: false, keys, ahead_of_disk: false }).await else { panic!("slot lost") };
     assert_eq!(read.body.manifest, b("m0"), "rebuild from the head as it stands");
     h.commit(commit("m1", 10)).await.unwrap();
 }
@@ -671,7 +671,7 @@ async fn a_clean_head_deletes_on_its_read_and_a_cut_one_does_not() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    a.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
+    a.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![], ahead_of_disk: false }).await.unwrap();
     assert!(matches!(r.delete_clean("vol", inc, 10).await, Err(Error::Refused(Refusal::NotClean))));
     let c = created(&r, "other", 10).await;
     let inc = c.current().await.0.inc;
@@ -972,7 +972,7 @@ mod spill {
         let h = make(&r, "vol", 10, small.clone()).await;
         assert!(m_keys(&spy).is_empty(), "8 KB is inline: no m/");
         let big = manifest(20_000, 2);
-        let c = h.commit(Commit { manifest: big.clone(), held: 10, cut: false, keys: vec![] }).await.unwrap();
+        let c = h.commit(Commit { manifest: big.clone(), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
         let ms = m_keys(&spy);
         assert_eq!(ms.len(), 1, "one m/ PUT for the commit over 8 KB");
         let (head, body) = h.current().await;
@@ -991,7 +991,7 @@ mod spill {
         assert_eq!(w.current().await.1.manifest, big);
         assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, big, "a seize does not move the m/ the head names");
         // And back under 8 KB: inline again.
-        w.commit(Commit { manifest: small.clone(), held: 11, cut: false, keys: vec![] }).await.unwrap();
+        w.commit(Commit { manifest: small.clone(), held: 11, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
         assert_eq!(m_keys(&spy).len(), 1, "no m/ for the small commit");
         assert!(matches!(r.read_raw("vol").await.unwrap().unwrap().head().manifest, Manifest::Inline(_)));
         assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, small);
@@ -1019,7 +1019,7 @@ mod spill {
         let h = make(&r, "vol", 10, manifest(10, 1)).await;
         let before = r.read_raw("vol").await.unwrap().unwrap();
         *spy.fail_put.lock().unwrap() = true;
-        assert!(h.commit(Commit { manifest: manifest(9000, 2), held: 10, cut: false, keys: vec![] }).await.is_err());
+        assert!(h.commit(Commit { manifest: manifest(9000, 2), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.is_err());
         let after = r.read_raw("vol").await.unwrap().unwrap();
         assert_eq!((after.head().ver, after.etag), (before.head().ver, before.etag), "the head did not move");
     }
@@ -1031,8 +1031,8 @@ mod spill {
         let (r, spy) = ddb();
         let a = make(&r, "vol", 10, manifest(10, 1)).await;
         let b2 = r.attach("vol", 10).await.unwrap();
-        b2.commit(Commit { manifest: manifest(9000, 5), held: 10, cut: false, keys: vec![] }).await.unwrap();
-        let e = a.commit(Commit { manifest: manifest(9000, 6), held: 10, cut: false, keys: vec![] }).await.err().expect("the first foreign commit on a's version is a lost slot");
+        b2.commit(Commit { manifest: manifest(9000, 5), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
+        let e = a.commit(Commit { manifest: manifest(9000, 6), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.err().expect("the first foreign commit on a's version is a lost slot");
         assert!(matches!(e, Error::SlotLost(_)), "{e:?}");
         let orphan = m_keys(&spy);
         assert_eq!(orphan.len(), 2, "both PUT their m/");
@@ -1067,7 +1067,7 @@ mod spill {
         let step = {
             let (h, spy) = (h.clone(), spy.clone());
             async move {
-                h.commit(Commit { manifest: manifest(9000, 2), held: 10, cut: false, keys: vec![] }).await.unwrap();
+                h.commit(Commit { manifest: manifest(9000, 2), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
                 spy.inner.delete(&object_store::path::Path::from(old)).await.unwrap();
             }
         };
@@ -1089,7 +1089,7 @@ mod spill {
                 Box::pin(async move {
                     let old = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
                     let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    h.commit(Commit { manifest: manifest(9000, k), held: 10, cut: false, keys: vec![] }).await.unwrap();
+                    h.commit(Commit { manifest: manifest(9000, k), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
                     spy.inner.delete(&object_store::path::Path::from(old)).await.unwrap();
                 })
             })
@@ -1135,7 +1135,7 @@ mod spill {
     async fn s3_never_spills_and_a_register_without_a_data_store_refuses_a_spill() {
         let (s3, _) = reg();
         let h = created(&s3, "big", 10).await;
-        h.commit(Commit { manifest: manifest(100_000, 1), held: 10, cut: false, keys: vec![] }).await.unwrap();
+        h.commit(Commit { manifest: manifest(100_000, 1), held: 10, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
         assert!(matches!(s3.read_raw("big").await.unwrap().unwrap().head().manifest, Manifest::Inline(_)));
         let bare = HeadRegister::new(Arc::new(MemMetaStore::default()));
         let e = bare.create_unheld("v", 10, Life::Live, b("d"), manifest(9000, 1)).await.err().expect("refused");

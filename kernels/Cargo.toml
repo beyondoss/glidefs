@@ -995,6 +995,14 @@ mut_seize_admits_lower = []
 mut_seize_unconditioned = []
 # Bug 22 (writer mark). `mut_cache_loss_today`: the open path reads no mark (a fresh cache over an undrained head proceeds, as on main).
 mut_cache_loss_today = []
+# A publish of bytes a failed local sync may lose. `mut_publish_ahead_unmarked`: the commit keeps the plain mark (origin/main: the next boot replays the
+# older files over the store). `mut_behind_files_replayed`: the open replays them all the same. `mut_renewed_dir_stays_behind`: the attach after the
+# discard keeps the behind mark, so the next power loss discards FLUSHed writes.
+mut_publish_ahead_unmarked = []
+mut_behind_files_replayed = []
+mut_renewed_dir_stays_behind = []
+# `mut_ahead_publishes_past_skips`: a pass whose files are behind publishes around a block it skipped.
+mut_ahead_publishes_past_skips = []
 # `mut_attach_keeps_superseded_cache`: `cache_loss::superseded` is never true, so a cache another node's attach superseded goes on serving.
 mut_attach_keeps_superseded_cache = []
 # `mut_rollback_leaves_cache`: `cache_loss::superseded` reads no token, so the node a rollback rolled back serves its old cache again.
