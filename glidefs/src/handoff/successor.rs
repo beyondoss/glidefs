@@ -21,12 +21,11 @@ use std::sync::Arc;
 use tokio::net::UnixDatagram;
 
 use crate::handoff::HandoffCoordinator;
+use crate::handoff::fdpass;
 use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, SuccessorTakeoverCtx};
-
-const RECV_BUF_BYTES: usize = 64 * 1024;
 
 /// Outcome of the takeover. The successor continues SERVING after this
 /// returns Ok — the calling context is responsible for entering the
@@ -76,27 +75,31 @@ pub async fn run_successor(
     };
     send_one(&sock, &hello).await.context("send HELLO")?;
 
-    // Receive HELLO_ACK with optional ancillary listener fds.
-    let (ack_msg, ack_fds) = tokio::time::timeout(timeouts.ready_wait, recv_one_with_fds(&sock))
+    // Receive HELLO_ACK with optional ancillary listener fds, then the export list it announces.
+    let (ack_msg, ack_fds) = tokio::time::timeout(timeouts.ready_wait, fdpass::recv_msg(&sock))
         .await
         .map_err(|_| anyhow!("timeout waiting for HELLO_ACK"))?
         .context("recv HELLO_ACK")?;
 
-    let (negotiated_strategy_name, exports, predecessor_pid, listener_kinds) = match ack_msg {
-        HandoffMessage::HelloAck { strategy, exports, predecessor_pid, capabilities, protocol_version, listener_kinds } => {
+    let (negotiated_strategy_name, export_count, predecessor_pid, listener_kinds) = match ack_msg {
+        HandoffMessage::HelloAck { strategy, export_count, predecessor_pid, capabilities, protocol_version, listener_kinds } => {
             if protocol_version != PROTOCOL_VERSION {
                 return Err(anyhow!(
                     "protocol version mismatch: ours={PROTOCOL_VERSION} theirs={protocol_version}"
                 ));
             }
             tracing::info!(?capabilities, "handoff: negotiated capabilities");
-            (strategy, exports, predecessor_pid, listener_kinds)
+            (strategy, export_count, predecessor_pid, listener_kinds)
         }
         HandoffMessage::Abort(r) => {
             return Err(anyhow!("predecessor aborted: {r:?}"));
         }
         other => return Err(anyhow!("expected HELLO_ACK, got {other:?}")),
     };
+    let exports = tokio::time::timeout(timeouts.ready_wait, fdpass::recv_exports(&sock, export_count))
+        .await
+        .map_err(|_| anyhow!("timeout waiting for the export list"))?
+        .context("recv the export list")?;
 
     let inherited_fds = if !listener_kinds.is_empty() {
         if listener_kinds.len() != ack_fds.len() {
@@ -300,32 +303,12 @@ fn connect_seqpacket(path: &Path) -> std::io::Result<UnixDatagram> {
     UnixDatagram::from_std(std_sock)
 }
 
-/// Like `recv_one` but also collects any `SCM_RIGHTS` fds carried as
-/// ancillary data. Used for `HelloAck` so the successor can pick up
-/// the predecessor's listener fds.
-async fn recv_one_with_fds(
-    sock: &UnixDatagram,
-) -> std::io::Result<(HandoffMessage, Vec<std::os::fd::OwnedFd>)> {
-    sock.readable().await?;
-    let mut buf = vec![0u8; RECV_BUF_BYTES];
-    let (n, fds) = crate::handoff::fdpass::recvmsg_with_fds(sock, &mut buf)?;
-    let msg = bincode::deserialize(&buf[..n])
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok((msg, fds))
-}
-
 async fn recv_one(sock: &UnixDatagram) -> std::io::Result<HandoffMessage> {
-    let mut buf = vec![0u8; RECV_BUF_BYTES];
-    let n = sock.recv(&mut buf).await?;
-    bincode::deserialize(&buf[..n])
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    Ok(fdpass::recv_msg(sock).await?.0)
 }
 
 async fn send_one(sock: &UnixDatagram, msg: &HandoffMessage) -> std::io::Result<()> {
-    let bytes = bincode::serialize(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    sock.send(&bytes).await?;
-    Ok(())
+    fdpass::send_msg(sock, msg, &[]).await
 }
 
 /// Sniff `--handoff-from <path>` from argv without invoking clap. Returns
