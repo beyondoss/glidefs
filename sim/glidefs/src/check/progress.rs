@@ -295,22 +295,26 @@ impl Progress {
             Fault::Handoff { node } => {
                 // The other process's look at the `.boot` record may fail to read it, and a record it cannot read latches the cache.
                 if !clear(&self.unreadable, node, at, at) {
-                    let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| (node, vol));
-                    self.latched.extend(open.collect::<Vec<_>>());
+                    self.latch_all(node);
                 }
                 (node, RECOVERY)
             }
             Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => {
-                let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| vol);
-                let opening = self.calls.values().filter(|c| c.on.node == node && attaches(c.request)).map(|c| c.vol);
-                self.latched.extend(open.chain(opening).map(|vol| (node, vol)));
+                self.latch_all(node);
                 return self.failing.entry(node).or_default().push((at, Duration::MAX));
             }
             Fault::FailReads { node, .. } => return self.unreadable.entry(node).or_default().push((at, at + READS_FAIL + RECOVERY)),
             Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } | Fault::FlipBits { .. } => return,
         };
         self.sick.entry(node).or_default().push((at, at + lasts));
+    }
+
+    /// Every cache on `node` may be latched: those open there, and those a call is opening.
+    fn latch_all(&mut self, node: NodeId) {
+        let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| vol);
+        let opening = self.calls.values().filter(|c| c.on.node == node && attaches(c.request)).map(|c| c.vol);
+        self.latched.extend(open.chain(opening).map(|vol| (node, vol)));
     }
 
     /// A flipped bit in a file of `vol`, or in one of the node's own, which every volume sent there depends on. `small`: a file GlideFS checks
@@ -1607,6 +1611,10 @@ mod tests {
         };
         assert_eq!(flush(true), None);
         assert_eq!(flush(false).as_deref(), Some("unexplained_error"), "a handoff alone latches nothing");
+        let mut h = H::default();
+        h.fault(Fault::FailReads { node: 0, n: 3 }).call(N0, 0, Control::Create { on: 0 }, Request::Create, 1).fault(Fault::Handoff { node: 0 });
+        h.ok().wait(3600).push(What::Settled).io(N0, W, Answer::Ok).io(N0, R, Answer::Pages(vec![])).io(N0, Io::Flush, Answer::IoError("IoError".into()));
+        assert_eq!(h.judge(), None, "a volume being created is open to it too");
     }
 
     #[test]
