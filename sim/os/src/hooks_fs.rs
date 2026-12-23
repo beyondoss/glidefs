@@ -618,15 +618,6 @@ unsafe fn bytes<'a>(at: *const c_void, len: size_t) -> &'a [u8] {
     if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(at.cast(), len) } }
 }
 
-/// A disk the story did not fill has room. If the machine under it has none, the run would tell the machine's story, so it ends.
-fn real_space(r: i64) -> i64 {
-    if r == i64::from(-libc::ENOSPC) {
-        raw::complain("simos: the machine's own filesystem is full\n");
-        std::process::abort()
-    }
-    r
-}
-
 /// A write of `parts`, at `off` or at the descriptor's position.
 fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce() -> i64) -> Option<i64> {
     on_fd(fd, |c, at| {
@@ -644,7 +635,7 @@ fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce()
                 return i64::from(-libc::ENOSPC);
             }
         }
-        let n = real_space(call());
+        let n = call();
         if n > 0 {
             let start = match off {
                 _ if append => real_fstat(fd).st_size as u64 - n as u64,
@@ -779,7 +770,7 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
         if !punch && state().is_full(at.disk) && allocates(fd, from, to) {
             return i64::from(-libc::ENOSPC);
         }
-        let r = real_space(call());
+        let r = call();
         if r == 0 {
             let grow = mode & libc::FALLOC_FL_KEEP_SIZE == 0;
             if punch || zero {
