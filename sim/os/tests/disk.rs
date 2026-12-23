@@ -33,6 +33,7 @@ const STORIES: &[(&str, Story)] = &[
     ("rot_spares_the_page_cache", rot_spares_the_page_cache),
     ("names_and_links", names_and_links),
     ("locks", locks),
+    ("a_lock_of_no_disk_waits", a_lock_of_no_disk_waits),
     ("kill_between_writes", kill_between_writes),
     ("random_operations", random_operations),
     ("production_wal", production_wal),
@@ -535,6 +536,20 @@ fn locks() -> String {
     assert!(would_block(d.try_lock()), "another process holds it");
     simos::kill(Proc(1));
     d.try_lock().expect("a dead process holds nothing");
+    String::new()
+}
+
+/// The holder runs on while another waits: a wait in the kernel would end the run.
+fn a_lock_of_no_disk_waits() -> String {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("lock");
+    let held = create(&path);
+    held.lock().expect("free");
+    let waiter = std::thread::spawn(move || create(&path).lock().expect("freed"));
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(!waiter.is_finished(), "it waits");
+    held.unlock().expect("unlocks");
+    waiter.join().expect("it got the lock");
     String::new()
 }
 

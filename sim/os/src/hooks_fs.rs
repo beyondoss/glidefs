@@ -508,10 +508,28 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: i64) -> c_int {
     errno_result(r) as c_int
 }
 
+/// A blocking lock of a file of no disk, as of a shared directory: the kernel keeps it, but a wait in the kernel would keep the holder from
+/// ever running to release it. `None` for a lock that does not wait.
+fn waiting_flock(c: &mut Ctx, fd: c_int, op: c_int) -> Option<i64> {
+    if !matches!(op, libc::LOCK_SH | libc::LOCK_EX) {
+        return None;
+    }
+    loop {
+        let r = sys(libc::SYS_flock, [i64::from(fd), i64::from(op | libc::LOCK_NB), 0, 0, 0, 0]);
+        if r != i64::from(-libc::EWOULDBLOCK) {
+            return Some(r);
+        }
+        let again = c.now() + 1_000_000;
+        c.block(Wait::Sleep, Some(again));
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
     let r = enter(|c| {
-        tracked(fd)?;
+        if tracked(fd).is_none() {
+            return waiting_flock(c, fd, op);
+        }
         c.preempt(Event::Lock, op as u64);
         let proc = c.proc();
         let lock = match op & !libc::LOCK_NB {
