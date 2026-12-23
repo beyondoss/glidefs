@@ -186,7 +186,7 @@ fn a_reissued_write_is_not_a_survivor_of_the_disk() {
         h
     };
     legal(&after(true));
-    broken(&after(false), "data", "unsettled");
+    broken(&after(false), "data", "stale_read");
 }
 
 #[test]
