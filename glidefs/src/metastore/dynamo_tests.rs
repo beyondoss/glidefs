@@ -116,3 +116,47 @@ async fn an_unanswered_dynamodb_head_request_is_ambiguous_at_ten_seconds() {
     assert!(matches!(get, Err(Failure::Ambiguous(_))), "get: {get:?}");
     assert!(matches!(list, Err(Failure::Ambiguous(_))), "list: {list:?}");
 }
+
+/// `MemDdb` whose first DescribeTable never answers.
+struct FirstDescribeHangs {
+    db: MemDdb,
+    asked: tokio::sync::Notify,
+    hung: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl DdbApi for FirstDescribeHangs {
+    async fn call(&self, target: &str, body: serde_json::Value) -> Result<(u16, serde_json::Value), String> {
+        if target == "DescribeTable" && !self.hung.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.asked.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.db.call(target, body).await
+    }
+}
+
+/// A caller that hangs up while the table is being checked for its grant takes nothing with it: one already waiting for that check is granted, and
+/// so is one that asks later. (The server drops the request of a closed connection where it stands; every attach, wake and drain of the node asks here.)
+#[tokio::test]
+async fn a_grant_dropped_in_its_check_leaves_the_next_ones_to_theirs() {
+    let db = MemDdb::clean(4);
+    // The table id of a store that has not been paired, so the check matches without the S3 sentinel.
+    db.restore_same_name("00000000-0000-0000-0000-000000000000");
+    let api = Arc::new(FirstDescribeHangs { db, asked: Default::default(), hung: Default::default() });
+    let st = Arc::new(DdbMetaStore::with_api(api.clone(), "t", "pool", Arc::new(NoS3)));
+    let grant = |st: &Arc<DdbMetaStore>| {
+        let st = Arc::clone(st);
+        tokio::spawn(async move { st.before_grant().await })
+    };
+    let first = grant(&st);
+    api.asked.notified().await;
+    let waiting = grant(&st);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "one check runs at a time");
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    for (what, g) in [("the grant that was waiting", waiting), ("a later grant", grant(&st))] {
+        let Ok(answer) = tokio::time::timeout(Duration::from_secs(5), g).await else { panic!("{what} waits for a check nobody runs") };
+        answer.unwrap().unwrap();
+    }
+}
