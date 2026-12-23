@@ -51,7 +51,7 @@ any FAIL or RECOVERY_FAIL, and fails (never skips) when `dm_log_writes` or `ublk
   FUA writes after it); `rand` also persists a random half of the rest of the flush epoch, up to the first FUA write after the point (a legal
   reordering: a write logged behind a completed FUA write may depend on it; the oracle asks no more of it, so it can only find more). The image is rebuilt from the base image
   (taken, frozen, after glidefs is up) plus the log, mounted (ext4 replays its journal), and glidefs is started on it
-  with the S3 state at `p`.
+  with the S3 state at `p`, under a new boot id (`new_boot`): a power loss is followed by a boot, and glidefs tells the two apart.
 * **Points.** All acked FLUSH and FUA marks are candidates, plus raw log entries; 30% are acked FLUSH/FUA marks,
   50% fall inside rotation windows (rotation start to `.flushing` delete: D-1's window), the rest are uniform.
   `--points` is how many; sampling, not exhaustion (a state costs about 1.3 s: restart plus a full read-back).

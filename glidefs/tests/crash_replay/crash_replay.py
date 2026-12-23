@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -147,10 +148,26 @@ def decode_block(b):
 
 # ---------------------------------------------------------------- glidefs process
 
+def new_boot(path):
+    """Write a fresh boot id to `path`. Every crash state is what a power loss left, and the machine that reads it has booted since: under the
+    recording's boot id glidefs takes the state for a restarted daemon's, whose files nothing cut, and refuses the unsynced tail a power loss tears."""
+    with open(path, "w") as f:
+        f.write(f"{uuid.uuid4()}\n")
+    return path
+
+
+def in_boot(boot, cmd):
+    """`cmd`, run with the boot id in the file `boot` (a mount namespace of its own, so nothing else on the machine sees it)."""
+    if boot is None:
+        return cmd
+    return ["unshare", "-m", "sh", "-ec", 'mount --bind "$1" /proc/sys/kernel/random/boot_id; shift; exec "$@"', "sh", boot, *cmd]
+
+
 class Glidefs:
-    def __init__(self, a, name, cache_dir, s3port, port, logfile, zc, create=False):
+    def __init__(self, a, name, cache_dir, s3port, port, logfile, zc, create=False, boot=None):
         # `create`: the recording daemon has no static export (a v5.2 create must name its holder, which only the API's PUT carries,
         # `create_export` in the API); the replays recover the export the recording created, from the cache's pool record and the head.
+        # `boot`: a file holding the boot id this daemon sees (`new_boot`), `None` the machine's own.
         self.a, self.name, self.port, self.logfile, self.create = a, name, port, logfile, create
         cfg = f"""
 [cache]
@@ -194,7 +211,7 @@ nr_queues = 1
         if zc == "off":
             env["GLIDEFS_FORCE_USER_COPY"] = "1"
         self.logf = open(logfile, "ab")
-        self.p = subprocess.Popen([a.glidefs, "run", "-c", self.cfg], env=env, stdout=self.logf, stderr=self.logf,
+        self.p = subprocess.Popen(in_boot(boot, [a.glidefs, "run", "-c", self.cfg]), env=env, stdout=self.logf, stderr=self.logf,
                                   stdin=subprocess.DEVNULL)
         self.dev = None
 
@@ -615,7 +632,7 @@ def replay(a, zc):
             res["s3_ops"] = cut
             # no leftovers of an earlier run may change what this one sees
             logp = f"{a.out}/zc-{zc}/glidefs-replay-{jobno}.log"
-            g = Glidefs(a, "crash", f"{mnt}/cache", 19600 + k, 19100 + k, logp, zc)
+            g = Glidefs(a, "crash", f"{mnt}/cache", 19600 + k, 19100 + k, logp, zc, boot=new_boot(f"{SHM}/boot_id"))
             try:
                 g.wait_ready()
             except Exception as ex_:
