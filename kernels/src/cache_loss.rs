@@ -41,9 +41,123 @@
 #[cfg_attr(not(verus_only), allow(unused_imports))] // used inside `verus!` only: a build without Verus strips the proofs that name them
 use crate::handoff_phase::WritesEnded;
 use crate::head_kernel::{self as hk, FreshEvent, Head, OwnedEvent};
+use crate::durability::Trust;
 use vstd::prelude::*;
 
 verus! {
+
+/// The id an attach mints from a random `draw`: odd and above 1, so that clearing its low bit ([`hk::behind_mark`]) is no attach id and not `0`.
+pub fn attach_id(draw: u128) -> (id: u128)
+    ensures
+        id % 2 == 1,
+        id > 1,
+{
+    assert((draw | 3u128) % 2 == 1 && (draw | 3u128) > 1) by (bit_vector);
+    draw | 3
+}
+
+/// Whether the head's mark says this directory's writer published bytes its files do not durably hold.
+pub open spec fn is_behind_spec(mark: u128, local: Local) -> bool {
+    local is Attached && mark != local->Attached_0 && mark == hk::behind_mark_spec(local->Attached_0)
+}
+
+pub fn is_behind(mark: u128, local: Local) -> (b: bool)
+    ensures
+        b == is_behind_spec(mark, local),
+{
+    matches!(local, Local::Attached(id) if mark != id && mark == hk::behind_mark(id))
+}
+
+/// The go-ahead to remove the files recovery would read, because the store has passed them: minted only by [`discard_go`] (an open over kept
+/// files) or [`ClearGo::discard_go`] (a detach about to clear the writer's mark). The one fn that removes them takes it.
+pub struct DiscardGo {
+    #[allow(dead_code)]
+    sealed: (),
+}
+
+/// Who opens a kept directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opener {
+    /// The directory's only holder.
+    Sole,
+    /// A handoff successor beside its live predecessor, which holds the files: it removes nothing.
+    Successor,
+}
+
+/// The one rule of an open over kept files, from what the store holds (`mark`, the head's: `0` with no head) and what the directory says
+/// (`local`, its attach id; `trust`, `durability::open_trust` over its boot record). A head read that fails is the open's error before this is
+/// asked: nothing is replayed over a store that cannot be read.
+///
+/// A behind mark means a commit named bytes a failed local sync left in the page cache only. While that machine runs (`PageCacheSyncFailed`, or a
+/// successor beside its predecessor) the page cache is newer than the store and is replayed. Otherwise the durable bytes are older than what was
+/// published, and replaying them would put them back over it. Nothing acknowledged is lost by removing them: every FLUSH-acknowledged write was
+/// in the publish that marked, and a cache with a failed sync acknowledges no other.
+/// `mut_behind_files_replayed` is origin/main.
+pub open spec fn discards_spec(mark: u128, local: Local, opener: Opener, trust: Trust) -> bool {
+    is_behind_spec(mark, local) && opener == Opener::Sole && trust != Trust::PageCacheSyncFailed && !cfg!(feature = "mut_behind_files_replayed")
+}
+
+pub fn discard_go(mark: u128, local: Local, opener: Opener, trust: Trust) -> (r: Option<DiscardGo>)
+    ensures
+        r is Some <==> discards_spec(mark, local, opener, trust),
+{
+    if is_behind(mark, local) && matches!(opener, Opener::Sole) && !matches!(trust, Trust::PageCacheSyncFailed) && !cfg!(feature = "mut_behind_files_replayed") {
+        Some(DiscardGo { sealed: () })
+    } else {
+        None
+    }
+}
+
+/// After a commit that named bytes the writer's files may lose, no open by that writer once the failed sync is out of the page cache replays them,
+/// however many commits follow; the same cache is still its owner (`Replay`, never `CacheLost`).
+pub proof fn thm_files_the_store_passed_are_never_replayed(pred: Head, id: u128, later_ahead: bool, trust: Trust)
+    requires
+        id % 2 == 1,
+        id > 1,
+        pred.mark == id,
+    ensures
+        ({
+            let marked = hk::commit_mark_spec(pred.mark, true);
+            let after = hk::commit_mark_spec(marked, later_ahead);
+            &&& trust != Trust::PageCacheSyncFailed ==> discards_spec(after, Local::Attached(id), Opener::Sole, trust)
+            &&& verdict_spec(after, Local::Attached(id)) == Verdict::Replay
+        }),
+{
+}
+
+/// Liveness partner (completeness): a writer whose publishes were all from durable files replays them, whatever happened to the machine; and so
+/// does every writer while its page cache holds a failed sync's bytes.
+pub proof fn thm_files_the_store_has_not_passed_are_replayed(mark: u128, local: Local, opener: Opener, trust: Trust)
+    requires
+        local == Local::Attached(mark) || opener == Opener::Successor || trust == Trust::PageCacheSyncFailed,
+    ensures
+        !discards_spec(mark, local, opener, trust),
+{
+}
+
+/// The writer attach that follows a discard takes its own mark again: the files it now writes hold nothing the store has passed. Without it a
+/// second power loss would discard FLUSH-acknowledged writes (`mut_renewed_dir_stays_behind`).
+pub proof fn thm_a_renewed_directory_owns_its_plain_mark(mark: u128, local: Local, id: u128)
+    requires
+        is_behind_spec(mark, local),
+    ensures
+        renewed_mark_spec(mark_to_set_spec(verdict_spec(mark, local), id), mark, local) == local->Attached_0,
+{
+}
+
+pub open spec fn renewed_mark_spec(go: u128, mark: u128, local: Local) -> u128 {
+    if is_behind_spec(mark, local) && !cfg!(feature = "mut_renewed_dir_stays_behind") { local->Attached_0 } else { go }
+}
+
+/// Whether a flush pass may be published. One that names bytes the local files do not hold marks them as passed, and the next open after a power
+/// loss removes them: it holds every block it claimed (none skipped for its checksum), or a skipped block's flushed bytes are in neither.
+/// `mut_ahead_publishes_past_skips` publishes the rest.
+pub fn may_publish_pass(ahead_of_disk: bool, skipped: u64) -> (r: bool)
+    ensures
+        r <==> (!ahead_of_disk || skipped == 0),
+{
+    !ahead_of_disk || skipped == 0 || cfg!(feature = "mut_ahead_publishes_past_skips")
+}
 
 /// What the cache directory holds of the attach that last wrote to it: nothing (a fresh or lost directory), or the attach id it persisted
 /// (before the attach's seize set the same id in the head).
@@ -66,7 +180,7 @@ pub enum Verdict {
 pub open spec fn verdict_spec(mark: u128, local: Local) -> Verdict {
     if mark == 0 && !(cfg!(feature = "mut_cache_loss_cleared_refuses") && local == Local::Absent) {
         Verdict::Proceed
-    } else if local == Local::Attached(mark) {
+    } else if local == Local::Attached(mark) || is_behind_spec(mark, local) {
         Verdict::Replay
     } else {
         Verdict::CacheLost
@@ -80,7 +194,7 @@ pub fn attach_verdict(mark: u128, local: Local) -> (v: Verdict)
 {
     if mark == 0 && !(cfg!(feature = "mut_cache_loss_cleared_refuses") && matches!(local, Local::Absent)) {
         Verdict::Proceed
-    } else if matches!(local, Local::Attached(id) if id == mark) {
+    } else if matches!(local, Local::Attached(id) if id == mark) || is_behind(mark, local) {
         Verdict::Replay
     } else {
         Verdict::CacheLost
@@ -240,6 +354,13 @@ pub proof fn lemma_a_head_without_our_mark_lets_the_files_go(h: Head, id: u128)
 pub struct ClearGo {
     #[allow(dead_code)] // the private field is what seals the type: only this module builds one
     sealed: (),
+}
+
+impl ClearGo {
+    /// A teardown that may clear the mark has drained: everything its files hold is in the store.
+    pub fn discard_go(&self) -> DiscardGo {
+        DiscardGo { sealed: () }
+    }
 }
 
 /// `Some` exactly when [`may_clear_mark`] allows the teardown's clear. The export is quiesced by proof: the [`WritesEnded`] of its write gate.
@@ -410,15 +531,17 @@ pub proof fn thm_a_cache_that_holds_its_own_mark_is_never_superseded(h: Head, id
 {
 }
 
-/// Safety: another node's admitted seize, carrying its own mark (or a clear head's none), supersedes this node's cache. `mark != id`: a directory's
-/// id is its own random draw.
+/// Safety: another node's admitted seize, carrying its own mark (or a clear head's none), supersedes this node's cache. A directory's id is its own
+/// random draw and every id is odd ([`attach_id`]), so another's mark is neither this id nor its behind mark.
 pub proof fn lemma_another_nodes_attach_supersedes_the_cache(pred: Head, tok: u128, holder: u128, class: hk::Class, mark: u128, id: u128, me: u128, held: u128)
     requires
         hk::step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark }) is Ok,
         holder != me,
-        id != 0,
+        id % 2 == 1,
+        id > 1,
         mark != id,
-        mark != 0 || pred.mark != id,
+        mark % 2 == 1 || mark == 0,
+        mark != 0 || (pred.mark != id && pred.mark != hk::behind_mark_spec(id)),
     ensures
         superseded_spec(hk::made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark }), Some(pred.inc), Local::Attached(id), Some(me), held),
 {
@@ -443,10 +566,11 @@ pub proof fn thm_a_rollback_supersedes_every_cache_attached_before_it(pred: Head
     hk::thm_a_rollback_clears_the_mark_and_is_counted(pred, ev);
 }
 
-/// A write that cannot hand the head back to the node `me` whose directory holds `id`: any write but a seize as `me` or one carrying `id`.
+/// A write that cannot hand the head back to the node `me` whose directory holds `id`: any write but a seize as `me` or one carrying `id` (or its
+/// behind mark).
 pub open spec fn not_taken_back(ev: TEv, me: u128, id: u128) -> bool {
     match ev {
-        TEv::Fresh(FreshEvent::Seize { holder, mark, .. }) => holder != me && mark != id,
+        TEv::Fresh(FreshEvent::Seize { holder, mark, .. }) => holder != me && mark != id && mark != hk::behind_mark_spec(id),
         _ => true,
     }
 }
@@ -455,7 +579,8 @@ pub open spec fn not_taken_back(ev: TEv, me: u128, id: u128) -> bool {
 /// does after it has closed the cache). So a drain's clear, a rollback or a resize after the other node's attach never makes the old cache good.
 pub proof fn lemma_a_superseded_cache_stays_superseded(h: Head, evs: Seq<TEv>, id: u128, me: u128, held: u128)
     requires
-        id != 0,
+        id % 2 == 1,
+        id > 1,
         superseded_spec(h, None, Local::Attached(id), Some(me), held),
         forall|j: int| 0 <= j < evs.len() ==> not_taken_back(#[trigger] evs[j], me, id),
     ensures
@@ -563,6 +688,20 @@ impl AttachGo {
     }
 }
 
+impl AttachGo {
+    /// The go-ahead of an attach whose directory was emptied of everything the store had passed, over the head's `mark`: a behind mark becomes the
+    /// directory's plain id again (`renewed_mark_spec`). Every other go-ahead is unchanged.
+    pub fn renewed(self, mark: u128, local: Local) -> (r: AttachGo)
+        ensures
+            r.mark_of() == renewed_mark_spec(self.mark_of(), mark, local),
+    {
+        match local {
+            Local::Attached(id) if is_behind(mark, local) && !cfg!(feature = "mut_renewed_dir_stays_behind") => AttachGo { mark: id },
+            _ => self,
+        }
+    }
+}
+
 /// `Some` exactly when the verdict over the OBSERVED facts lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an
 /// [`AttachGo`] in production. It takes the head's mark and what the cache directory holds, never a [`Verdict`], so a caller cannot hand in a verdict
 /// it chose: the decision ([`attach_verdict`]) is made here, over the read head and this cache's own id. A `CacheLost` verdict mints none.
@@ -596,10 +735,10 @@ pub proof fn thm_an_empty_cache_never_proceeds_over_a_mark(mark: u128, local: Lo
 {
 }
 
-/// A cache replays only the writes of its own attach: `Replay` exactly when the mark is the id the directory persisted.
+/// A cache replays only the writes of its own attach: `Replay` exactly when the mark is the id the directory persisted, or that id's behind mark.
 pub proof fn thm_a_cache_replays_only_its_own_mark(mark: u128, local: Local)
     ensures
-        verdict_spec(mark, local) == Verdict::Replay <==> (mark != 0 && local == Local::Attached(mark)),
+        verdict_spec(mark, local) == Verdict::Replay <==> (mark != 0 && (local == Local::Attached(mark) || is_behind_spec(mark, local))),
 {
 }
 

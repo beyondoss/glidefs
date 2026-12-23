@@ -174,3 +174,44 @@ fn a_create_over_a_directory_that_owes_is_refused() {
     assert!(!may_make_head(true, true, Some(1)));
     assert!(!may_make_head(true, true, None));
 }
+
+// ---- a publish of bytes the local files may lose ------------------------------------------------------------------------------------
+
+/// Red under `mut_publish_ahead_unmarked` and `mut_behind_files_replayed`.
+#[test]
+fn files_the_store_has_passed_are_discarded_once_the_page_cache_is_gone() {
+    use glidefs_kernels::cache_loss::{Opener, attach_id, discard_go};
+    use glidefs_kernels::durability::Trust;
+    let id = attach_id(0);
+    let marked = glidefs_kernels::head_kernel::behind_mark(id);
+    let local = Local::Attached(id);
+    assert!(marked != id && marked != 0);
+    assert_eq!(attach_verdict(marked, local), Verdict::Replay, "still its owner's");
+    assert_eq!(attach_verdict(marked, Local::Attached(attach_id(8))), Verdict::CacheLost);
+    assert!(discard_go(marked, local, Opener::Sole, Trust::DurableOnly).is_some());
+    assert!(discard_go(marked, local, Opener::Sole, Trust::PageCache).is_some());
+    assert!(discard_go(marked, local, Opener::Sole, Trust::PageCacheSyncFailed).is_none(), "the page cache is newer than the store");
+    assert!(discard_go(marked, local, Opener::Successor, Trust::PageCache).is_none(), "a successor removes nothing");
+    assert!(discard_go(id, local, Opener::Sole, Trust::DurableOnly).is_none());
+}
+
+/// Red under `mut_renewed_dir_stays_behind`.
+#[test]
+fn the_attach_after_a_discard_takes_the_plain_mark_again() {
+    use glidefs_kernels::cache_loss::{attach_go, attach_id};
+    let id = attach_id(40);
+    let local = Local::Attached(id);
+    let marked = glidefs_kernels::head_kernel::behind_mark(id);
+    let go = attach_go(marked, local, attach_id(99)).expect("the owner attaches");
+    assert_eq!(go.mark(), 0, "a plain replay leaves the mark");
+    assert_eq!(go.renewed(marked, local).mark(), id);
+    assert_eq!(attach_go(id, local, 1).unwrap().renewed(id, local).mark(), 0);
+}
+
+/// Red under `mut_ahead_publishes_past_skips`.
+#[test]
+fn a_pass_ahead_of_the_disk_skips_nothing() {
+    use glidefs_kernels::cache_loss::may_publish_pass;
+    assert!(!may_publish_pass(true, 1));
+    assert!(may_publish_pass(true, 0) && may_publish_pass(false, 1));
+}

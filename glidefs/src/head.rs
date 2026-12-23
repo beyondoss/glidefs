@@ -665,6 +665,8 @@ pub struct Commit {
     pub held: u128,
     pub cut: bool,
     pub keys: Vec<PackKey>,
+    /// The manifest names bytes the writer's local files do not durably hold (`head_kernel::commit_mark_spec`).
+    pub ahead_of_disk: bool,
 }
 
 impl HeadRegister {
@@ -1171,7 +1173,7 @@ impl HeadHandle {
         // not written: `V_own` already names every block the manifest names, and answers the commit. A foreign write since is learned at the next
         // real commit, as today.
         // With a commit unanswered it is written anyway: only a write over `V_own` stops the unanswered one from landing after this answer.
-        if st.sent.is_empty() && !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
+        if st.sent.is_empty() && !hk::commit_needed(&st.v_own, cid, req.cut, req.held, req.ahead_of_disk) {
             let h = st.v_own.head();
             return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok, written: false });
         }
@@ -1194,6 +1196,7 @@ impl HeadHandle {
                 content_stored: true,
                 cut: req.cut,
                 keys: req.keys.clone(),
+                ahead_of_disk: req.ahead_of_disk,
             };
             let c = match hk::step_owned(&st.v_own, &ev) {
                 Ok(c) => c,

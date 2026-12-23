@@ -5,6 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
+use crate::block::local_sync::LocalSync;
 use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, SourceHead, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
@@ -1998,6 +1999,22 @@ impl ExportRouter {
         if superseded && !passive {
             self.discard_superseded_files(name, config.clone()).await?;
         }
+        // The one door of a kept directory the store may have passed: this writer published bytes a failed sync may have lost
+        // (`cache_loss::local_files`), decided before anything replays them.
+        let go = match stored {
+            Some(read) => {
+                let (opened, failed) = LocalSync::new(name, config.boot_path()).this_boot()?;
+                let trust = glidefs_kernels::durability::open_trust(passive, opened, failed);
+                let opener = if passive { glidefs_kernels::cache_loss::Opener::Successor } else { glidefs_kernels::cache_loss::Opener::Sole };
+                glidefs_kernels::cache_loss::discard_go(read.head().mark, config.read_attach_id()?, opener, trust)
+            }
+            None => None,
+        };
+        let passed = go.is_some();
+        if let Some(go) = go {
+            warn!(export = %name, "the store is ahead of this directory's files (published while a local sync was failing): they are removed, not replayed");
+            config.discard_replayable(go)?;
+        }
         // Bug 22: a head that carries a writer mark this directory does not own is a cache lost with acknowledged writes unpublished. Decided
         // before anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`). The go-ahead the seize takes is decided again
         // on the read its CAS is conditioned on (`WriteCache::attach_head_marked`), so this one only refuses early and persists nothing.
@@ -2008,7 +2025,11 @@ impl ExportRouter {
         }
         let cache = WriteCache::open(config.clone())?;
         info!("Recovering write cache for export '{}'...", name);
-        Ok((superseded, cache.finish_recovery().await?))
+        let cache = cache.finish_recovery().await?;
+        if passed {
+            cache.set_renewed();
+        }
+        Ok((superseded, cache))
     }
 
     /// What a damaged file does to the open of `name` (`local_record::damaged_open`): `Ok` when the directory was removed and the open is tried
@@ -8189,7 +8210,7 @@ impl ExportRouter {
             )
         }) {
             // Before the mark goes: a drained cache whose local sync failed leaves no state behind for a later open to replay over the store.
-            let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state().map_err(CacheError::Io) } else { Ok(()) };
+            let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state(go.discard_go()).map_err(CacheError::Io) } else { Ok(()) };
             let cleared = match discarded {
                 // The id goes only once the clear is acknowledged: from then on no later process asks the store about this directory.
                 Ok(()) => {
@@ -9698,6 +9719,101 @@ mod tests {
                 assert_eq!(handler.read(offset, 4096).await.unwrap().as_ref(), &[byte; 4096][..], "{of:?} at {offset}");
             }
             handler.flush().expect("opened anew, the cache flushes");
+        }
+    }
+
+    /// Every file of a cache directory, copied: taken after a FLUSH it is what the disk holds (nothing after it is synced); taken later, what the
+    /// page cache of the running machine holds.
+    fn image_of(dir: &TempDir) -> TempDir {
+        let out = TempDir::new().unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                match std::fs::copy(entry.path(), out.path().join(entry.file_name())) {
+                    // A temporary renamed or removed since it was listed.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => drop(copied.unwrap()),
+                }
+            }
+        }
+        out
+    }
+
+    /// The next open is another boot's.
+    fn power_off(dir: &TempDir, name: &str) {
+        std::fs::remove_file(dir.path().join(format!("{name}.boot"))).unwrap();
+    }
+
+    async fn opened(dir: &TempDir, s3: &Arc<dyn ObjectStore>) -> (ExportRouter, Arc<BlockHandler>) {
+        let router = create_test_router_on(dir, Arc::clone(s3)).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let handler = router.get_handler("vol1").await.unwrap();
+        (router, handler)
+    }
+
+    async fn holds_at(handler: &BlockHandler, offset: u64, byte: u8, what: &str) {
+        let got = handler.read(offset, 4096).await.unwrap()[0];
+        assert_eq!(got, byte, "{what} at {offset}: got {got:#x}");
+    }
+
+    /// A drain that succeeds after a failed sync delivers newer bytes than the disk holds. After a power loss the disk's are not put back over
+    /// them (seed 94500), neither here nor on a node that reads the store; after a plain restart the page cache's later writes are still there;
+    /// and the volume then flushes and keeps what it flushes across another power loss. Red under `mut_publish_ahead_unmarked`,
+    /// `mut_behind_files_replayed` and `mut_renewed_dir_stays_behind`.
+    #[tokio::test]
+    async fn a_power_loss_after_a_drain_past_a_failed_sync_keeps_what_was_drained() {
+        use crate::block::local_sync::SyncOf;
+        // A store to each case: an open that removes files takes the plain mark again.
+        for (of, restart_first) in [SyncOf::Data, SyncOf::Wal, SyncOf::Rotated].into_iter().flat_map(|of| [(of, false), (of, true)]) {
+            let what = format!("{of:?}, restart first: {restart_first}");
+            let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let dir = TempDir::new().unwrap();
+            let (router, handler) = opened(&dir, &s3).await;
+            handler.write(0, &[0xAA; 4096], false).await.unwrap();
+            handler.flush().unwrap();
+            let synced = image_of(&dir);
+            handler.write(0, &[0xBB; 4096], false).await.unwrap();
+            let cache = Arc::clone(&router.exports_map().get("vol1").unwrap().cache);
+            cache.fail_next_sync(of);
+            // A FLUSH reaches a rotated file only when a rotation left one: the drain's own sync meets that fault.
+            if of != SyncOf::Rotated {
+                assert!(handler.flush().is_err(), "{what}");
+            }
+            router.drain_export("vol1").await.expect("the drain publishes");
+            assert!(cache.local_sync_failed(), "{what}");
+            // Not flushed: the page cache has it, the disk and the store do not.
+            handler.write(128 * 1024, &[0xCC; 4096], false).await.unwrap();
+
+            let after_loss = if restart_first {
+                // The same machine: nothing is removed, and a power loss after the restart is handled like any other.
+                let restarted = image_of(&dir);
+                let (alive, handler) = opened(&restarted, &s3).await;
+                holds_at(&handler, 0, 0xBB, &what).await;
+                holds_at(&handler, 128 * 1024, 0xCC, &what).await;
+                assert!(handler.flush().is_err(), "{what}: the failure is remembered");
+                let again = image_of(&restarted);
+                drop(alive);
+                again
+            } else {
+                // What the power cut leaves: the rotation's rename, the rotated file as of the FLUSH, an empty new data file.
+                let cut = image_of(&dir);
+                assert!(cut.path().join("vol1.flushing").exists(), "{what}: the premise: the drain's rotated file stays");
+                std::fs::copy(synced.path().join("vol1.cache"), cut.path().join("vol1.flushing")).unwrap();
+                std::fs::File::create(cut.path().join("vol1.cache")).unwrap().set_len(cache.device_size()).unwrap();
+                std::fs::copy(synced.path().join("vol1.wal"), cut.path().join("vol1.wal")).unwrap();
+                cut
+            };
+            power_off(&after_loss, "vol1");
+
+            let (_back, handler) = opened(&after_loss, &s3).await;
+            holds_at(&handler, 0, 0xBB, &what).await;
+            handler.write(4096, &[0xDD; 4096], false).await.unwrap();
+            handler.flush().expect("opened from the store, the cache flushes");
+            let second = image_of(&after_loss);
+            power_off(&second, "vol1");
+            let (_second, handler) = opened(&second, &s3).await;
+            holds_at(&handler, 0, 0xBB, &what).await;
+            holds_at(&handler, 4096, 0xDD, &format!("{what}: a FLUSHed write survives the second loss")).await;
         }
     }
 

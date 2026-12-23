@@ -636,6 +636,12 @@ pub(crate) const DEFAULT_READAHEAD_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 pub(crate) struct CacheInner {
     /// Every sync of the data file, the rotated file and the WAL, and the latch a failed one sets.
     pub(super) local_sync: LocalSync,
+    /// The in-memory manifest names bytes the local files do not durably hold: every commit of it says so (`head::Commit::ahead_of_disk`). Set
+    /// when such a pass is staged, cleared when the manifest is rebuilt from the stored head.
+    pub(super) published_ahead: AtomicBool,
+    /// The open held nothing older than the store: a fresh cache, or files removed because the store had passed them. The attach then takes
+    /// back a behind mark (`AttachGo::renewed`).
+    pub(crate) renewed: AtomicBool,
 
     /// Configuration
     pub(super) config: WriteCacheConfig,
