@@ -1008,6 +1008,8 @@ mut_attach_keeps_superseded_cache = []
 # `mut_replaced_says_cache_lost`: `cache_loss::replaced` is never true. `mut_purged_head_still_owes`: `cache_loss::purged` is never true.
 mut_replaced_says_cache_lost = []
 mut_purged_head_still_owes = []
+# `mut_holder_always_read`: `cache_loss::superseded_whoever` never answers, so a damaged `.node-holder` refuses an open it cannot change.
+mut_holder_always_read = []
 # `mut_rollback_leaves_cache`: `cache_loss::superseded` reads no token, so the node a rollback rolled back serves its old cache again.
 mut_rollback_leaves_cache = []
 # `mut_absent_head_makes_blank`: `cache_loss::may_make_head` is always true, so a blank head is made over a directory that served.

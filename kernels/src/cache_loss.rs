@@ -470,13 +470,21 @@ pub proof fn lemma_a_node_that_lost_its_own_cache_is_not_replaced(me: u128, head
 {
 }
 
-/// A judgement made without knowing this node's holder identity (its record is damaged) holds whatever the identity is: `superseded` and
-/// `replaced` can only become true by learning it.
-pub proof fn lemma_a_judgement_without_the_holder_holds_with_it(head: Head, inc: Option<u128>, local: Local, me: Option<u128>, held: u128)
+/// [`superseded`] where the answer does not turn on who this node is (`None`: it does). Its identity record may be damaged, and then only an
+/// open that needs it is refused: a cache that holds its own mark is never superseded, and a head above the held token supersedes without it.
+/// `mut_holder_always_read`: every judgement waits on the record.
+pub fn superseded_whoever(head: Head, inc: Option<u128>, local: Local, held: u128) -> (r: Option<bool>)
     ensures
-        superseded_spec(head, inc, local, None, held) ==> superseded_spec(head, inc, local, me, held),
-        replaced_spec(head.holder, None, head.tok, held) ==> replaced_spec(head.holder, me, head.tok, held),
+        r is Some ==> forall|me: Option<u128>| r->Some_0 == #[trigger] superseded_spec(head, inc, local, me, held),
 {
+    if cfg!(feature = "mut_holder_always_read") {
+        return None;
+    }
+    let unknown = superseded(head, inc, local, None, held);
+    // Any identity but the head's holder: the most a known identity could add.
+    let other: u128 = if head.holder == 0 { 1 } else { 0 };
+    let another = superseded(head, inc, local, Some(other), held);
+    if unknown == another { Some(unknown) } else { None }
 }
 
 /// Whether a purge has the volume a resident writer holds: its head is claimed (`Purging`, which admits no write and is never left), or the head

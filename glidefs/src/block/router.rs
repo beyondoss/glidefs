@@ -1913,13 +1913,12 @@ impl ExportRouter {
         }
     }
 
-    /// `cache_loss::superseded`, over this node's holder identity. A damaged record of it matters only where the answer turns on it: what is
-    /// superseded without it is superseded whatever it says (`lemma_a_judgement_without_the_holder_holds_with_it`).
+    /// `cache_loss::superseded`, over this node's holder identity, read only where the answer turns on it (`cache_loss::superseded_whoever`):
+    /// a damaged record of it refuses nothing else.
     fn judge_superseded(&self, head: crate::head::KernelHead, inc: Option<u128>, local: glidefs_kernels::cache_loss::Local, held: u128) -> Result<bool, CacheError> {
-        match self.node_holder() {
-            Ok(me) => Ok(glidefs_kernels::cache_loss::superseded(head, inc, local, me, held)),
-            Err(_) if glidefs_kernels::cache_loss::superseded(head, inc, local, None, held) => Ok(true),
-            Err(e) => Err(e),
+        match glidefs_kernels::cache_loss::superseded_whoever(head, inc, local, held) {
+            Some(superseded) => Ok(superseded),
+            None => Ok(glidefs_kernels::cache_loss::superseded(head, inc, local, self.node_holder()?, held)),
         }
     }
 

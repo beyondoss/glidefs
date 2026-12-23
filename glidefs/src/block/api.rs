@@ -5159,12 +5159,14 @@ mod tests {
         drop(handler); // a reference held past the teardown makes any removal owed
         let resp = request(&zombie, Method::POST, "/api/exports/vol1/drain", None).await;
         assert!(!resp.status().is_success(), "a fenced zombie's drain must be refused, got {}", resp.status());
-        // A retaining release answers promptly (a purged manifest ends the drain as a superseded holder's does) and, with a write it could
-        // not commit, reports no detach: it writes nothing.
+        // A retaining release answers promptly (a purged manifest ends the drain as a superseded holder's does) and releases the export as a
+        // superseded holder's: the write it could not commit is dropped and counted, and nothing is written.
         let resp = tokio::time::timeout(std::time::Duration::from_secs(30), request(&zombie, Method::DELETE, "/api/exports/vol1", None))
             .await
             .expect("a purged volume's release must end promptly, not retry the drain");
-        assert!(!resp.status().is_success(), "a detach owing an uncommittable write is not reported, got {}", resp.status());
+        assert_eq!(resp.status(), StatusCode::OK);
+        let released: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(released["dropped_blocks"], 1, "{released}");
         // What instd does for a volume whose lineage is gone: purge this node's copy. No definition is left, so nothing is claimed.
         let resp = request(&zombie, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
