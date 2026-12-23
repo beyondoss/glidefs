@@ -41,7 +41,9 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
   who is next. Tokio runs its normal multi-threaded runtime on top.
 * **Time** is virtual: it creeps at each hooked call and jumps to the next deadline when every thread sleeps. Hours of leases and backoff cost milliseconds.
 * **Processes.** `exec` gives a `Proc` a program: its machine's `/proc` lists it, and `pidfd_open` names it, until it is killed or its last thread
-  returns. `poll` answers only "has this pidfd's process ended". A machine holds no programs: `posix_spawnp` answers that the file is not there.
+  returns. `poll` answers only "has this pidfd's process ended". A machine's programs are the files in its root (`node.rs`): a
+  spawned one runs to its end before the spawn returns, and any other is a file that is not there. `node.rs` also answers the little else a daemon
+  asks of its kernel there: `rmdir` of a cgroup, a pinned BPF map, an interface's index, a process's memory map.
 * **Locks of C and C++** (`hooks_sync.rs`: the pthread calls RocksDB and libstdc++ make; other waits are refused by name). A mutex or reader-writer
   lock stays glibc's and a simulated thread only tries it, sleeping in the scheduler between tries; a condition variable is the scheduler's alone.
   libstdc++ is a shared library: the linker exports the hooks to it, so its calls land on them too.

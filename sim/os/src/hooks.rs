@@ -3,7 +3,7 @@
 //! These symbols are defined in the binary, so the static linker binds every Rust crate's call to them instead of libc's. A thread that is not
 //! simulated, and the simulator itself, go straight to the kernel. [`assert_linked`] fails the run if a call would still reach libc.
 #![allow(clippy::missing_safety_doc)]
-use crate::{hooks_fs, hooks_net, pids};
+use crate::{hooks_fs, hooks_net, node, pids};
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{self, Event, PID_BASE, Wait, Woke, door, door_of, enter, simulated};
 use libc::{c_char, c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
@@ -370,6 +370,10 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     if n == libc::SYS_io_uring_setup && simulated() {
         return errno_result(-i64::from(libc::ENOSYS));
     }
+    if n == libc::SYS_bpf && simulated() {
+        // SAFETY: the caller's command and its attributes.
+        return unsafe { node::bpf(a, b as *const u64) };
+    }
     // The file calls std and rustix make this way, all [`hooks_fs::by_number`]'s.
     let files = [libc::SYS_fcntl, libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
     if let Some(r) = pids::by_number(n, [a, b, c, d]) {
@@ -500,20 +504,7 @@ pub(crate) fn digest(b: &[u8]) -> u64 {
 
 // --- refused ---
 
-/// A simulated machine holds no programs: starting one answers as for a file that is not there. A [`crate::exec`] process is the world's to make.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn posix_spawnp(pid: usize, file: usize, actions: usize, attr: usize, argv: usize, envp: usize) -> c_int {
-    if simulated() {
-        return libc::ENOENT;
-    }
-    static REAL: OnceLock<usize> = OnceLock::new();
-    let real = *REAL.get_or_init(|| next(c"posix_spawnp") as usize);
-    type Spawn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> c_int;
-    // SAFETY: libc's function of this name, with the caller's arguments.
-    unsafe { std::mem::transmute::<usize, Spawn>(real)(pid, file, actions, attr, argv, envp) }
-}
-
-/// The kernel's pipes, for the ends a spawn makes before it fails. A thread that waits on one is found by the watchdog.
+/// The kernel's pipes, for the ends of a spawn. A thread that waits on one is found by the watchdog.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pipe2(ends: *mut c_int, flags: c_int) -> c_int {
     // SAFETY: the caller's two descriptors, as libc's contract.
@@ -539,12 +530,12 @@ macro_rules! refused {
         )*
         /// Referring to them puts them in every binary that simulates.
         fn link_refused() {
-            std::hint::black_box([$($name as *const ()),*, epoll_ctl as *const (), posix_spawnp as *const (), pipe2 as *const ()]);
+            std::hint::black_box([$($name as *const ()),*, epoll_ctl as *const (), pipe2 as *const ()]);
         }
     };
 }
 
-refused!(exit _exit kill fork execvp pidfd_spawnp waitpid waitid pause select accept getaddrinfo
+refused!(exit _exit kill fork execvp pidfd_spawnp waitid pause select accept getaddrinfo
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
     dlopen mlock munlock pthread_cond_clockwait pthread_condattr_setclock pthread_mutex_timedlock pthread_mutex_clocklock
     pthread_rwlock_timedrdlock pthread_rwlock_timedwrlock);
@@ -581,5 +572,6 @@ pub fn assert_linked() {
     std::hint::black_box([sched_getaffinity as *const (), sched_getcpu as *const (), get_nprocs as *const (), random_device_getval as *const ()]);
     link_refused();
     pids::assert_linked();
+    node::assert_linked();
     real();
 }

@@ -110,9 +110,10 @@ _exit : refused
 kill : refused
 fork : refused
 execvp : refused
-posix_spawnp : refused
+posix_spawnp : hooked
 pidfd_spawnp : refused
-waitpid : refused
+waitpid : hooked
+if_nametoindex : hooked
 waitid : refused
 pause : refused
 poll : hooked
@@ -211,16 +212,16 @@ signal : harmless as sigaction
 sigaddset : harmless a struct of the caller's
 sigemptyset : harmless a struct of the caller's
 sigaltstack : harmless this thread's signal stack
-posix_spawn_file_actions_addchdir : harmless a struct of the caller's; spawning is refused
-posix_spawn_file_actions_addchdir_np : harmless a struct of the caller's; spawning is refused
-posix_spawn_file_actions_adddup2 : harmless a struct of the caller's; spawning is refused
-posix_spawn_file_actions_destroy : harmless a struct of the caller's; spawning is refused
-posix_spawn_file_actions_init : harmless a struct of the caller's; spawning is refused
-posix_spawnattr_destroy : harmless a struct of the caller's; spawning is refused
-posix_spawnattr_init : harmless a struct of the caller's; spawning is refused
-posix_spawnattr_setflags : harmless a struct of the caller's; spawning is refused
-posix_spawnattr_setpgroup : harmless a struct of the caller's; spawning is refused
-posix_spawnattr_setsigdefault : harmless a struct of the caller's; spawning is refused
+posix_spawn_file_actions_addchdir : harmless a struct of the caller's
+posix_spawn_file_actions_addchdir_np : harmless a struct of the caller's
+posix_spawn_file_actions_adddup2 : harmless a struct of the caller's
+posix_spawn_file_actions_destroy : harmless a struct of the caller's
+posix_spawn_file_actions_init : harmless a struct of the caller's
+posix_spawnattr_destroy : harmless a struct of the caller's
+posix_spawnattr_init : harmless a struct of the caller's
+posix_spawnattr_setflags : harmless a struct of the caller's
+posix_spawnattr_setpgroup : harmless a struct of the caller's
+posix_spawnattr_setsigdefault : harmless a struct of the caller's
 pidfd_getpid : harmless asks about a process that cannot have been spawned
 
 # memory

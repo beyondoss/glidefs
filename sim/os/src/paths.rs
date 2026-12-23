@@ -175,6 +175,29 @@ impl Seen {
     }
 }
 
+/// What of `seen` lies below its node's root.
+pub(crate) fn below(seen: &Seen) -> Option<&[u8]> {
+    match seen {
+        Seen::Rooted(path) => path.bytes().strip_prefix(root()?.prefix.bytes()),
+        Seen::Asked(_) => None,
+    }
+}
+
+/// `seen` as the kernel names it, for a process outside the simulation.
+pub(crate) fn real_of(seen: &Seen) -> Option<Real> {
+    let mut path = root()?.real;
+    path.push(below(seen)?).ok()?;
+    Some(Real(path))
+}
+
+pub(crate) struct Real(Buf);
+
+impl Real {
+    pub fn ptr(&self) -> *const c_char {
+        self.0.ptr()
+    }
+}
+
 /// [`on`] for the calling thread.
 ///
 /// # Safety
