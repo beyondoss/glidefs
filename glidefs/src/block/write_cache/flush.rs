@@ -2175,6 +2175,10 @@ impl WriteCache<Active> {
                     Some(result) = in_flight.next(), if !in_flight.is_empty() => uploaded.push(result),
                 }
             };
+            // As below, before the next chunk is read and sent.
+            if self.inner.flush_lock.attach_waits().now_or_never().is_some() {
+                return Err(CacheError::AttachWaits);
+            }
 
             total_stats.blocks_claimed += batch.stats.blocks_claimed;
             total_stats.blocks_deduped += batch.stats.blocks_deduped;
@@ -2404,9 +2408,14 @@ impl WriteCache<Active> {
             }
         }
 
-        // Wait for remaining in-flight uploads.
-        while let Some(result) = in_flight.next().await {
-            uploaded.push(result);
+        // Wait for remaining in-flight uploads, unless an attach waits for the lock this flush holds. Nothing names these packs yet, so they are
+        // given up like those of a failed flush: dropped (`BoundedMultipart` aborts what it had begun), and their blocks go back to DIRTY.
+        while !in_flight.is_empty() {
+            tokio::select! {
+                biased;
+                () = self.inner.flush_lock.attach_waits() => return Err(CacheError::AttachWaits),
+                Some(result) = in_flight.next() => uploaded.push(result),
+            }
         }
         for result in uploaded {
             let (chunk_idx, pack_id, live, index_entries) = result?;

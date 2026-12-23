@@ -75,6 +75,10 @@ struct PausedStore {
     armed: AtomicBool,
     /// Every write is refused while set.
     failing: AtomicBool,
+    /// Packs do not arrive while set: a link that carries nothing big.
+    clogged: AtomicBool,
+    /// A pack's PUT was sent.
+    pack_sent: Notify,
     reached: Notify,
     release: Notify,
 }
@@ -87,7 +91,7 @@ impl std::fmt::Display for PausedStore {
 
 impl PausedStore {
     fn over(inner: &Arc<dyn ObjectStore>) -> Arc<PausedStore> {
-        Arc::new(PausedStore { inner: Arc::clone(inner), armed: AtomicBool::new(false), failing: AtomicBool::new(false), reached: Notify::new(), release: Notify::new() })
+        Arc::new(PausedStore { inner: Arc::clone(inner), armed: AtomicBool::new(false), failing: AtomicBool::new(false), clogged: AtomicBool::new(false), pack_sent: Notify::new(), reached: Notify::new(), release: Notify::new() })
     }
 }
 
@@ -96,6 +100,10 @@ impl ObjectStore for PausedStore {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
         if self.failing.load(Ordering::SeqCst) {
             return Err(object_store::Error::Generic { store: "PausedStore", source: "the store refuses writes".into() });
+        }
+        if self.clogged.load(Ordering::SeqCst) && payload.content_length() >= BLOCK as usize {
+            self.pack_sent.notify_one();
+            std::future::pending::<()>().await;
         }
         let head = location.as_ref().ends_with(&glidefs::head::key_of("vol"));
         if head && matches!(opts.mode, PutMode::Update(_)) && self.armed.swap(false, Ordering::SeqCst) {
@@ -233,6 +241,43 @@ impl Node {
 
 fn bucket() -> Arc<dyn ObjectStore> {
     Arc::new(InMemory::new())
+}
+
+/// A flush is uploading over a link that carries nothing when the volume is attached again, as a sandbox that wakes is: the attach is answered,
+/// the drain that was uploading is told to come again, and nothing the guest wrote is lost, on this node or in the store. On v0.12.1 the attach
+/// waited for the upload, 148 s on the lab.
+#[tokio::test]
+async fn an_attach_does_not_wait_for_an_upload() {
+    let s3 = bucket();
+    let slow = PausedStore::over(&s3);
+    let n0 = node(1, &(Arc::clone(&slow) as Arc<dyn ObjectStore>)).await;
+    let vol = n0.create(1).await;
+    // Does not compress, so that the pack is big.
+    let noise: Vec<u8> = (0..4 * BLOCK / 32).flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes()).collect();
+    n0.router.get_handler("vol").await.unwrap().write(0, &noise, true).await.unwrap();
+
+    slow.clogged.store(true, Ordering::SeqCst);
+    let within = std::time::Duration::from_secs(20);
+    let drain = n0.drain(&vol);
+    tokio::pin!(drain);
+    tokio::select! {
+        _ = &mut drain => panic!("the drain ended before its pack arrived"),
+        sent = tokio::time::timeout(within, slow.pack_sent.notified()) => sent.expect("the drain uploads a pack"),
+    }
+    let attach = tokio::time::timeout(within, n0.attach(&vol, 2));
+    let (drained, attached) = tokio::join!(tokio::time::timeout(within, &mut drain), attach);
+    attached.expect("the attach is answered while the link carries nothing");
+    let (status, body) = drained.expect("the drain is answered");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let kept = n0.router.get_handler("vol").await.unwrap().read(0, noise.len() as u32).await.unwrap();
+    assert!(kept[..] == noise[..], "the node still has what the guest wrote");
+    slow.clogged.store(false, Ordering::SeqCst);
+    n0.detach(&vol).await;
+    let n1 = node(2, &s3).await;
+    n1.attach(&vol, 3).await;
+    let stored = n1.router.get_handler("vol").await.unwrap().read(0, noise.len() as u32).await.unwrap();
+    assert!(stored[..] == noise[..], "the store has it after the next drain");
 }
 
 /// The head, as bytes: what a test compares to say "nobody wrote the volume".

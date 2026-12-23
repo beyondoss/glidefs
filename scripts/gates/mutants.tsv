@@ -714,3 +714,4 @@ mut_id_gone_unacked	y	kernels	-
 mut_id_gone_unsent	y	kernels+glidefs:a_late_detach_after_a_failed_attach_keeps_the_marks_owner	-
 mut_window_handed_over_whole	-	glidefs:a_read_waits_for_its_own_block_and_not_for_the_window	-
 mut_window_never_too_slow	-	glidefs:a_read_asks_for_its_own_block_when_the_link_cannot_carry_the_window	-
+mut_attach_waits_for_upload	-	glidefs:an_attach_does_not_wait_for_an_upload	-

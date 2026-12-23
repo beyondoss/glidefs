@@ -31,6 +31,11 @@ pub enum CacheError {
     #[error("Cache is shutting down")]
     ShuttingDown,
 
+    /// An attach of the volume waits for the flush lock, so the flush gave up its uploads (`CutLock::attach_waits`). Its blocks are dirty again, and
+    /// the next flush uploads them.
+    #[error("retry_later: an attach of the volume stopped the upload; its blocks stay on the local disk until the next one")]
+    AttachWaits,
+
     /// The owner tag was closed and the owner cut nothing: the cut is refused (`snapshot_owner::owned_cut_decision`).
     #[error("owner_closed: owner tag '{0}' is closed")]
     OwnerClosed(String),

@@ -128,6 +128,13 @@ async fn flush_and_sync(
                 touched_chunks: HashSet::new(),
             })
         }
+        // Not a failure: the uploads made way for an attach, and start again a moment after it.
+        Err(crate::block::write_cache::CacheError::AttachWaits) => {
+            *flush_backoff = Duration::from_secs(1);
+            *last_flush_failure = Some(tokio::time::Instant::now());
+            info!("pack flush made way for an attach; it runs again in a second");
+            None
+        }
         Err(e) => {
             *flush_backoff = if flush_backoff.is_zero() {
                 Duration::from_secs(1)
