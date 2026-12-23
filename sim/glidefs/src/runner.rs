@@ -1,7 +1,7 @@
 //! Stories, each in a process of its own. This side never simulates: it hands a child a plan, reads what it says, and judges how it ended.
 use crate::check::Violation;
-use crate::history::Event;
-use crate::plan::Plan;
+use crate::history::{Event, What};
+use crate::plan::{Act, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -19,12 +19,17 @@ pub const COMMIT: &str = env!("SIM_COMMIT");
 /// Room in the temporary filesystem for one story: a full disk there would look like a GlideFS failure.
 const STORY_BYTES: u64 = 64 << 20;
 const STDERR_LINES: usize = 30;
+/// A run this long is judged by what it tried, too.
+const A_LONG_RUN: u64 = 1_000;
+/// Of a hundred steps of one kind, how many must find something to act on.
+const MUST_ACT: u64 = 50;
 
 /// One line from a child.
 #[derive(Serialize, Deserialize)]
 pub enum Msg {
     Event(Event),
     Panic(String),
+    Log(crate::logs::Line),
     Done(Done),
 }
 
@@ -40,13 +45,46 @@ pub struct Done {
     pub reach: BTreeMap<String, u32>,
     /// What the plan asked for and the world did not do.
     pub unbuilt: BTreeSet<String>,
+    pub steps: BTreeMap<String, Steps>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+/// The steps of one kind: how many the plan had, and why those that found nothing to act on did not.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Steps {
+    pub planned: u64,
+    pub skipped: BTreeMap<String, u64>,
+}
+
+pub fn steps(plan: &Plan, history: &[Event]) -> BTreeMap<String, Steps> {
+    let why: BTreeMap<_, _> = history.iter().filter_map(|e| if let What::Skipped { step, why } = &e.what { Some((*step, why)) } else { None }).collect();
+    let mut kinds: BTreeMap<String, Steps> = BTreeMap::new();
+    for s in &plan.steps {
+        let kind = match s.act {
+            Act::Guest(..) => "guest I/O",
+            Act::Control(..) => "calls",
+            Act::Chaos(..) => "faults",
+            Act::Stale(..) => "a replaced holder's doing",
+            Act::Gc { .. } => "collector runs",
+            Act::Bless { .. } | Act::AbandonBless { .. } => "blesses",
+        };
+        let k = kinds.entry(kind.into()).or_default();
+        k.planned += 1;
+        if let Some(why) = why.get(&s.id) {
+            // After the colon is what is particular to the one step.
+            let why = why.split(": ").next().expect("a split has a first part").to_owned();
+            *k.skipped.entry(why).or_default() += 1;
+        }
+    }
+    kinds
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
     pub violation: Option<Violation>,
     pub done: Option<Done>,
     pub history: Vec<Event>,
+    /// What GlideFS logged.
+    pub logs: Vec<crate::logs::Line>,
     /// The child's last lines, if it broke something.
     pub stderr: Vec<String>,
     /// A line for every decision and door, if the play was traced.
@@ -201,6 +239,7 @@ impl Runner {
                     match serde_json::from_slice(&line) {
                         Ok(Msg::Event(e)) => outcome.history.push(e),
                         Ok(Msg::Panic(p)) => panics.push(p),
+                        Ok(Msg::Log(l)) => outcome.logs.push(l),
                         Ok(Msg::Done(d)) => outcome.done = Some(d),
                         Err(_) => {}
                     }
@@ -355,6 +394,11 @@ fn differ(a: &Outcome, b: &Outcome) -> Option<String> {
     (what(a) != what(b)).then(|| format!("{} with {:?}, then {} with {:?}", key(a), a.done, key(b), b.done))
 }
 
+/// The history as JSON, one event to a line.
+pub fn events_json(outcome: &Outcome) -> String {
+    outcome.history.iter().map(|e| serde_json::to_string(e).expect("an event is JSON") + "\n").collect()
+}
+
 /// A plan as a person edits it: a step to a line.
 pub fn plan_json(plan: &Plan) -> String {
     let steps: Vec<String> = plan.steps.iter().map(|s| format!("\n    {}", serde_json::to_string(s).expect("a step is JSON"))).collect();
@@ -414,6 +458,7 @@ struct Tally {
     groups: BTreeMap<(String, String), Group>,
     reach: BTreeMap<String, u32>,
     unbuilt: BTreeSet<String>,
+    steps: BTreeMap<String, Steps>,
 }
 
 impl Tally {
@@ -425,11 +470,21 @@ impl Tally {
                 *self.reach.entry(what.clone()).or_default() += n;
             }
             self.unbuilt.extend(done.unbuilt.iter().cloned());
+            for (kind, of) in &done.steps {
+                let all = self.steps.entry(kind.clone()).or_default();
+                all.planned += of.planned;
+                for (why, n) in &of.skipped {
+                    *all.skipped.entry(why.clone()).or_default() += n;
+                }
+            }
         }
-        let Some(v) = outcome.violation else { return };
+        let Some(v) = &outcome.violation else { return };
         std::fs::create_dir_all(dir).expect("a directory for failures");
         let file = dir.join(format!("{}-{}-{}.json", v.rule, v.kind, plan.seed));
-        save_failure(&file, plan, &v).expect("a failure is saved");
+        save_failure(&file, plan, v).expect("a failure is saved");
+        // The whole story beside its plan: as a person reads it, with GlideFS's own log, and its events.
+        std::fs::write(file.with_extension("txt"), crate::tell(plan, &outcome, true)).expect("a failure is saved");
+        std::fs::write(file.with_extension("events.jsonl"), events_json(&outcome)).expect("a failure is saved");
         let key = (v.rule.clone(), v.kind.clone());
         if !self.groups.contains_key(&key) {
             println!("FAIL {}/{} seed {} ({} steps) {}\n  {}", v.rule, v.kind, plan.seed, plan.steps.len(), file.display(), v.text);
@@ -445,6 +500,16 @@ impl Tally {
         }
     }
 
+    /// What a long run did not try, however green it is.
+    fn too_little(&self) -> Vec<String> {
+        if self.stories < A_LONG_RUN {
+            return Vec::new();
+        }
+        let never = self.reach.iter().filter(|(what, n)| **n == 0 && !self.unbuilt.contains(crate::r#gen::needs(what)));
+        let idle = self.steps.iter().filter(|(_, s)| (s.planned - s.skipped.values().sum::<u64>()) * 100 < s.planned * MUST_ACT);
+        never.map(|(what, _)| format!("never reached: {what}")).chain(idle.map(|(kind, _)| format!("most {kind} found nothing to act on"))).collect()
+    }
+
     fn print(&self, took: Duration) {
         let failed: u64 = self.groups.values().map(|g| g.count).sum();
         let rate = self.stories as f64 / took.as_secs_f64();
@@ -453,6 +518,18 @@ impl Tally {
             println!("  {rule}/{kind}: {} stories, shortest {} steps (seed {}) {}", g.count, g.steps, g.seed, g.file.display());
         }
         // The holes come before the counts.
+        for lack in self.too_little() {
+            println!("TESTED TOO LITTLE: {lack}");
+        }
+        for (kind, s) in &self.steps {
+            let skipped: u64 = s.skipped.values().sum();
+            println!("{kind}: {} of {} planned were done", s.planned - skipped, s.planned);
+            let mut why: Vec<_> = s.skipped.iter().collect();
+            why.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+            for (why, n) in why.into_iter().take(6) {
+                println!("  {n} skipped: {why}");
+            }
+        }
         let (waiting, never): (Vec<_>, Vec<_>) = self.reach.iter().filter(|(_, n)| **n == 0).partition(|(what, _)| self.unbuilt.contains(crate::r#gen::needs(what)));
         println!("never reached: {}", if never.is_empty() { "nothing".into() } else { never.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>().join(", ") });
         for (what, _) in waiting {
@@ -464,7 +541,7 @@ impl Tally {
     }
 }
 
-/// Run a range of seeds. Whether none failed.
+/// Run a range of seeds. Whether none failed, and a long run tried enough.
 pub fn run(runner: &Runner, run: &Run) -> bool {
     let began = Instant::now();
     let next = AtomicU64::new(run.seeds.start);
@@ -493,7 +570,7 @@ pub fn run(runner: &Runner, run: &Run) -> bool {
         }
     });
     tally.print(began.elapsed());
-    tally.groups.is_empty()
+    tally.groups.is_empty() && tally.too_little().is_empty()
 }
 
 #[cfg(test)]

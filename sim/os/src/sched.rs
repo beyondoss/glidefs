@@ -772,6 +772,11 @@ pub fn random() -> u64 {
     enter(|_| sim().rng.next()).expect("inside a simulation")
 }
 
+/// The process of the calling thread.
+pub fn proc() -> Proc {
+    enter(|c| c.proc()).expect("inside a simulation")
+}
+
 pub fn now() -> Duration {
     Duration::from_nanos(enter(|c| c.now()).expect("inside a simulation"))
 }

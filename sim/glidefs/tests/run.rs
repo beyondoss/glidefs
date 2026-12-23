@@ -59,6 +59,11 @@ fn a_wrong_rule_is_saved_replayed_and_shrunk() {
     assert!(out.contains("selftest/wrote: 3 stories"), "{out}");
     assert_eq!(out.matches("FAIL ").count(), 1, "one bug is told once: {out}");
     let file = "failures/selftest-wrote-1.json";
+    let kept = std::fs::read_to_string(dir.join("failures/selftest-wrote-1.txt")).expect("the story is kept with the plan");
+    assert!(kept.contains("VIOLATION selftest/wrote"), "{kept}");
+    assert!(kept.contains(" INFO glidefs") || kept.contains(" DEBUG glidefs"), "GlideFS's own log is in it: {kept}");
+    let events = std::fs::read_to_string(dir.join("failures/selftest-wrote-1.events.jsonl")).expect("and its events");
+    assert!(events.lines().count() > 3, "{events}");
     let told = run(&dir, Some("rule"), &["replay", file], 1);
     assert!(told.contains("VIOLATION selftest/wrote"), "{told}");
     run(&dir, Some("rule"), &["shrink", file], 0);
@@ -77,7 +82,7 @@ fn a_wrong_rule_is_saved_replayed_and_shrunk() {
 fn a_child_that_dies_or_hangs_is_reported_as_such() {
     for (selftest, key) in [("panic", "run/panic-main.rs-"), ("abort", "run/crash"), ("hang", "run/spin"), ("unrepeatable", "run/not_repeatable")] {
         let dir = scratch(selftest);
-        let timeout = if selftest == "hang" { "5s" } else { "120s" };
+        let timeout = if selftest == "hang" { "15s" } else { "120s" };
         let args = ["run", "--seeds", "0..2", "--twice-one-in", "1", "--timeout", timeout];
         let out = run(&dir, Some(selftest), &args, 1);
         assert!(out.lines().any(|l| l.trim_start().starts_with(key) && l.contains(": 2 stories")), "{selftest}: {out}");

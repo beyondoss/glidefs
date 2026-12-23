@@ -107,7 +107,7 @@ pub fn unbuilt(plan: &Plan, history: &[Event]) -> BTreeSet<&'static str> {
                     _ => "another act",
                 });
             }
-            What::Skipped { step } => {
+            What::Skipped { step, .. } => {
                 if let Some(Act::Chaos(Fault::Kill { node, .. })) = act(step)
                     && *node == plan.nodes
                 {
@@ -447,7 +447,7 @@ impl Seen {
                 self.calls.insert((*step, *call), (*on, *vol, *op, *request, *token));
             }
             What::Answer { step, call, answer } => self.answered(*step, *call, answer),
-            What::Skipped { step } => {
+            What::Skipped { step, .. } => {
                 self.ios.remove(step);
             }
             What::Fault { fault, .. } => self.fault(e.at, *fault),
@@ -584,7 +584,7 @@ mod tests {
         let history = told(vec![
             What::Built(Setup { heads: Heads::S3, ..Setup::default() }),
             What::GcBegan { step: 1, grace_ms: 9 },
-            What::Skipped { step: 2 },
+            What::Skipped { step: 2, why: String::new() },
             What::NotSimulated { step: 3 },
         ]);
         let want = BTreeSet::from(["collector kill", "flush threshold", "gc grace", "handoff", "zero copy"]);

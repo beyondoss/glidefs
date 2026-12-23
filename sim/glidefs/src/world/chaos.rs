@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
-    let skipped = || world.history.push(What::Skipped { step });
+    let skipped = || world.history.push(What::Skipped { step, why: "the fault has no target: no such node, or nothing of it runs".into() });
     let record = || world.history.push(What::Fault { step, fault });
     let node = |id: NodeId| world.nodes.get(usize::from(id)).map(Arc::clone);
     let collector = |id: NodeId| usize::from(id) == world.nodes.len();

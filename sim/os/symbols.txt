@@ -16,6 +16,7 @@ pthread_setname_np : hooked
 prctl : hooked
 sched_yield : hooked
 sched_getaffinity : hooked
+sched_setaffinity : hooked
 gettid : hooked
 syscall : hooked
 epoll_wait : hooked
@@ -173,7 +174,6 @@ pthread_key_delete : harmless thread-local bookkeeping
 pthread_setspecific : harmless thread-local bookkeeping
 pthread_mutex_lock : harmless only getrandom's fallback for a kernel without the syscall takes it, and the hook never fails
 pthread_mutex_unlock : harmless as pthread_mutex_lock
-sched_setaffinity : harmless moves a thread between cores, of which the simulation uses one at a time
 sigaction : harmless installs a handler; nothing in a simulation sends a signal
 signal : harmless as sigaction
 sigaddset : harmless a struct of the caller's

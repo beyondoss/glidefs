@@ -17,13 +17,13 @@ use crate::history::{DiskLeft, What};
 use crate::plan::{self, Stale, StepId, Vol};
 
 pub fn act(world: &World, step: StepId, vol: Vol, op: Stale) {
-    let skipped = || world.history.push(What::Skipped { step });
-    let Some(former) = world.control.former(vol) else { return skipped() };
+    let skipped = |why: &str| world.history.push(What::Skipped { step, why: why.into() });
+    let Some(former) = world.control.former(vol) else { return skipped("the volume has no replaced holder") };
     let on = former.on;
     let lost = world.history.events()[former.since..].iter().any(|e| matches!(e.what, What::Down { boot, disk } if boot.node == on && disk != DiskLeft::Whole));
-    let Some(node) = world.node(on).filter(|n| !lost && n.boot().is_some()) else { return skipped() };
+    let Some(node) = world.node(on).filter(|n| !lost && n.boot().is_some()) else { return skipped("the replaced holder's machine died, or its daemon is down") };
     if matches!(op, Stale::Io(_)) && !former.guest {
-        return skipped();
+        return skipped("the replaced holder's guest has stopped");
     }
     world.history.push(What::Stale { step });
     let mut volume = former.volume;

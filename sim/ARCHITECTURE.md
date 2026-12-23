@@ -148,9 +148,19 @@ does. A bug that needs the ublk driver, the NBD wire or an interleaving of bare 
 glidefs-sim run --seeds 0..1000 [--jobs N]   # each seed in its own process; prints failures, writes them to failures/
 glidefs-sim replay <file|seed>               # same story, readable
 glidefs-sim shrink <file>                    # the shortest plan with the same violation key
-glidefs-sim exam                             # every reintroduced bug must be found
+sim/lab.py exam                              # every reintroduced bug must be found (EXAM.md)
 ```
 
-A failure file is the plan, the seed and the violation. A seed alone replays only on the same build; the plan is what a regression test keeps.
+A failure is three files: the plan with its seed and violation (`.json`), the whole story as a person reads it with GlideFS's own log lines where they
+happened (`.txt`), and its events (`.events.jsonl`). A seed alone replays only on the same build; the plan is what a regression test keeps. Read the
+`.txt` first: `>>` marks the event that broke the promise, `*` the steps the violation names, `|` a line GlideFS logged.
+
+`sim/lab.py run A..B` does it on E2B machines: one build for each state of the tree, kept, then many machines, every failure brought home to
+`~/.cache/glidefs-sim/runs/`, and one `summary.txt`. `sim/lab.py replay` and `shrink` use the same kept build, so a second look takes seconds.
+
+A green run says only that what was tried held, so a run also says what it tried: for each kind of step how many found something to act on and why the
+others did not (a step that did nothing says why in the story), and which situations of the table above never came up. A run of 1,000 stories or more in
+which a situation never came up, or half the steps of a kind did nothing, fails (`TESTED TOO LITTLE`). In 12-2026 70% of guest I/O had been skipped
+through thousands of green stories.
 Every failure is one of three things, and the triage says which: a GlideFS bug (fix it, keep the shrunk plan as a test), a simulator bug (fix the layer that
 lied), or a promise GlideFS never made (correct the rule here and in `ARCHITECTURE.md`, with the contract's text). Never a retry, never an ignore list.

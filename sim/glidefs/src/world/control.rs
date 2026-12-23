@@ -45,8 +45,8 @@ use crate::history::{Answer, Boot, History, PAGE, Request, Token, What};
 use crate::plan::{self, NodeId, Source, StepId, VOLUME_PAGES, Vol};
 use hyper::Method;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -66,6 +66,8 @@ const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
 pub struct Control {
     /// Locked only to read or write it: never around a call.
     state: Mutex<State>,
+    /// Told of each takeover in [`State::replaced`].
+    replaces: Condvar,
     /// One act of a volume at a time, as instd has one actor for each: held around its calls.
     rows: Mutex<BTreeMap<Vol, Arc<Mutex<()>>>>,
     /// The deliveries on their way beside the caller's own requests.
@@ -85,6 +87,8 @@ struct State {
     leases: BTreeMap<(NodeId, u32), u64>,
     /// Who each volume was last taken from and not given back to.
     former: BTreeMap<Vol, Former>,
+    /// The takeovers whose old holder is on its own, or that came to nothing.
+    replaced: BTreeSet<StepId>,
     /// The writer each volume's last `cache_lost` refusal named, as a rollback sends it back.
     refused: BTreeMap<Vol, String>,
     /// The requests sent about each volume that the network can still deliver, oldest first, and no more than [`REMEMBERED`].
@@ -235,6 +239,22 @@ pub(super) enum Life {
     Retired,
 }
 
+impl Life {
+    fn name(&self) -> &'static str {
+        match self {
+            Life::Absent => "absent",
+            Life::Making(_) => "being made",
+            Life::Attached { .. } => "attached",
+            Life::Detached => "detached",
+            Life::Detaching => "being detached",
+            Life::Purging => "being purged",
+            Life::Aborting { .. } => "being cleaned up after a failed create",
+            Life::Abandoned => "abandoned by its caller",
+            Life::Retired => "retired",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Making {
     op: plan::Control,
@@ -349,6 +369,7 @@ impl Control {
     pub fn new() -> Control {
         Control {
             state: Mutex::default(),
+            replaces: Condvar::new(),
             rows: Mutex::default(),
             flying: Mutex::default(),
             #[cfg(test)]
@@ -362,6 +383,16 @@ impl Control {
 
     pub(super) fn former(&self, vol: Vol) -> Option<Former> {
         self.state().former.get(&vol).cloned()
+    }
+
+    fn has_replaced(&self, takeover: StepId) {
+        self.state().replaced.insert(takeover);
+        self.replaces.notify_all();
+    }
+
+    /// Wait until `takeover` has replaced the volume's holder, or has ended without doing so.
+    pub(super) fn wait_replaced(&self, takeover: StepId) {
+        drop(self.replaces.wait_while(self.state(), |s| !s.replaced.contains(&takeover)).expect("no thread dies holding the control plane"));
     }
 
     /// The former holder's instd has stopped the VM.
@@ -443,9 +474,17 @@ impl Control {
         run.op = op;
         self.act(&mut run, &mut v, op);
         self.save(vol, &v);
-        if run.calls == 0 {
-            world.history.push(What::Skipped { step: step.id });
+        if matches!(op, plan::Control::Takeover { .. }) {
+            self.has_replaced(step.id);
         }
+        if run.calls == 0 {
+            world.history.push(What::Skipped { step: step.id, why: format!("the volume is {}: {op:?} asks for nothing", v.life.name()) });
+        }
+    }
+
+    /// How the volume stands with its caller, for a person to read.
+    pub fn stands(&self, vol: Vol) -> &'static str {
+        self.volume(vol).life.name()
     }
 
     fn row(&self, vol: Vol) -> Arc<Mutex<()>> {
@@ -487,7 +526,10 @@ impl Control {
         match v.life {
             Life::Making(_) | Life::Aborting { .. } | Life::Purging | Life::Detaching => v.life = Life::Abandoned,
             Life::Attached { .. } if v.owed.is_some() => v.owed = None,
-            _ => return run.world.history.push(What::Skipped { step: run.step }),
+            _ => {
+                let why = format!("the volume is {}, so nothing is unfinished", v.life.name());
+                return run.world.history.push(What::Skipped { step: run.step, why });
+            }
         }
         self.save(run.vol, &v);
         let used = matches!(v.life, Life::Attached { .. });
@@ -504,7 +546,7 @@ impl Control {
             i.map(|i| (i, sent[i].clone()))
         };
         let Some((i, sent)) = found else {
-            return run.world.history.push(What::Skipped { step: run.step });
+            return run.world.history.push(What::Skipped { step: run.step, why: "no request of the volume was sent that long ago".into() });
         };
         if let Some(s) = self.state().sent.get_mut(&run.vol).and_then(|all| all.get_mut(i)) {
             s.held = false;
@@ -516,7 +558,7 @@ impl Control {
         } else if run.up(late.node).is_some() {
             arrive(&run.world.nodes[usize::from(late.node)], &run.world.history, run.vol, &late);
         } else {
-            run.world.history.push(What::Skipped { step: run.step });
+            run.world.history.push(What::Skipped { step: run.step, why: "the node it was sent to is down".into() });
         }
     }
 
@@ -597,6 +639,15 @@ impl Control {
             Life::Attached { on, .. } if run.up(on).is_some() => Some(on),
             _ => None,
         };
+        // The story counts on a volume whose create or fork failed, or had nothing to fork: its owner asks for one again, a blank one. Not in the
+        // step whose first calls cleared the failed one away.
+        let gone = matches!(v.life, Life::Absent) && run.calls == 0;
+        let op = match op {
+            Op::Attach { on } | Op::Takeover { to: on, .. } if gone => Op::Create { on },
+            Op::Snapshot | Op::Drain | Op::Resize { .. } | Op::Promote { .. } if gone => Op::Create { on: v.home },
+            asked => asked,
+        };
+        run.op = op;
         match op {
             // `VolumeManager::place`: a named volume is adopted by attach, never created.
             Op::Create { on } if matches!(v.life, Life::Retired) && run.up(on).is_some() => {
@@ -935,6 +986,7 @@ impl Control {
             let since = run.world.history.events().len();
             self.state().former.insert(run.vol, Former { on, volume: v.clone(), guest, since });
         }
+        self.has_replaced(run.step);
         let mut got = self.attach(run, v, to, token, v.bytes);
         if let Got::Refused { code, named: Some(named), .. } = &got
             && code == "cache_lost"

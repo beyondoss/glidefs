@@ -1,21 +1,17 @@
 # The exam: would the simulator have found the bugs we had?
 
-`sim/exam.sh` puts one past bug back (a `mut_*` feature, off by default), builds the simulator with it, and runs random stories until the bug's
-`(rule, kind)` shows or 1000 stories have run. The simulator may block a release only once every row it can reach is found.
+`sim/lab.py exam` puts one past bug back (a `mut_*` feature, off by default; the list is `sim/bugs.tsv`), builds the simulator with it, and runs
+random stories until the bug's `(rule, kind)` shows or 1000 stories have run. The simulator may block a release only once every row it can reach
+is found.
 
 ## Running it
 
-    ~/.cache/tmp/gfs-e2b.sh --worktree <tree> --name exam -- "sim/exam.sh bug22 bug23 362"   # some bugs
-    SEEDS=1000 sim/exam.sh                                                                  # all 42 it scores
+    sim/lab.py exam                    # all of them, on 8 machines
+    sim/lab.py exam bug22 bug23 362    # some
 
-A script, not a subcommand: a bug is a cargo feature, so each is another binary, and the binary cannot build itself.
-
-A bug counts as found at a seed that (1) breaks a promise of the bug's `(rule, kind)`, (2) breaks nothing in the build without the bug, and
-(3) whose plan, under 20 other schedules, the build without the bug does not break that way. A mutant reorders a story, so (2) alone would
-credit a bug both builds have. A failure under another key is not a find.
-
-Cost, debug build on 4 cores: about 60 s to build each bug and 140 s for 1000 stories of a miss, so about 2.5 hours for all of them, and about
-20 minutes across twelve 4-core machines. A found bug stops early. One machine of about 23 minutes holds four bugs.
+A bug counts as found at a story that breaks a promise of the bug's `(rule, kind)`, and whose plan the build without the bug does not break that
+way, neither as it was run nor under 20 other schedules: a mutant reorders a story, so one seed alone can land on a bug both builds have. A
+failure under another key is not a find. The answers, and what each find looked like, go to `~/.cache/glidefs-sim/exams/<date>/`.
 
 Never in a release build: every `mut_*` is off by default (`default = []` in both crates), no workflow or script that builds a release names
 one, and `scripts/gates/gate-mutants.py` requires each to have a row and a Rust test that fails under it. That last rule is a gate on the tree;

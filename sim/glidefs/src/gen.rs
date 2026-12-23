@@ -38,8 +38,8 @@ struct Guess {
     home: Home,
     snapshots: u8,
     grown: u32,
-    /// Somebody else held it before a takeover, and may not know.
-    replaced: bool,
+    /// Who held it before a takeover and has not been given it back: it may not know.
+    replaced: Option<NodeId>,
 }
 
 /// A write of `Own`, which a later write may repeat. `garbage`: every page of it was written over since, or its volume purged.
@@ -343,7 +343,10 @@ impl Gen {
             (_, Home::On(n)) => n,
             _ => self.node(),
         };
-        let replaces = matches!((op, self.vols[v].home), (Control::Takeover { to, .. }, Home::On(n)) if n != to);
+        let replaces = match (op, self.vols[v].home) {
+            (Control::Takeover { to, .. }, Home::On(n)) if n != to => Some(n),
+            _ => None,
+        };
         // The network keeps one of the requests this makes, instd dies before it has finished, or one of an earlier call's arrives again.
         if self.on(17) && self.chance(10) {
             let nth = self.below(3) as u8;
@@ -357,18 +360,21 @@ impl Gen {
         if self.on(18) && self.chance(10) {
             self.deliver(vol);
         }
-        if replaces {
-            self.vols[v].replaced = true;
+        if replaces.is_some() {
+            self.vols[v].replaced = replaces;
             if self.on(15) && self.chance(60) {
                 self.stale_burst(vol);
             }
         }
         let g = &mut self.vols[v];
         match op {
-            Control::Create { on } | Control::Fork { on, .. } => *g = Guess { home: Home::On(on), snapshots: 0, grown: 0, replaced: false },
-            Control::Attach { on } | Control::Takeover { to: on, .. } => g.home = Home::On(on),
+            Control::Create { on } | Control::Fork { on, .. } => *g = Guess { home: Home::On(on), snapshots: 0, grown: 0, replaced: None },
+            Control::Attach { on } | Control::Takeover { to: on, .. } => {
+                g.home = Home::On(on);
+                g.replaced = g.replaced.filter(|&former| former != on);
+            }
             Control::Detach => g.home = Home::Detached,
-            Control::Purge => (g.home, g.replaced) = (Home::Absent, false),
+            Control::Purge => (g.home, g.replaced) = (Home::Absent, None),
             Control::Snapshot => g.snapshots += 1,
             Control::Promote { base, .. } => self.bases = self.bases.max(base + 1),
             Control::Resize { grow_pages } => g.grown += grow_pages,
@@ -855,7 +861,7 @@ pub fn plan(seed: u64) -> Plan {
     let mut profile = profile(&mut rng);
     profile.bless = bless::rate(seed);
     let setup = setup(&mut rng);
-    let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: false };
+    let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: None };
     let (free, steps, written) = (BTreeMap::new(), Vec::new(), Vec::new());
     let mut g = Gen { rng, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
     g.call(0, Control::Create { on: 0 });
@@ -889,7 +895,7 @@ pub fn plan(seed: u64) -> Plan {
                 g.shape(shape);
             }
         } else {
-            let replaced: Vec<Vol> = (0..g.vols.len()).filter(|&v| g.vols[v].replaced).map(|v| v as Vol).collect();
+            let replaced: Vec<Vol> = (0..g.vols.len()).filter(|&v| g.vols[v].replaced.is_some()).map(|v| v as Vol).collect();
             if g.on(15)
                 && g.chance(10)
                 && let Some(vol) = g.pick(&replaced)

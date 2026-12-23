@@ -141,7 +141,7 @@ pub fn abandon(world: &World, step: StepId, base: u8) {
         free
     };
     if !claimed {
-        return world.history.push(What::Skipped { step });
+        return world.history.push(What::Skipped { step, why: "a collector or another bless of the base runs".into() });
     }
     world.history.push(What::Abandon { step, base });
     let end = command(world, Proc(PROC + step), base, None, move |link| async move {

@@ -87,7 +87,7 @@ fn refused(calls: &Calls, request: Request, code: &str) -> bool {
 
 /// A second caller that knows what `of` knows, to do to GlideFS what `of` has not heard about.
 fn rival(of: &Control) -> Control {
-    Control { state: Mutex::new(of.state().clone()), rows: Mutex::default(), flying: Mutex::default(), lose: Mutex::default() }
+    Control { state: Mutex::new(of.state().clone()), replaces: Condvar::new(), rows: Mutex::default(), flying: Mutex::default(), lose: Mutex::default() }
 }
 
 fn lose(control: &Control, requests: &[Request]) {
@@ -396,7 +396,7 @@ fn an_abandon_waits_for_the_bless_of_its_base() {
             super::super::bless::abandon(world, 102, 0);
             blessing.join().expect("the bless");
         });
-        assert!(s.world.history.events().iter().any(|e| matches!(e.what, What::Skipped { step: 102 })));
+        assert!(s.world.history.events().iter().any(|e| matches!(e.what, What::Skipped { step: 102, .. })));
     });
 }
 

@@ -275,6 +275,22 @@ unsafe extern "C" fn sched_getaffinity(pid: libc::pid_t, size: size_t, set: *mut
     if r < 0 { -1 } else { 0 }
 }
 
+/// A thread asks for its cores. The kernel would look its simulated number up among the machine's real threads: "No such process" in most plays, and
+/// in some a stranger pinned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sched_setaffinity(pid: libc::pid_t, size: size_t, set: *const libc::cpu_set_t) -> c_int {
+    // SAFETY: the caller's set of `size` bytes, as libc's contract.
+    let ours = enter(|_| size > 0 && unsafe { *set.cast::<u8>() } & 0b1111 != 0);
+    let answer = match ours {
+        Some(true) => 0,
+        // None of the four cores `sched_getaffinity` describes.
+        Some(false) => -i64::from(libc::EINVAL),
+        // SAFETY: the caller's arguments, unchanged.
+        None => unsafe { raw::syscall(libc::SYS_sched_setaffinity, [i64::from(pid), size as i64, set as i64, 0, 0, 0]) },
+    };
+    if errno_result(answer) < 0 { -1 } else { 0 }
+}
+
 // --- facts of the machine ---
 //
 // What a run may learn from the machine is simulated, constant or refused. These two are libc's answers that differ between two plays of a seed, or

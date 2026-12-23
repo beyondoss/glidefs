@@ -52,8 +52,8 @@ pub enum What {
     GaveUp { step: StepId, vol: Vol, used: bool },
     /// A handoff: the device keeps the guest's unanswered request of `step` and gives it to `on`, the successor.
     Reissued { step: StepId, on: Boot },
-    /// The step's target did not exist.
-    Skipped { step: StepId },
+    /// The step had nothing to act on, and why.
+    Skipped { step: StepId, why: String },
     /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.
     NotSimulated { step: StepId },
     Fault { step: StepId, fault: Fault },

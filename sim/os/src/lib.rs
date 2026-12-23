@@ -95,6 +95,11 @@ pub fn random() -> u64 {
     sched::random()
 }
 
+/// The process the calling thread belongs to.
+pub fn current() -> Proc {
+    sched::proc()
+}
+
 /// Virtual time since the run began.
 pub fn now() -> std::time::Duration {
     sched::now()

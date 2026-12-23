@@ -855,7 +855,7 @@ impl Rule for Progress {
                     }
                 }
             }
-            What::Skipped { step } => {
+            What::Skipped { step, .. } => {
                 self.ios.remove(step);
             }
             What::Stale { step } => {

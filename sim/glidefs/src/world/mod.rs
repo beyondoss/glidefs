@@ -93,7 +93,7 @@ impl World {
         match &s.act {
             Act::Guest(vol, io) => match self.guests_node(*vol) {
                 Some(node) => self.guest(node, s.id, *vol, *io),
-                None => self.history.push(What::Skipped { step: s.id }),
+                None => self.history.push(What::Skipped { step: s.id, why: format!("the volume is {}, so no guest runs", self.control.stands(*vol)) }),
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
             Act::Stale(vol, op) => stale::act(self, s.id, *vol, *op),
@@ -127,7 +127,10 @@ impl World {
         if node.succeeding() {
             node.wait_up(DEADLINE);
         }
-        let Some(on) = node.boot().filter(|_| guest::offered(node.guest_path(), io)) else { return self.history.push(What::Skipped { step }) };
+        let Some(on) = node.boot().filter(|_| guest::offered(node.guest_path(), io)) else {
+            let why = if node.boot().is_none() { "the daemon is down" } else { "this guest path does not send it" };
+            return self.history.push(What::Skipped { step, why: why.into() });
+        };
         // No hooked call between the boot read above and the call, so the event names the boot that gets it.
         self.history.push(What::Io { step, vol, on, io });
         let answer = match node.io(vol, step, io, DEADLINE) {
@@ -136,7 +139,7 @@ impl World {
             Some(IoReply::Died) => return,
             // The guest runs on and its device is there, so a daemon that serves no such volume fails the request.
             None if self.control.running(vol) == Some((node.id, node.restarts())) => Answer::IoError("no export serves the device".into()),
-            None => return self.history.push(What::Skipped { step }),
+            None => return self.history.push(What::Skipped { step, why: "the guest stopped while it was sent".into() }),
         };
         self.history.push(What::Answer { step, call: 0, answer });
     }

@@ -2,6 +2,7 @@
 mod check;
 mod r#gen;
 mod history;
+mod logs;
 mod plan;
 mod runner;
 mod shrink;
@@ -59,6 +60,9 @@ enum Sub {
         /// The history as JSON, one event to a line.
         #[arg(long)]
         events: bool,
+        /// With what GlideFS logs, where it happened.
+        #[arg(long)]
+        logs: bool,
         #[command(flatten)]
         how: How,
     },
@@ -144,13 +148,13 @@ fn command(what: Sub) -> Result<ExitCode, String> {
             let run = runner::Run { seeds, jobs: how.jobs(), twice_one_in, for_time, failures: "failures".into() };
             Ok(ExitCode::from(u8::from(!runner::run(&how.runner()?, &run))))
         }
-        Sub::Replay { target, events, how } => {
+        Sub::Replay { target, events, logs, how } => {
             let (plan, _) = runner::load(&target)?;
             let outcome = how.runner()?.story(&plan).ok_or("interrupted")?;
             let out = if events {
-                outcome.history.iter().map(|e| serde_json::to_string(e).expect("an event is JSON") + "\n").collect()
+                runner::events_json(&outcome)
             } else {
-                tell(&plan, &outcome)
+                tell(&plan, &outcome, logs)
             };
             // A reader that stops early (`| head`) is not an error.
             drop(std::io::stdout().write_all(out.as_bytes()));
@@ -244,6 +248,7 @@ fn one() -> ! {
     let plan: Plan = serde_json::from_reader(std::io::stdin().lock()).expect("a plan on stdin");
     let selftest = selftest();
     history::tap(|e| send(&Msg::Event(e.clone())));
+    tracing::subscriber::set_global_default(logs::Logs(send)).expect("nothing else listens");
     let report = std::panic::take_hook();
     // Every panic is a finding, on whatever thread and whether or not the story goes on; it is said at once, for the process may not.
     std::panic::set_hook(Box::new(move |panic| {
@@ -277,6 +282,7 @@ fn one() -> ! {
         panics: glidefs::task::panic_count(),
         reach: r#gen::reach(&history).into_iter().map(|(k, n)| (k.to_owned(), n)).collect(),
         unbuilt: r#gen::unbuilt(&plan, &history).into_iter().map(str::to_owned).collect(),
+        steps: runner::steps(&plan, &history),
     }));
     std::process::exit(0)
 }
@@ -423,7 +429,7 @@ fn line(at: impl Into<String>, vol: Option<Vol>, step: Option<StepId>, text: Str
     Line { at: at.into(), vol: vol.map(volume).unwrap_or_default(), step, text }
 }
 
-fn tell(plan: &Plan, outcome: &Outcome) -> String {
+pub fn tell(plan: &Plan, outcome: &Outcome, logs: bool) -> String {
     let boot = |b: Boot| format!("node{}#{}", b.node, b.boot);
     let act = |id: StepId| plan.steps.iter().find(|s| s.id == id).map(|s| &s.act);
     let violation = outcome.violation.as_ref();
@@ -434,10 +440,17 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
     let mut out = format!("seed {}, {} node(s), {} steps, build {}\n\n", plan.seed, plan.nodes, plan.steps.len(), runner::COMMIT);
     let row = |mark: &str, time: String, l: Line| {
         let step = l.step.map(|s| format!("s{s}")).unwrap_or_default();
-        format!("{mark:2} {time:>11}  {:8} {:7} {step:5} {}\n", l.at, l.vol, l.text).trim_end().to_owned() + "\n"
+        format!("{mark:3} {time:>11}  {:8} {:7} {step:5} {}\n", l.at, l.vol, l.text).trim_end().to_owned() + "\n"
     };
-    out += &format!("{:2} {:>11}  {:8} {:7} step\n", "", "seconds", "where", "volume");
+    out += &format!("{:3} {:>11}  {:8} {:7} step\n", "", "seconds", "where", "volume");
+    let mut logs = outcome.logs.iter().filter(|_| logs).peekable();
+    let mut say = |out: &mut String, until: Duration| {
+        while let Some(l) = logs.next_if(|l| l.at <= until) {
+            *out += &row("  |", format!("{:.6}", l.at.as_secs_f64()), line(l.boot().map(boot).unwrap_or_default(), None, None, l.text.clone()));
+        }
+    };
     for (i, e) in outcome.history.iter().enumerate() {
+        say(&mut out, e.at);
         let l = match &e.what {
             What::Io { step, vol, on, io } => {
                 let first = match io {
@@ -467,7 +480,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 };
                 line(on, vol, Some(*step), format!("  -> {answer}   ({what})"))
             }
-            What::Skipped { step } => {
+            What::Skipped { step, why } => {
                 let (vol, what) = match act(*step) {
                     Some(Act::Guest(v, io)) => (Some(*v), io_text(*step, *io)),
                     Some(Act::Stale(v, Stale::Io(io))) => (Some(*v), format!("stale {}", io_text(*step, *io))),
@@ -479,7 +492,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                     Some(Act::Chaos(f)) => (None, fault_text(*f, plan.nodes)),
                     None => (None, String::new()),
                 };
-                line("", vol, Some(*step), format!("skipped, nothing to act on: {what}"))
+                line("", vol, Some(*step), format!("skipped: {what}   ({why})"))
             }
             What::Fault { step, fault } => line("", None, Some(*step), format!("FAULT {}", fault_text(*fault, plan.nodes))),
             What::Rotted { node, file, page, .. } => {
@@ -516,6 +529,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
         let mark = if broke == Some(i) { ">>" } else if l.step.is_some_and(|s| marked.contains(&s)) { "*" } else { "" };
         out += &row(mark, format!("{:.6}", e.at.as_secs_f64()), l);
     }
+    say(&mut out, Duration::MAX);
     for ((step, _), (on, vol, what, _)) in asked {
         out += &row("", "never".into(), line(on, Some(vol), Some(step), format!("  -> no answer   ({what})")));
     }
@@ -564,7 +578,7 @@ mod tests {
         .collect();
         let violation = check::judge(&history).expect_err("page 14 was written");
         let outcome = Outcome { violation: Some(violation), history, ..Outcome::default() };
-        let told = tell(&Plan { seed: 9, nodes: 1, setup: Setup::default(), steps: Vec::new() }, &outcome);
+        let told = tell(&Plan { seed: 9, nodes: 1, setup: Setup::default(), steps: Vec::new() }, &outcome, false);
         let has = |mark: &str, text: &str| told.lines().any(|l| l.starts_with(mark) && l.ends_with(text));
         assert!(has("* ", "node0#1  vol-0   s3    read 3 pages at 12"), "{told}");
         assert!(has("  ", "node0#1  vol-0   s2    write 3 pages at 12 [w2]") || has("* ", "s2    write 3 pages at 12 [w2]"), "{told}");
