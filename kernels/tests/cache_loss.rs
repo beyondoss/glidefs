@@ -1,7 +1,7 @@
 //! `glidefs_kernels::cache_loss` (bug 22): the attach's verdict over the head's writer mark and the cache directory's own attach id, called as the
 //! router calls it. Each test states a theorem of the module; `mut_cache_loss_today` turns the first three red.
 
-use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark, may_make_head, map_still_current, superseded};
+use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark, may_make_head, resident_on_create, OnCreate, map_still_current, superseded};
 use glidefs_kernels::handoff_phase::{Gate, Phase, WritesEnded, writes_ended};
 use glidefs_kernels::head_kernel::{Class, Head, Life, Manifest, create};
 
@@ -151,10 +151,10 @@ fn the_same_node_coming_back_is_not_superseded() {
 #[test]
 fn no_head_is_made_over_a_directory_that_served() {
     for owed in [None, Some(0), Some(3)] {
-        assert!(!may_make_head(true, false, owed), "a boot, a retry or an attach over a directory that has served");
-        assert!(may_make_head(false, false, owed) && may_make_head(false, true, owed));
+        assert!(!may_make_head(true, false, false, owed), "a boot, a retry or an attach over a directory that has served");
+        assert!(may_make_head(false, false, false, owed) && may_make_head(false, false, true, owed));
     }
-    assert!(may_make_head(true, true, Some(0)), "an explicit create over a directory that owes nothing");
+    assert!(may_make_head(true, false, true, Some(0)), "an explicit create over a directory that owes nothing");
 }
 
 /// `mut_reread_not_judged`: the head a lost CAS reads again is not seized over when it was written since the map was read.
@@ -171,8 +171,25 @@ fn a_head_written_since_the_map_was_read_is_not_current() {
 /// `mut_create_ignores_what_is_owed`: writes that exist only in this directory are not an explicit create's to remove.
 #[test]
 fn a_create_over_a_directory_that_owes_is_refused() {
-    assert!(!may_make_head(true, true, Some(1)));
-    assert!(!may_make_head(true, true, None));
+    assert!(!may_make_head(true, false, true, Some(1)));
+    assert!(!may_make_head(true, false, true, None));
+}
+
+/// `mut_recovery_makes_head`: a volume that is recovered had a head, record or no record.
+#[test]
+fn a_recovery_makes_no_head() {
+    for served in [false, true] {
+        assert!(!may_make_head(served, true, false, None));
+    }
+}
+
+/// `mut_resident_answers_any_create`: an export of a volume that is gone answers no create.
+#[test]
+fn only_the_heads_incarnation_answers_a_create() {
+    assert_eq!(resident_on_create(Some(7), 7, 3), OnCreate::Answers);
+    assert_eq!(resident_on_create(Some(8), 7, 3), OnCreate::Close);
+    assert_eq!(resident_on_create(None, 7, 0), OnCreate::Close);
+    assert_eq!(resident_on_create(None, 7, 1), OnCreate::Refuse);
 }
 
 // ---- a publish of bytes the local files may lose ------------------------------------------------------------------------------------

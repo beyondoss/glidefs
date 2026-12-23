@@ -619,6 +619,14 @@ async fn create_or_attach_volume(
     // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
     let mut looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
+    // A create is a new volume: an export kept of a volume that is gone never answers it.
+    if intent == Intent::Create && looked_up.is_some() {
+        match router.close_gone_resident(name).await {
+            Ok(true) => looked_up = None,
+            Ok(false) => {}
+            Err(e) => return refusal(name, e),
+        }
+    }
     if let Some(export) = looked_up.take() {
         if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
             // An older incarnation than the caller's current record is superseded, not a stale record: closed here, opened again below.
@@ -831,7 +839,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant }, attempt.as_ref(), Some(who), &hold)
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false }, attempt.as_ref(), Some(who), &hold)
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -6500,7 +6508,7 @@ mod tests {
         let pool = config.s3_prefix.clone().unwrap_or_else(|| "vol1".to_string());
         let hold = router.hold_attach("vol1").unwrap();
         let a = router.begin_unsaved("vol1", &pool, 1, 1);
-        let intake = crate::block::router::Intake { base: src.base, head: None, grant: None };
+        let intake = crate::block::router::Intake { base: src.base, ..Default::default() };
         let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
         router.stamp_writer("vol1", &a);
         assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
