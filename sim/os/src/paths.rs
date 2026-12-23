@@ -159,7 +159,8 @@ impl How {
     }
 }
 
-/// The path to ask the kernel about.
+/// The path to ask the kernel about. Held on the stack, whatever its size (see [`Buf`]).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Seen {
     Asked(*const c_char),
     Rooted(Buf),
