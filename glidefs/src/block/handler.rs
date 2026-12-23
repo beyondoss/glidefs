@@ -741,7 +741,7 @@ impl BlockHandler {
                 }
                 let fetched = self.fetch_within(started, idx, self.cache.resolve_block_for_backfill(
                     &claim,
-                    self.clean_cache.as_ref(),
+                    &self.clean_cache,
                     &self.pack_index_cache,
                     &self.volume_manifest,
                     &self.content_store,
@@ -1029,7 +1029,7 @@ impl BlockHandler {
                 // Fetch prior data from S3 while holding the claim.
                 let fetched = self.fetch_within(started, idx, self.cache.resolve_block_for_backfill(
                     &claim,
-                    self.clean_cache.as_ref(),
+                    &self.clean_cache,
                     &self.pack_index_cache,
                     &self.volume_manifest,
                     &self.content_store,
@@ -1177,7 +1177,7 @@ impl BlockHandler {
             .read(
                 offset,
                 clamped_len as usize,
-                self.clean_cache.as_ref(),
+                &self.clean_cache,
                 &self.pack_index_cache,
                 &self.volume_manifest,
                 &self.content_store,
@@ -1259,7 +1259,7 @@ impl BlockHandler {
             .read(
                 offset,
                 clamped_len as usize,
-                self.clean_cache.as_ref(),
+                &self.clean_cache,
                 &self.pack_index_cache,
                 &self.volume_manifest,
                 &self.content_store,
@@ -1964,7 +1964,7 @@ impl BlockHandler {
             .resolve_read_plan(
                 offset,
                 length as usize,
-                self.clean_cache.as_ref(),
+                &self.clean_cache,
                 &self.pack_index_cache,
                 &self.volume_manifest,
                 &self.content_store,

@@ -10,7 +10,7 @@ use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use tempfile::TempDir;
 
-use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::handler::{BackfillEvent, BackfillStep, BackfillSyncPoints, BlockHandler};
 use glidefs::block::metrics::ExportMetrics;
 use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
@@ -78,7 +78,7 @@ async fn setup_cold_fork_with_sync(
     ContentStore,
     Arc<PackIndexCache>,
     Arc<parking_lot::RwLock<VolumeManifest>>,
-    Arc<SimpleBlockCache>,
+    Arc<dyn BlockCache>,
     TempDir,
 ) {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -316,7 +316,7 @@ async fn probe_resolve_after_cas_before_pwrite() {
     // Now simulate Writer B calling resolve_block_for_backfill while
     // block is CLEAN (A claimed) but SSD has no data (A hasn't pwritten).
     let prior = cache2
-        .resolve_block_unclaimed(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
+        .resolve_block_unclaimed(0, &cc2, &pic2, &vm2, &cs2, Some(&m2))
         .await
         .expect("resolve should succeed");
 
@@ -371,7 +371,7 @@ async fn probe_locate_skips_clean_block() {
     // Writer B resolves. Block is CLEAN. locate_block should skip hot path
     // and fetch from S3 (returning 0xBB).
     let prior = cache2
-        .resolve_block_unclaimed(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
+        .resolve_block_unclaimed(0, &cc2, &pic2, &vm2, &cs2, Some(&m2))
         .await
         .unwrap();
 
@@ -411,7 +411,7 @@ async fn probe_locate_reads_dirty_block_from_ssd() {
     // Writer B resolves. Block is DIRTY. locate_block hot path should read
     // from SSD and return Writer A's data (0xDD), not S3 data (0xCC).
     let prior = cache2
-        .resolve_block_unclaimed(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
+        .resolve_block_unclaimed(0, &cc2, &pic2, &vm2, &cs2, Some(&m2))
         .await
         .unwrap();
 
@@ -448,7 +448,7 @@ async fn probe_read_fast_path_rejects_clean() {
     // Read through the full path — should NOT return zeros from the sparse SSD.
     // Should fall through to S3 and return 0xEE.
     let result = cache2
-        .read(0, BLOCK_SIZE, cc2.as_ref(), &pic2, &vm2, &cs2, &m2)
+        .read(0, BLOCK_SIZE, &cc2, &pic2, &vm2, &cs2, &m2)
         .await
         .unwrap();
 
@@ -649,7 +649,7 @@ async fn probe_read_after_flush_eviction_fetches_s3() {
 
     // Read should fetch from S3 and return 0xDD.
     let result = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert!(
@@ -689,7 +689,7 @@ async fn probe_read_clean_block_fetches_s3() {
 
     // Full async read should return S3 data, not sparse zeros.
     let result = cache2
-        .read(0, BLOCK_SIZE, cc2.as_ref(), &pic2, &vm2, &cs2, &m2)
+        .read(0, BLOCK_SIZE, &cc2, &pic2, &vm2, &cs2, &m2)
         .await
         .unwrap();
     assert!(
@@ -712,7 +712,7 @@ async fn probe_read_dirty_block_returns_written_data() {
     cache.write(0, &data).unwrap();
 
     let result = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert_eq!(&result[..], &data[..], "read of DIRTY block returns written data");
@@ -860,10 +860,10 @@ async fn crash_recover_flush_cold_read() {
         let (reader, cs, pic, vm, cc, m) =
             super::create_cold_reader(&dir3, "crash-e2e", Arc::clone(&s3)).await;
 
-        let b0 = reader.read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m).await.unwrap();
+        let b0 = reader.read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m).await.unwrap();
         assert!(b0.iter().all(|&b| b == 0xEE), "block 0 survived crash+recovery+flush");
 
-        let b1 = reader.read(BLOCK_SIZE as u64, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m).await.unwrap();
+        let b1 = reader.read(BLOCK_SIZE as u64, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m).await.unwrap();
         assert!(b1.iter().all(|&b| b == 0xFF), "block 1 survived crash+recovery+flush");
     }
 }
@@ -1202,7 +1202,7 @@ async fn rw4_read_during_clean_to_dirty_transition() {
 
     // Read should go to S3, not return zeros.
     let result = cache2
-        .read(0, BLOCK_SIZE, cc2.as_ref(), &pic2, &vm2, &cs2, &m2)
+        .read(0, BLOCK_SIZE, &cc2, &pic2, &vm2, &cs2, &m2)
         .await
         .unwrap();
     assert!(
@@ -1395,7 +1395,7 @@ async fn wf5_write_after_eviction_and_flushing_cleanup() {
 
     // Full async read should fetch from S3.
     let result = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert!(
@@ -1627,7 +1627,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
         let vm = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
-        let cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let cc: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let m = Arc::new(ExportMetrics::new());
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
@@ -1646,7 +1646,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
     let (reader, rcs, rpic, rvm, rcc, rm) =
         super::create_cold_reader(&dir2, "ms1", Arc::clone(&s3) as Arc<dyn ObjectStore>).await;
     let b0 = reader
-        .read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+        .read(0, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
         .await
         .unwrap();
     assert!(
@@ -1691,10 +1691,10 @@ async fn wf7_crc_mismatch_skips_block_retries_next_cycle() {
     let (reader, rcs, rpic, rvm, rcc, rm) =
         super::create_cold_reader(&dir2, "wf7", Arc::clone(&s3)).await;
 
-    let b0 = reader.read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm).await.unwrap();
+    let b0 = reader.read(0, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm).await.unwrap();
     assert!(b0.iter().all(|&b| b == 0xCC), "block 0 has latest data (0xCC). first=0x{:02X}", b0[0]);
 
-    let b1 = reader.read(BLOCK_SIZE as u64, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm).await.unwrap();
+    let b1 = reader.read(BLOCK_SIZE as u64, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm).await.unwrap();
     assert!(b1.iter().all(|&b| b == 0xBB), "block 1 has original data (0xBB). first=0x{:02X}", b1[0]);
 }
 
@@ -1933,7 +1933,7 @@ async fn state_clean_then_evicted_to_np() {
 
     // Verify: sub-block is 0xBB, rest should be 0xAA (from S3 backfill).
     let block = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert_eq!(&block[0..SUB_BLOCK], &sub[..], "sub-block written");
@@ -2356,7 +2356,7 @@ async fn rf03_read_syncing_during_compute() {
 
     // Read block 0 while it's SYNCING.
     let data = cache
-        .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+        .read(0, BLOCK_SIZE, &cc, &pic, &vm, &cs, &m)
         .await
         .unwrap();
     assert!(
@@ -2400,7 +2400,7 @@ async fn rw01_read_during_write_claim() {
 
     // Read: block is CLEAN. Should fall through to S3 (not return zeros).
     let data = cache2
-        .read(0, BLOCK_SIZE, cc2.as_ref(), &pic2, &vm2, &cs2, &m2)
+        .read(0, BLOCK_SIZE, &cc2, &pic2, &vm2, &cs2, &m2)
         .await
         .unwrap();
     assert!(

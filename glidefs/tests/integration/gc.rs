@@ -424,7 +424,7 @@ async fn test_gc_concurrent_with_flush() {
     for i in 0..5usize {
         let offset = (i * BLOCK_SIZE) as u64;
         let data = reader
-            .read(offset, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+            .read(offset, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
             .await
             .unwrap();
         assert_eq!(
@@ -438,7 +438,7 @@ async fn test_gc_concurrent_with_flush() {
     for i in 5..10usize {
         let offset = (i * BLOCK_SIZE) as u64;
         let data = reader
-            .read(offset, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+            .read(offset, BLOCK_SIZE, &rcc, &rpic, &rvm, &rcs, &rm)
             .await
             .unwrap();
         assert_eq!(

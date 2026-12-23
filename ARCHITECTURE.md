@@ -98,6 +98,8 @@ WriteCache ──► is_present(block_idx)?
 
 Multi-block reads fan out with `futures::future::try_join_all()`. Sequential access (3+ consecutive chunk accesses) triggers prefetch of the next pack boundary to hide S3 latency. (`readahead.rs`)
 
+**Read-ahead on a cold miss** (`block/read_window.rs`, `write_cache/read.rs:fetch_with_window`): a miss asks for its block and the pack bytes behind it, 32 MiB, in one range GET. The download is its own task: each block goes into the clean cache and to the reads that wait for it as soon as its bytes are in, so a miss costs the time of its own block, not of the window (`mut_window_handed_over_whole`), and a later miss of the same bytes joins the download instead of asking again. A read waits for a window for 1 s, then asks for exactly its own blocks; from then until that window ends its other blocks are asked for one by one and no new window opens, because the link cannot carry them (`mut_window_never_too_slow`). Without that, a small write to a cold block failed at its 10 s deadline on a link below ~27 Mbit/s. At most 16 windows are open at once per store. The bytes come through `BoundedStore` as they arrive (`AsItArrives`), each piece waited for within the request bound; a window that breaks off is not asked for again, the reads that waited ask for themselves.
+
 **Parallel prefetch on cache miss**: On the first cache miss for a chunk, ALL pack indices for that chunk are fetched in parallel (up to N concurrent S3 range-reads). This collapses N sequential round-trips into 1 parallel batch (~50ms). (`write_cache/read.rs:resolve_block`)
 
 ### Background Sync (S3 upload)
@@ -1443,6 +1445,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | File | Purpose |
 |------|---------|
 | `block/scrubber.rs` | Background hash verification for CleanCache entries; evicts mismatches for re-fetch from S3 |
+| `block/read_window.rs` | Read-ahead of a cold miss: one range GET whose blocks are handed over as they arrive |
 | `block/readahead.rs` | Sequential read detection (ring buffer) and pack index prefetch |
 | `block/capacity_monitor.rs` | `statvfs` polling every 5s; warns ≥80%, pressure-flushes dirtiest exports ≥90% |
 | `block/write_trace.rs` | Optional binary trace recorder (GLIDETRC format): every write/trim/zero (`GLIDEFS_WRITE_TRACE_DIR`) with µs timestamps, for offline analysis; zero cost when disabled. |
