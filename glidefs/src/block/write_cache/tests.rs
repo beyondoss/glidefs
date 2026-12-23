@@ -6240,7 +6240,7 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     m.append_pack(0, theirs, None);
     let (head, _) = peer.current().await;
     let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
-    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys, ahead_of_disk: false }).await.unwrap();
     // This writer's flush: its pack is named at slot 1, which the head has passed.
     h.cache.write(4096, b"mine").unwrap();
     match h.try_flush().await {
@@ -6288,7 +6288,7 @@ async fn a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names() {
     m.append_pack(0, theirs, None);
     let (head, _) = peer.current().await;
     let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
-    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys, ahead_of_disk: false }).await.unwrap();
     h.cache.write(4096, b"mine").unwrap();
     match h.try_flush().await {
         Err(CacheError::SlotLost { restage }) => assert!(restage.is_empty(), "the stored head names this block's pack: {restage:?}"),
@@ -6309,7 +6309,7 @@ async fn a_slot_lost_with_an_unreadable_stored_manifest_fences_and_commits_nothi
     let h = V2Harness::new().await;
     let peer = h.rival(0, 0).await;
     let (head, _) = peer.current().await;
-    peer.commit(crate::head::Commit { manifest: Bytes::from_static(b"not a manifest"), held: 0, cut: false, keys: vec![] }).await.unwrap();
+    peer.commit(crate::head::Commit { manifest: Bytes::from_static(b"not a manifest"), held: 0, cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
     let _ = head;
     let before = h.stored_head().await.head().ver;
     h.cache.write(4096, b"mine").unwrap();
@@ -6672,6 +6672,22 @@ async fn a_snapshot_whose_flush_lost_a_sync_is_not_reported() {
         assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 0, "{of:?}: the flush published it");
         assert_eq!(h.read(0, 4096).await.as_ref(), &[0x5A; 4096][..], "{of:?}");
     }
+}
+
+/// A pass whose rotated file cannot be synced marks the files as passed, so it publishes every block it claimed or none. Red under
+/// `mut_ahead_publishes_past_skips`.
+#[tokio::test]
+async fn a_publish_past_a_failed_sync_that_skips_a_block_publishes_none() {
+    let h = V2Harness::new().await;
+    h.cache.write(0, &[0x5A; 4096]).unwrap();
+    h.cache.write(128 * 1024, &[0x5B; 4096]).unwrap();
+    // Under the write-time checksum: the pass skips block 0.
+    h.cache.inner.data_file.read().write_all_at(&[0x11; 4096], 0).unwrap();
+    h.cache.fail_next_sync(SyncOf::Rotated);
+    let out = h.cache.flush_to_s3(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await;
+    assert!(out.is_err(), "{out:?}");
+    assert!(h.volume_manifest.read().all_pack_ids().is_empty(), "nothing was named");
+    assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 2, "both blocks are kept");
 }
 
 // A block that is not present has no bytes in the cache file (`glidefs_kernels::cache_slot`).

@@ -395,23 +395,15 @@ impl WriteCache<Active> {
         self.inner.local_sync.fail_next(of);
     }
 
-    /// Remove the files recovery would read, once the store holds every block of a cache whose local sync failed: they are older than what
-    /// was published, and no checkpoint can bring them up to date. The WAL and the metadata go first and are gone durably before the data
-    /// files: an open between the two finds data files that nothing names, never a WAL or metadata whose data files are gone. The record of
-    /// the failure goes last, so an open before then is still latched.
-    pub(crate) fn discard_unsynced_state(&self) -> std::io::Result<()> {
-        let c = &self.inner.config;
-        let dir = std::fs::File::open(&c.cache_dir)?;
-        for paths in [&[c.wal_path(), c.metadata_path()][..], &[c.flushing_path(), c.data_path()], &[c.boot_path()]] {
-            for path in paths {
-                match std::fs::remove_file(path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-            }
-            dir.sync_all()?;
-        }
-        Ok(())
+    /// Remove the files recovery would read, once the store holds every block of a cache whose local sync failed
+    /// ([`WriteCacheConfig::discard_replayable`](super::WriteCacheConfig::discard_replayable)).
+    pub(crate) fn discard_unsynced_state(&self, go: glidefs_kernels::cache_loss::DiscardGo) -> std::io::Result<()> {
+        self.inner.config.discard_replayable(go)
+    }
+
+    /// This cache's directory was emptied of what the store had passed before it was opened.
+    pub(crate) fn set_renewed(&self) {
+        self.inner.renewed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Get the number of dirty blocks pending sync.
@@ -521,12 +513,12 @@ impl WriteCache<Active> {
 
     /// The go-ahead to seize over `head` (`cache_loss::attach_go`, which decides `attach_verdict` over the head's mark and this directory's own id: the
     /// verdict is never handed in). A mark this directory does not own is a cache lost with acknowledged writes unpublished: counted (`failloud`
-    /// `cache_lost`, paged) and refused with the typed `CacheError::CacheLost`. The id is minted for every call (`| 1`: never `0`, which means "no mark")
+    /// `cache_lost`, paged) and refused with the typed `CacheError::CacheLost`. The id is minted for every call (`cache_loss::attach_id`: never `0`, which means "no mark")
     /// and used only by a `Proceed`.
     pub fn attach_go_on(name: &str, config: &super::WriteCacheConfig, head: &crate::head::KernelHead) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
         use glidefs_kernels::cache_loss::{Local, attach_go};
         let local = config.read_attach_id()?;
-        let id = rand::random::<u128>() | 1;
+        let id = glidefs_kernels::cache_loss::attach_id(rand::random::<u128>());
         // `mut_attach_dir_ahead_refused`: a directory holding an id the head's clear mark never held (the persist ran, the seize's CAS did not) is a lost cache.
         let go = if cfg!(feature = "mut_attach_dir_ahead_refused") && head.mark == 0 && matches!(local, Local::Attached(_)) { None } else { attach_go(head.mark, local, id) };
         go.ok_or_else(|| {
@@ -572,7 +564,7 @@ impl WriteCache<Active> {
             Local::Attached(id) => Ok(id),
             // A head that does not exist yet holds no mark: the go-ahead is decided over mark `0` and an absent directory (a `Proceed`).
             Local::Absent => {
-                let go = attach_go(0, Local::Absent, rand::random::<u128>() | 1).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
+                let go = attach_go(0, Local::Absent, glidefs_kernels::cache_loss::attach_id(rand::random::<u128>())).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
                 Ok(self.persist_attach_id(go)?.mark())
             }
         }
@@ -585,7 +577,14 @@ impl WriteCache<Active> {
         if !glidefs_kernels::cache_loss::map_still_current(basis, head) {
             return Err(CacheError::HeadMoved);
         }
-        self.persist_attach_id(go)
+        self.persist_attach_id(self.renewed_go(head, go)?)
+    }
+
+    fn renewed_go(&self, head: &crate::head::KernelHead, go: glidefs_kernels::cache_loss::AttachGo) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
+        if !self.inner.renewed.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(go);
+        }
+        Ok(go.renewed(head.mark, self.local_attach_id()?))
     }
 
     /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`): what every writer attach decides before its CAS,
@@ -593,7 +592,7 @@ impl WriteCache<Active> {
     /// typed) and persists nothing.
     pub fn decide_attach(&self, head: &crate::head::KernelHead) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
         let go = Self::attach_go_on(&self.inner.export_name, &self.inner.config, head)?;
-        self.persist_attach_id(go)
+        self.persist_attach_id(self.renewed_go(head, go)?)
     }
 
     /// The composite fence token this cache holds.
@@ -895,8 +894,9 @@ impl WriteCache<Active> {
             let vm = volume_manifest.read();
             (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids(), vm.unnamed().to_vec())
         };
+        let ahead_of_disk = self.inner.published_ahead.load(Ordering::Acquire);
         let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, unnamed.iter());
-        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut, keys }).await {
+        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut, keys, ahead_of_disk }).await {
             Ok(done) => {
                 self.inner.staged_keys.lock().clear();
                 volume_manifest.write().named(&unnamed);
@@ -929,6 +929,8 @@ impl WriteCache<Active> {
     ) -> CacheError {
         use crate::block::block_map::SparseBlockState;
         use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
+        // The rebuilt manifest drops this writer's staged packs, so it no longer names what they held; a head already marked stays marked.
+        self.inner.published_ahead.store(false, std::sync::atomic::Ordering::Release);
         let stored_vm = match crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest) {
             Ok(vm) => vm,
             Err(e) => {
@@ -2150,6 +2152,7 @@ impl WriteCache<Active> {
         >;
         let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = UploadResult> + Send + '_>>> =
             FuturesUnordered::new();
+        let mut uploaded: Vec<UploadResult> = Vec::new();
 
         for (chunk_idx, chunk_blocks) in per_chunk {
             // Compute batch (pread + CRC32 + BLAKE3 + LZ4)
@@ -2157,11 +2160,18 @@ impl WriteCache<Active> {
             let inner = Arc::clone(&self.inner);
             let clean_cache_clone = clean_cache.map(Arc::clone);
             let crcs = Arc::clone(&crcs);
-            let mut batch = crate::task::spawn_blocking_named("flush-compute", move || {
+            let mut compute = crate::task::spawn_blocking_named("flush-compute", move || {
                 compute_flush_batch(&inner, &chunk_blocks, zero_hash, clean_cache_clone, &crcs)
-            })
-            .await
-            .map_err(|e| CacheError::Io(std::io::Error::other(e)))??;
+            });
+            // An upload moves only while it is polled, and a compute can take seconds (a bless compresses at the highest level): one left alone
+            // that long fails on the store's connect timeout. A failed upload is looked at once the compute has ended, never beside it: the
+            // failure path puts the claimed blocks back, and the compute is still reading them.
+            let mut batch = loop {
+                tokio::select! {
+                    done = &mut compute => break done.map_err(|e| CacheError::Io(std::io::Error::other(e)))??,
+                    Some(result) = in_flight.next(), if !in_flight.is_empty() => uploaded.push(result),
+                }
+            };
 
             total_stats.blocks_claimed += batch.stats.blocks_claimed;
             total_stats.blocks_deduped += batch.stats.blocks_deduped;
@@ -2377,6 +2387,9 @@ impl WriteCache<Active> {
 
             // Drain completed uploads to bound memory (don't block compute).
             while let Some(result) = in_flight.next().now_or_never().flatten() {
+                uploaded.push(result);
+            }
+            for result in uploaded.drain(..) {
                 let (ci, pid, live, index_entries): (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
                 total_stats.packs_uploaded += 1;
                 total_stats.bytes_uploaded += index_entries
@@ -2390,6 +2403,9 @@ impl WriteCache<Active> {
 
         // Wait for remaining in-flight uploads.
         while let Some(result) = in_flight.next().await {
+            uploaded.push(result);
+        }
+        for result in uploaded {
             let (chunk_idx, pack_id, live, index_entries) = result?;
             total_stats.packs_uploaded += 1;
             total_stats.bytes_uploaded += index_entries
@@ -2418,10 +2434,19 @@ impl WriteCache<Active> {
         {
             warn!(error = %e, "the rotated file could not be synced before the publish: it is published all the same, to save the data");
         }
+        // Asked after the sync, not of its result: a FLUSH beside it may have made the file durable first.
+        let ahead_of_disk = !self.inner.rotated_synced.load(Ordering::Acquire);
+        if !glidefs_kernels::cache_loss::may_publish_pass(ahead_of_disk, total_stats.blocks_crc_mismatched as u64) {
+            return Err(CacheError::FlushSkippedBlocks { crc_mismatched: total_stats.blocks_crc_mismatched as usize });
+        }
+        if ahead_of_disk {
+            self.inner.published_ahead.store(true, Ordering::Release);
+        }
 
         // Apply staged manifest appends to in-memory VolumeManifest.
         // Only reached if every chunk upload succeeded.
-        let need_sync = !staged_appends.is_empty();
+        // With nothing to append (every block is already named) the commit still carries `ahead_of_disk`.
+        let need_sync = !staged_appends.is_empty() || ahead_of_disk;
         if need_sync {
             let mut vm = volume_manifest.write();
             // The token the head carries after this sync is the kernel's (`head_kernel::step_owned` `W-commit`): the

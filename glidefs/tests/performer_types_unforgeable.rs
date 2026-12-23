@@ -37,3 +37,4 @@ fn the_performer_types_cannot_be_copied() {
 assert_not_impl_any!(glidefs_kernels::socket_path::RemoveStale: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::cache_loss::ClearGo: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::local_debt::IdGone: Clone, Copy);
+assert_not_impl_any!(glidefs_kernels::cache_loss::DiscardGo: Clone, Copy);

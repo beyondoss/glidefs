@@ -175,8 +175,9 @@ pub closed spec fn ow_head(o: Owned) -> Head {
 pub enum OwnedEvent {
     /// The holder's commit (flush, compaction, drain, publish) or, with `cut`, a cut's final commit (`cut_hw' = published'`: every cut owns its
     /// own commit, CE-11). The manifest, the held token (the sync decides `tok'`), the new pack keys it names, and whether a spill's `m/` object is
-    /// stored. `published' = published + 1` is computed by the step, not passed.
-    Commit { inc: u128, held: u128, manifest: Manifest, content_stored: bool, cut: bool, keys: Vec<PackKey> },
+    /// stored. `published' = published + 1` is computed by the step, not passed. `ahead_of_disk`: the manifest names bytes the writer's local files
+    /// do not durably hold (a sync of them failed), so the mark becomes [`behind_mark`] in the same write.
+    Commit { inc: u128, held: u128, manifest: Manifest, content_stored: bool, cut: bool, keys: Vec<PackKey>, ahead_of_disk: bool },
     /// `Creating -> Live` after the create's recheck.
     Live { inc: u128 },
 }
@@ -288,7 +289,7 @@ pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
 
 pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
     match ev {
-        OwnedEvent::Commit { held, manifest, content_stored, cut, keys, .. } => OwnedEvent::Commit { inc, held, manifest, content_stored, cut, keys },
+        OwnedEvent::Commit { held, manifest, content_stored, cut, keys, ahead_of_disk, .. } => OwnedEvent::Commit { inc, held, manifest, content_stored, cut, keys, ahead_of_disk },
         OwnedEvent::Live { .. } => OwnedEvent::Live { inc },
     }
 }
@@ -351,7 +352,25 @@ pub open spec fn next_cut_hw(pred: Head, cut: bool) -> u64 {
     }
 }
 
-pub open spec fn commit_spec(pred: Head, held: u128, manifest: Manifest, stored: bool, cut: bool, keys: Seq<PackKey>) -> Result<Checked, Refusal> {
+/// The mark of a writer whose local files are behind the store: its attach id with the low bit cleared. Attach ids are odd and above 1
+/// (`cache_loss::attach_id`), so no id reads as another writer's behind mark, and `0` (no mark) stays `0`.
+pub open spec fn behind_mark_spec(mark: u128) -> u128 {
+    if mark % 2 == 1 && mark > 1 { (mark - 1) as u128 } else { mark }
+}
+
+pub fn behind_mark(mark: u128) -> (r: u128)
+    ensures
+        r == behind_mark_spec(mark),
+{
+    if mark % 2 == 1 && mark > 1 { mark - 1 } else { mark }
+}
+
+/// The mark a commit leaves. `mut_publish_ahead_unmarked` (origin/main) says nothing of files the store has passed.
+pub open spec fn commit_mark_spec(mark: u128, ahead_of_disk: bool) -> u128 {
+    if ahead_of_disk && !cfg!(feature = "mut_publish_ahead_unmarked") { behind_mark_spec(mark) } else { mark }
+}
+
+pub open spec fn commit_spec(pred: Head, held: u128, manifest: Manifest, stored: bool, cut: bool, keys: Seq<PackKey>, ahead_of_disk: bool) -> Result<Checked, Refusal> {
     if pred.life != Life::Live {
         Err(Refusal::BadLife)
     } else if held == TOK_MAX {
@@ -371,6 +390,7 @@ pub open spec fn commit_spec(pred: Head, held: u128, manifest: Manifest, stored:
                 published: next_published(pred, cut),
                 cut_hw: next_cut_hw(pred, cut),
                 manifest,
+                mark: commit_mark_spec(pred.mark, ahead_of_disk),
                 ..pred
             }, pred.ver))
     }
@@ -394,7 +414,7 @@ pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, 
     match gate_spec(pred, ev_inc_o(ev)) {
         Some(r) => Err(r),
         None => match ev {
-            OwnedEvent::Commit { held, manifest, content_stored, cut, keys, .. } => commit_spec(pred, held, manifest, content_stored, cut, keys@),
+            OwnedEvent::Commit { held, manifest, content_stored, cut, keys, ahead_of_disk, .. } => commit_spec(pred, held, manifest, content_stored, cut, keys@, ahead_of_disk),
             OwnedEvent::Live { .. } => if pred.life != Life::Creating && !cfg!(feature = "mut_purging_reopens") {
                 Err(Refusal::BadLife)
             } else {
@@ -408,12 +428,14 @@ pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, 
 /// the writer's token is the one `pred` already holds (`held == pred.tok`; a lower held token
 /// is a refusal the writer must hear, a higher one moves the token). Then the write would change nothing but `ver` and `published`
 /// ([`thm_an_elided_commit_changes_nothing_but_counters`]); a cut always commits (CE-11, `mut_cut_commit_elided`), and so does any head that is not `Live` (a `Creating` or `Purging` `V_own` is refused or
-/// moved by the commit's life check, never elided: `mut_commit_elided_when_not_live`).
-pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, held: u128) -> bool {
+/// moved by the commit's life check, never elided: `mut_commit_elided_when_not_live`), and so does one that would newly mark the writer's files
+/// behind the store (`commit_mark_spec`).
+pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, held: u128, ahead_of_disk: bool) -> bool {
     (cut && !cfg!(feature = "mut_cut_commit_elided"))
         || (pred.manifest != Manifest::Inline(manifest_cid) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
         || held != pred.tok
         || (pred.life != Life::Live && !cfg!(feature = "mut_commit_elided_when_not_live"))
+        || commit_mark_spec(pred.mark, ahead_of_disk) != pred.mark
 }
 
 /// One write on any read: seize, claim, resize. None owns the manifest or `published`.
@@ -427,7 +449,7 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                 Err(Refusal::BadToken)
             } else if tok < pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
-            } else if mark != 0 && pred.mark != 0 && mark != pred.mark && !cfg!(feature = "mut_seize_overwrites_foreign_mark") {
+            } else if mark != 0 && pred.mark != 0 && mark != pred.mark && pred.mark != behind_mark_spec(mark) && !cfg!(feature = "mut_seize_overwrites_foreign_mark") {
                 // Another attach's acknowledged writes are not published: only its owner (the same id) or a rollback moves the mark.
                 Err(Refusal::MarkHeld)
             } else if tok == pred.tok && holder == pred.holder && class == pred.class && (mark == 0 || mark == pred.mark) && !cfg!(feature = "mut_seize_admits_lower") {
@@ -940,11 +962,11 @@ fn fence(pred: &Head, held: u128) -> (r: Option<Refusal>)
     }
 }
 
-fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, keys: &Vec<PackKey>) -> (r: Result<Checked, Refusal>)
+fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, keys: &Vec<PackKey>, ahead_of_disk: bool) -> (r: Result<Checked, Refusal>)
     requires
         pred.ver < u64::MAX,
     ensures
-        r == commit_spec(*pred, held, manifest, stored, cut, keys@),
+        r == commit_spec(*pred, held, manifest, stored, cut, keys@, ahead_of_disk),
 {
     if !life_eq(pred.life, Life::Live) {
         Err(Refusal::BadLife)
@@ -967,6 +989,7 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
         } else {
             pred.cut_hw
         };
+        let mark = if ahead_of_disk && !cfg!(feature = "mut_publish_ahead_unmarked") { behind_mark(pred.mark) } else { pred.mark };
         Ok(Checked {
             head: Head {
                 fmt: pred.fmt,
@@ -982,7 +1005,7 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
                 cut_hw,
                 indexed: pred.indexed,
                 manifest,
-                mark: pred.mark,
+                mark,
                 mark_since: pred.mark_since,
                 rollbacks: pred.rollbacks,
             },
@@ -992,15 +1015,16 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
 }
 
 /// T7.2: whether a commit must be written (`commit_needed_spec`). `HeadHandle::commit` writes nothing and answers the handle's own version when this is false.
-pub fn commit_needed(v_own: &Owned, manifest_cid: u128, cut: bool, held: u128) -> (r: bool)
+pub fn commit_needed(v_own: &Owned, manifest_cid: u128, cut: bool, held: u128, ahead_of_disk: bool) -> (r: bool)
     ensures
-        r == commit_needed_spec(ow_head(*v_own), manifest_cid, cut, held),
+        r == commit_needed_spec(ow_head(*v_own), manifest_cid, cut, held, ahead_of_disk),
 {
     let h = v_own.head();
     (cut && !cfg!(feature = "mut_cut_commit_elided"))
         || (!manifest_eq(&h.manifest, &Manifest::Inline(manifest_cid)) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
         || held != h.tok
         || (!life_eq(h.life, Life::Live) && !cfg!(feature = "mut_commit_elided_when_not_live"))
+        || (ahead_of_disk && !cfg!(feature = "mut_publish_ahead_unmarked") && behind_mark(h.mark) != h.mark)
 }
 
 fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>)
@@ -1008,9 +1032,9 @@ fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>
         r == step_owned_spec(*pred, *ev),
 {
     match ev {
-        OwnedEvent::Commit { inc, held, manifest, content_stored, cut, keys } => match gate(pred, *inc) {
+        OwnedEvent::Commit { inc, held, manifest, content_stored, cut, keys, ahead_of_disk } => match gate(pred, *inc) {
             Some(x) => Err(x),
-            None => commit(pred, *held, *manifest, *content_stored, *cut, keys),
+            None => commit(pred, *held, *manifest, *content_stored, *cut, keys, *ahead_of_disk),
         },
         OwnedEvent::Live { inc } => match gate(pred, *inc) {
             Some(x) => Err(x),
@@ -1057,7 +1081,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 Err(Refusal::BadToken)
             } else if *tok < pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
-            } else if *mark != 0 && pred.mark != 0 && *mark != pred.mark && !cfg!(feature = "mut_seize_overwrites_foreign_mark") {
+            } else if *mark != 0 && pred.mark != 0 && *mark != pred.mark && pred.mark != behind_mark(*mark) && !cfg!(feature = "mut_seize_overwrites_foreign_mark") {
                 Err(Refusal::MarkHeld)
             } else if *tok == pred.tok && *holder == pred.holder && class_eq(*class, pred.class) && (*mark == 0 || *mark == pred.mark) && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
@@ -1643,26 +1667,27 @@ pub proof fn thm_every_cut_has_its_own_commit(pred: Head, ev: OwnedEvent)
 /// T7.2, why eliding is safe: a commit that is not needed is no cut, and the commit the kernel would admit changes no field of the head but `ver` and
 /// `published`: the same manifest (so every block the manifest names is already named by `V_own`, the premise of eviction), the same token, definition,
 /// `cut_hw`, `indexed` and life.
-pub proof fn thm_an_elided_commit_changes_nothing_but_counters(pred: Head, held: u128, manifest_cid: u128, stored: bool, cut: bool, keys: Seq<PackKey>)
+pub proof fn thm_an_elided_commit_changes_nothing_but_counters(pred: Head, held: u128, manifest_cid: u128, stored: bool, cut: bool, keys: Seq<PackKey>, ahead_of_disk: bool)
     requires
-        !commit_needed_spec(pred, manifest_cid, cut, held),
-        commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys) is Ok,
+        !commit_needed_spec(pred, manifest_cid, cut, held, ahead_of_disk),
+        commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk) is Ok,
     ensures
         !cut,
-        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).manifest == pred.manifest,
-        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).tok == pred.tok,
-        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).def == pred.def,
-        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).cut_hw == pred.cut_hw,
-        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).indexed == pred.indexed,
-        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).life == pred.life,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).mark == pred.mark,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).manifest == pred.manifest,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).tok == pred.tok,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).def == pred.def,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).cut_hw == pred.cut_hw,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).indexed == pred.indexed,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys, ahead_of_disk)->Ok_0).life == pred.life,
 {
 }
 
 /// T7.2: only a `Live` head's commit is elided. A `Creating` or `Purging` head always commits, so the kernel's life check (`BadLife`) answers it. Red
 /// under `mut_commit_elided_when_not_live`.
-pub proof fn thm_only_a_live_head_is_elided(pred: Head, held: u128, manifest_cid: u128, cut: bool)
+pub proof fn thm_only_a_live_head_is_elided(pred: Head, held: u128, manifest_cid: u128, cut: bool, ahead_of_disk: bool)
     requires
-        !commit_needed_spec(pred, manifest_cid, cut, held),
+        !commit_needed_spec(pred, manifest_cid, cut, held, ahead_of_disk),
     ensures
         pred.life == Life::Live,
 {
@@ -2119,12 +2144,12 @@ pub proof fn lemma_a_creating_head_goes_live_then_commits(pred: Head, held: u128
         !(man is Spill),
         all_may_name_spec(pred, held, keys@),
     ensures
-        step_owned_spec(pred, OwnedEvent::Commit { inc: pred.inc, held, manifest: man, content_stored: true, cut: false, keys })
+        step_owned_spec(pred, OwnedEvent::Commit { inc: pred.inc, held, manifest: man, content_stored: true, cut: false, keys, ahead_of_disk: false })
             == Result::<Checked, Refusal>::Err(Refusal::BadLife),
         step_owned_spec(pred, OwnedEvent::Live { inc: pred.inc }) is Ok,
         step_owned_spec(
             made_o(pred, OwnedEvent::Live { inc: pred.inc }),
-            OwnedEvent::Commit { inc: pred.inc, held, manifest: man, content_stored: true, cut: false, keys },
+            OwnedEvent::Commit { inc: pred.inc, held, manifest: man, content_stored: true, cut: false, keys, ahead_of_disk: false },
         ) is Ok,
 {
     let made = made_o(pred, OwnedEvent::Live { inc: pred.inc });
@@ -2148,7 +2173,7 @@ pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, holder: u12
         step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark: 0 }) is Ok,
         step_owned_spec(
             made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark: 0 }),
-            OwnedEvent::Commit { inc: pred.inc, held: tok, manifest: man, content_stored: true, cut: false, keys },
+            OwnedEvent::Commit { inc: pred.inc, held: tok, manifest: man, content_stored: true, cut: false, keys, ahead_of_disk: false },
         ) is Ok,
 {
     let made = made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark: 0 });
@@ -2170,7 +2195,7 @@ pub proof fn lemma_a_same_generation_refork_is_fenced(pred: Head, generation: u6
         step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class, mark: 0 }) is Ok,
         step_owned_spec(
             made_f(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class, mark: 0 }),
-            OwnedEvent::Commit { inc: pred.inc, held: pred.tok, manifest: man, content_stored: true, cut: false, keys },
+            OwnedEvent::Commit { inc: pred.inc, held: pred.tok, manifest: man, content_stored: true, cut: false, keys, ahead_of_disk: false },
         ) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
 {
     fence_kernel::lemma_token_order(generation, l1, generation, l2);
@@ -2201,7 +2226,7 @@ pub proof fn lemma_a_slot_lost_writer_commits_or_halts(stored: Head, v_a: Head, 
         h2.inc == stored.inc,
         held >= h2.tok,
     ensures
-        step_owned_spec(stored, OwnedEvent::Commit { inc: stored.inc, held, manifest: man, content_stored: true, cut: false, keys }) is Ok,
+        step_owned_spec(stored, OwnedEvent::Commit { inc: stored.inc, held, manifest: man, content_stored: true, cut: false, keys, ahead_of_disk: false }) is Ok,
         on_conflict_spec(Some(h2), false, stored.inc, held, stored, v_a) == Conflict::Rebase
             || on_conflict_spec(Some(h2), false, stored.inc, held, stored, v_a) == Conflict::LivePeer,
 {
@@ -2224,6 +2249,7 @@ pub proof fn lemma_a_stored_spill_cures_not_stored(pred: Head, ev: OwnedEvent, e
             content_stored: true,
             cut: ev->Commit_cut,
             keys: ev->Commit_keys,
+            ahead_of_disk: ev->Commit_ahead_of_disk,
         }),
         step_owned_spec(pred, ev) == Result::<Checked, Refusal>::Err(Refusal::NotStored),
         ev_inc_o(ev) == pred.inc,
@@ -2281,6 +2307,7 @@ pub proof fn thm_a_seize_never_overwrites_a_foreign_mark(pred: Head, ev: FreshEv
         ev->Seize_mark != 0,
         pred.mark != 0,
         ev->Seize_mark != pred.mark,
+        pred.mark != behind_mark_spec(ev->Seize_mark),
         pred.life == Life::Live,
         ev_held_f(ev) != TOK_MAX,
         ev_held_f(ev) >= pred.tok,
@@ -2334,15 +2361,16 @@ pub proof fn thm_a_clear_leaves_no_mark(pred: Head, ev: FreshEvent)
 {
 }
 
-/// The mark moves only by a seize that carries one (to its own id, over a head with none or its own) or by a drain or rollback that clears it: a write on a
-/// head with no mark leaves it with none unless it is a `Seize` of a mark, and no write turns one mark into another. An owner's write (commit, live)
-/// never touches it.
+/// The mark moves only by a seize that carries one (to its own id, over a head with none, its own, or its own [`behind_mark`]) or by a drain or
+/// rollback that clears it: a write on a head with no mark leaves it with none unless it is a `Seize` of a mark, and no write turns one writer's mark
+/// into another's. An owner's commit moves it only to its own behind mark (`commit_mark_spec`).
 pub proof fn thm_a_mark_rises_only_at_a_seize(pred: Head, ev: FreshEvent)
     requires
         step_fresh_spec(pred, ev) is Ok,
     ensures
         (pred.mark == 0 && made_f(pred, ev).mark != 0) ==> (ev is Seize && ev->Seize_mark != 0),
-        (pred.mark != 0) ==> (made_f(pred, ev).mark == pred.mark || made_f(pred, ev).mark == 0),
+        (pred.mark != 0) ==> (made_f(pred, ev).mark == pred.mark || made_f(pred, ev).mark == 0
+            || (ev is Seize && pred.mark == behind_mark_spec(made_f(pred, ev).mark))),
 {
 }
 
@@ -2377,7 +2405,7 @@ pub proof fn thm_an_owner_write_keeps_the_mark(pred: Head, ev: OwnedEvent)
     requires
         step_owned_spec(pred, ev) is Ok,
     ensures
-        made_o(pred, ev).mark == pred.mark,
+        made_o(pred, ev).mark == (if ev is Commit { commit_mark_spec(pred.mark, ev->Commit_ahead_of_disk) } else { pred.mark }),
 {
 }
 
@@ -2461,7 +2489,8 @@ pub proof fn thm_a_rollback_named_before_a_restamp_is_refused(pred: Head, held: 
 }
 
 /// The writer's own next commit is not stale after a restamp: a commit conditioned on the head before it finds the head at its token, its
-/// `published` and its manifest, and rebases; and a commit that lands first leaves the restamp admitted.
+/// `published` and its manifest, and rebases; and a commit that lands first leaves the restamp admitted, or (one that turns the mark into the
+/// writer's behind mark) has itself replaced the name, so nothing is owed.
 pub proof fn thm_a_restamp_and_the_writers_commit_both_work(pred: Head, v_a: Head, commit: OwnedEvent, held: u128)
     requires
         held == pred.tok,
@@ -2475,6 +2504,7 @@ pub proof fn thm_a_restamp_and_the_writers_commit_both_work(pred: Head, v_a: Hea
             let e = FreshEvent::Restamp { inc: pred.inc, held, mark: pred.mark, since: pred.mark_since };
             commit is Commit && commit->Commit_held == held && step_owned_spec(pred, commit) is Ok && step_fresh_spec(pred, e) is Ok
                 ==> step_fresh_spec(made_o(pred, commit), e) is Ok
+                    || !owes_restamp_spec(pred.mark, pred.mark_since, made_o(pred, commit).mark, made_o(pred, commit).mark_since)
         }),
 {
 }

@@ -543,7 +543,7 @@ async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
     let read = heads.read("child").await.unwrap().unwrap();
     let h = heads.attach("child", crate::block::fence::compose_token(1, 0)).await.unwrap();
     assert_eq!(read.head().life, crate::head::HeadLife::Live);
-    h.commit(crate::head::Commit { manifest: big_manifest(2000).into(), held: crate::block::fence::compose_token(1, 0), cut: false, keys: vec![] }).await.unwrap();
+    h.commit(crate::head::Commit { manifest: big_manifest(2000).into(), held: crate::block::fence::compose_token(1, 0), cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
     let m = crate::head::HeadRegister::spill_key(&heads.read_raw("child").await.unwrap().unwrap()).expect("the head names an m/");
     assert!(w.present(&m).await);
     let stats = w.run(false, 100).await;
@@ -563,7 +563,7 @@ async fn an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing() {
     w.head("child", &[]).await;
     let heads = w.cs.heads().unwrap();
     let h = heads.attach("child", crate::block::fence::compose_token(1, 0)).await.unwrap();
-    h.commit(crate::head::Commit { manifest: big_manifest(2000).into(), held: crate::block::fence::compose_token(1, 0), cut: false, keys: vec![] }).await.unwrap();
+    h.commit(crate::head::Commit { manifest: big_manifest(2000).into(), held: crate::block::fence::compose_token(1, 0), cut: false, keys: vec![], ahead_of_disk: false }).await.unwrap();
     let m = crate::head::HeadRegister::spill_key(&heads.read_raw("child").await.unwrap().unwrap()).unwrap();
     w.store.inner.delete(&ObjectPath::from(m.as_str())).await.unwrap();
     let stats = w.run(false, 100).await;

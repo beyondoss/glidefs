@@ -32,6 +32,8 @@ use glidefs::config::ExportConfig;
 struct FailingObjectStore {
     inner: InMemory,
     fail_puts: AtomicBool,
+    /// A pack's PUT has gone on after its first wait.
+    pack_put_moved: Arc<AtomicBool>,
 }
 
 impl FailingObjectStore {
@@ -39,6 +41,7 @@ impl FailingObjectStore {
         Self {
             inner: InMemory::new(),
             fail_puts: AtomicBool::new(false),
+            pack_put_moved: Arc::default(),
         }
     }
 
@@ -69,6 +72,10 @@ impl ObjectStore for FailingObjectStore {
                     "Simulated S3 failure",
                 )),
             });
+        }
+        if location.as_ref().contains("/p/") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            self.pack_put_moved.store(true, Ordering::SeqCst);
         }
         self.inner.put_opts(location, payload, opts).await
     }
@@ -1047,4 +1054,62 @@ async fn test_readahead_prefetches_next_pack_index() {
         "block {} should be readable (readahead should have prefetched pack 1 index)",
         DEFAULT_FLUSH_THRESHOLD
     );
+}
+
+// ---------------------------------------------------------------------------
+// An upload moves while the next chunk is computed
+// ---------------------------------------------------------------------------
+
+/// A clean cache that holds the compute of the marked block until a pack upload has moved past its first wait.
+struct HoldsCompute {
+    inner: SimpleBlockCache,
+    uploads: Arc<AtomicBool>,
+    starved: AtomicBool,
+}
+
+#[async_trait]
+impl glidefs::block::cache::BlockCache for HoldsCompute {
+    async fn get(&self, hash: &glidefs::block::block_map::Blake3Hash) -> Option<bytes::Bytes> {
+        self.inner.get(hash).await
+    }
+    fn insert(&self, hash: glidefs::block::block_map::Blake3Hash, data: bytes::Bytes) {
+        if data[0] == 2 {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.uploads.load(Ordering::SeqCst) {
+                if std::time::Instant::now() > end {
+                    self.starved.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.inner.insert(hash, data);
+    }
+    fn remove(&self, hash: &glidefs::block::block_map::Blake3Hash) {
+        self.inner.remove(hash);
+    }
+}
+
+/// The compute of one chunk can take seconds (a bless compresses at the highest level). The packs already on their way must move meanwhile: one
+/// that did not failed on the store's connect timeout, so a 400 MB image could not be blessed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_moves_while_the_next_chunk_is_computed() {
+    let store = Arc::new(FailingObjectStore::new());
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(HoldsCompute {
+        inner: SimpleBlockCache::new(64 * 1024 * 1024),
+        uploads: Arc::clone(&store.pack_put_moved),
+        starved: AtomicBool::new(false),
+    });
+    let mut config = create_router_config(Arc::clone(&store) as Arc<dyn ObjectStore>, &dir);
+    config.clean_cache = Arc::clone(&cache) as _;
+    let router = ExportRouter::new(config).await.unwrap();
+    router.create_export(ExportConfig { size_gb: 0.25, ..test_export_config("vm1") }, false, None, None).await.unwrap();
+    let handler = router.get_handler("vm1").await.unwrap();
+    // One block in each of two chunks: the second is computed while the first one's pack is uploaded.
+    handler.write(0, &vec![1u8; BLOCK_SIZE], false).await.unwrap();
+    handler.write(128 * 1024 * 1024, &vec![2u8; BLOCK_SIZE], false).await.unwrap();
+    router.pressure_flush().await;
+    assert!(store.pack_put_moved.load(Ordering::SeqCst), "the packs were uploaded");
+    assert!(!cache.starved.load(Ordering::SeqCst), "the first pack's upload stood still while the second chunk was computed");
 }

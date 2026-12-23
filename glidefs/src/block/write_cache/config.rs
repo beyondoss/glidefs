@@ -1,4 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+use glidefs_kernels::cache_loss::DiscardGo;
 use std::path::PathBuf;
 
 use super::CacheError;
@@ -39,6 +40,24 @@ impl WriteCacheConfig {
     /// Path to the v2 WAL file.
     pub fn wal_path(&self) -> PathBuf {
         self.cache_dir.join(format!("{}.wal", self.device_name))
+    }
+
+    /// Remove the files recovery would read, once the store has passed them: a cache whose local sync failed published bytes they may not hold,
+    /// so no checkpoint can bring them up to date. The WAL and the metadata go first and are gone durably before the data files: an open between
+    /// the two finds data files that nothing names, never a WAL or metadata whose data files are gone. The boot record goes last, so an open
+    /// before then still reads the failure or, without it, trusts only what is durable.
+    pub(crate) fn discard_replayable(&self, _go: DiscardGo) -> std::io::Result<()> {
+        let dir = std::fs::File::open(&self.cache_dir)?;
+        for paths in [&[self.wal_path(), self.metadata_path()][..], &[self.flushing_path(), self.data_path()], &[self.boot_path()]] {
+            for path in paths {
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            dir.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Path to the flushing data file (exists only during active flush).

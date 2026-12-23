@@ -291,6 +291,48 @@ async fn a_flipped_metadata_file_of_a_drained_volume_is_dropped_with_the_directo
     an_attach_over_a_damaged_file_of_a_drained_volume("vol.meta").await;
 }
 
+/// node1 created `vol`, wrote block 1 and stopped cleanly (no writer mark); `ext` is flipped with the daemon down. Returns the restarted
+/// daemon and the volume's definition: nobody else ever attached the volume.
+async fn a_clean_stop_then_a_flipped(file: &str, s3: &Arc<dyn ObjectStore>) -> (Node, Record, ExportConfig) {
+    let n0 = node(1, s3).await;
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+    let config = n0.config(&vol).await;
+    n0.router.shutdown().await.unwrap();
+    flip(&n0.dir.path().join(file), flipped_at(file));
+    let n0 = n0.restart(s3).await;
+    (n0, vol, config)
+}
+
+/// The drop of a damaged directory keeps the token the node was granted: its only owner serves and writes the volume after the restart, and
+/// is never told `superseded` (seed 95903).
+#[tokio::test]
+async fn a_boot_over_a_dropped_wal_keeps_the_grant() {
+    let s3 = bucket();
+    let (n0, vol, config) = a_clean_stop_then_a_flipped("vol.wal", &s3).await;
+    n0.router.boot_recover(config).await;
+    n0.write(2, 0xA2).await;
+    assert_eq!((n0.read(1).await, n0.read(2).await), (0xA1, 0xA2));
+    let (status, body) = n0.drain(&vol).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The token file is what is damaged: a boot brings no other, so it drops nothing and withholds the volume, and the attach that brings one
+/// drops the directory and serves it.
+#[tokio::test]
+async fn a_boot_over_a_damaged_token_waits_for_an_attach() {
+    let s3 = bucket();
+    let (n0, vol, config) = a_clean_stop_then_a_flipped("vol.token", &s3).await;
+    n0.router.boot_recover(config).await;
+    let (_, message) = n0.router.withheld_answer("vol").expect("withheld until an attach brings a token");
+    assert!(message.contains("local_file_damaged:"), "{message}");
+    let (status, body) = n0.drain(&vol).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "never superseded: {body}");
+    n0.attach(&vol, 1).await;
+    n0.write(2, 0xA2).await;
+    assert_eq!((n0.read(1).await, n0.read(2).await), (0xA1, 0xA2));
+}
+
 /// A flipped `.node-holder` must not make the node read itself as another one (`409 superseded:`, which drops unpublished blocks).
 #[tokio::test]
 async fn a_flipped_node_holder_does_not_answer_superseded() {
