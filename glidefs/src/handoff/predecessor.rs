@@ -872,9 +872,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let ack = recv_one(&succ_sock).await.unwrap();
-            let HandoffMessage::HelloAck { export_count, .. } = ack else { panic!("got {ack:?}") };
-            assert_eq!(fdpass::recv_exports(&succ_sock, export_count).await.unwrap().len(), 1);
+            assert_eq!(recv_ack(&succ_sock).await, 1);
             send_one(&succ_sock, &HandoffMessage::Ready).await.unwrap();
             if let SuccessorGone::AfterCutover | SuccessorGone::AfterAlive | SuccessorGone::Completes = gone {
                 let cutover = recv_one(&succ_sock).await.unwrap();
@@ -1021,6 +1019,13 @@ mod tests {
         assert!(Successor::reap(&mut child).await, "reaping an already reaped successor is a no-op that still answers true");
     }
 
+    /// `HELLO_ACK` and the export list it announces; how many exports.
+    async fn recv_ack(sock: &UnixDatagram) -> usize {
+        let ack = recv_one(sock).await.unwrap();
+        let HandoffMessage::HelloAck { export_count, .. } = ack else { panic!("got {ack:?}") };
+        fdpass::recv_exports(sock, export_count).await.unwrap().len()
+    }
+
     async fn router_with_vol() -> (Arc<ExportRouter>, Arc<crate::handoff::HandoffCoordinator>) {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
@@ -1081,7 +1086,7 @@ mod tests {
             }).await.unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err());
             drop(mutation);
-            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            recv_ack(&succ).await;
             send_one(&succ, &HandoffMessage::Ready).await.unwrap();
             assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
         };
@@ -1170,7 +1175,7 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err(),
                 "HELLO_ACK let the successor open the volume during a flush");
             drop(admitted);
-            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            recv_ack(&succ).await;
             send_one(&succ, &HandoffMessage::Ready).await.unwrap();
             assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
         };

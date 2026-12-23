@@ -276,7 +276,9 @@ mod tests {
     async fn a_list_of_a_full_node_arrives_whole() {
         let (a, b) = seqpacket_pair();
         let sent: Vec<_> = (0..20_000).map(snapshot).collect();
-        let (wrote, got) = tokio::join!(send_exports(&a, &sent), recv_exports(&b, sent.len() as u64));
+        let count = sent.len() as u64;
+        // The reader closes its end when it is done, so a reader that stops early fails the writer instead of stranding it.
+        let (wrote, got) = tokio::join!(send_exports(&a, &sent), async move { recv_exports(&b, count).await });
         wrote.unwrap();
         assert_eq!(format!("{:?}", got.unwrap()), format!("{sent:?}"));
     }
