@@ -959,7 +959,9 @@ impl WriteCache<Active> {
                     if let Some(m) = metrics {
                         m.record_s3_read(len);
                     }
-                    tokio::spawn(download(entry, blocks, bytes, Arc::clone(clean_cache)));
+                    // A window is a request like any other: what has not arrived within the longest bound of one is given up.
+                    let most = std::time::Duration::from_secs(glidefs_kernels::request_bound::CAP_SECS);
+                    tokio::spawn(tokio::time::timeout(most, download(entry, blocks, bytes, Arc::clone(clean_cache))));
                 }
             }
             for (req, source) in reqs.into_iter().zip(sources) {

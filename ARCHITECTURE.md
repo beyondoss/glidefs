@@ -321,7 +321,7 @@ fork's head being `Creating` marks the hold going-live, and then every route of 
 
 ### Request bounds: no lost reply holds an attach
 
-An export's `flush_lock` is held across its uploads, snapshot and manifest writes, and an attach takes it (the new head handle must not swap under a commit, and two attaches must not interleave their token writes). So no request the daemon makes is waited for by a fixed long timeout. `block::bounded_store::BoundedStore` wraps the daemon's data store and the S3 head reads; `glidefs_kernels::request_bound` (Verus) decides how long a try is waited for:
+An export's `flush_lock` is held across its uploads, snapshot and manifest writes, and an attach takes it (the new head handle must not swap under a commit, and two attaches must not interleave their token writes). An attach does not wait for the uploads: a flush that is uploading when an attach asks for the lock gives them up (`CutLock::attach_waits`, `CacheError::AttachWaits`), its blocks go back to DIRTY as after any failed flush, and the next flush, a second later, uploads them again. What an attach still waits for is a compute of one chunk, the copy back, or a commit already sent. A drain or snapshot stopped this way answers 503 `retry_later`. So no request the daemon makes is waited for by a fixed long timeout. `block::bounded_store::BoundedStore` wraps the daemon's data store and the S3 head reads; `glidefs_kernels::request_bound` (Verus) decides how long a try is waited for:
 
 `bound(load) = min(300 s, (10 s + 1 s per started MiB) << level)`
 
