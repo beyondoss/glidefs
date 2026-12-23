@@ -372,7 +372,7 @@ fn device_error_response(name: &str, e: &RouterError) -> Response<BoxBody> {
     }
 }
 
-/// The fence token a purge or a promote carries: `?generation=` and `?lease_revision=` (each absent or unparsable is 0, the lowest token, which
+/// The fence token a purge, a promote or a detach carries: `?generation=` and `?lease_revision=` (each absent or unparsable is 0, the lowest token, which
 /// only an unfenced volume admits).
 fn request_token<B>(req: &Request<B>) -> (u64, u64) {
     let mut token = (0u64, 0u64);
@@ -1742,7 +1742,7 @@ where
             let removed = if purge {
                 router.purge_releasing(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
             } else {
-                router.release_export(name, record.as_ref().map(|r| r.0.as_str())).await
+                router.release_export(name, record.as_ref().map(|r| r.0.as_str()), record.as_ref().map(|r| r.1), (generation, lease_revision)).await
             };
             match removed {
                 Ok(0) => json_response(
