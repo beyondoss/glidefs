@@ -372,15 +372,15 @@ fn device_error_response(name: &str, e: &RouterError) -> Response<BoxBody> {
     }
 }
 
-/// The fence token a purge or a promote carries: `?generation=` and `?lease_revision=` (each absent or unparsable is 0, the lowest token, which
-/// only an unfenced volume admits).
-fn request_token<B>(req: &Request<B>) -> (u64, u64) {
-    let mut token = (0u64, 0u64);
+/// The fence token a purge, a promote or a detach carries: `?generation=` and `?lease_revision=` (one that is absent or unparsable is 0). `None`: neither
+/// is there. A purge and a promote read that as the lowest token, which only an unfenced volume admits; a detach is then not judged by one.
+fn request_token<B>(req: &Request<B>) -> Option<(u64, u64)> {
+    let mut token = None;
     if let Some(q) = req.uri().query() {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
             match k.as_ref() {
-                "generation" => token.0 = v.parse().unwrap_or(0),
-                "lease_revision" => token.1 = v.parse().unwrap_or(0),
+                "generation" => token.get_or_insert((0, 0)).0 = v.parse().unwrap_or(0),
+                "lease_revision" => token.get_or_insert((0, 0)).1 = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -619,6 +619,14 @@ async fn create_or_attach_volume(
     // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
     let mut looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
+    // A create is a new volume: an export kept of a volume that is gone never answers it.
+    if intent == Intent::Create && looked_up.is_some() {
+        match router.close_gone_resident(name).await {
+            Ok(true) => looked_up = None,
+            Ok(false) => {}
+            Err(e) => return refusal(name, e),
+        }
+    }
     if let Some(export) = looked_up.take() {
         if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
             // An older incarnation than the caller's current record is superseded, not a stale record: closed here, opened again below.
@@ -831,7 +839,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant }, attempt.as_ref(), Some(who), &hold)
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false }, attempt.as_ref(), Some(who), &hold)
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -1650,7 +1658,7 @@ where
 
         // POST /api/exports/{name}/promote - Promote readonly to read-write
         (Method::POST, ["api", "exports", name, "promote"]) => {
-            let (generation, lease_revision) = request_token(&req);
+            let (generation, lease_revision) = request_token(&req).unwrap_or_default();
             match router.promote_export(name, generation, lease_revision).await {
                 Ok(()) => json_response(
                     StatusCode::OK,
@@ -1727,7 +1735,7 @@ where
             let Some(_hold) = router.hold_attach(name) else {
                 return Ok(held_response(name));
             };
-            let (generation, lease_revision) = request_token(&req);
+            let token = request_token(&req);
             let pool = record.as_ref().map(|r| r.0.as_str()).unwrap_or(name);
             // `expect_ver`: a purge on the caller's earlier read of the head (instd's staging eviction). 409 `expect_mismatch:` leaves the head alone.
             let rq = record_query(&uri);
@@ -1740,9 +1748,10 @@ where
                 _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
             };
             let removed = if purge {
+                let (generation, lease_revision) = token.unwrap_or_default();
                 router.purge_releasing(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
             } else {
-                router.release_export(name, record.as_ref().map(|r| r.0.as_str())).await
+                router.release_export(name, record.as_ref().map(|r| r.0.as_str()), record.as_ref().map(|r| r.1), token).await
             };
             match removed {
                 Ok(0) => json_response(
@@ -5159,14 +5168,12 @@ mod tests {
         drop(handler); // a reference held past the teardown makes any removal owed
         let resp = request(&zombie, Method::POST, "/api/exports/vol1/drain", None).await;
         assert!(!resp.status().is_success(), "a fenced zombie's drain must be refused, got {}", resp.status());
-        // A retaining release answers promptly (a purged manifest ends the drain as a superseded holder's does) and releases the export as a
-        // superseded holder's: the write it could not commit is dropped and counted, and nothing is written.
+        // A retaining release answers promptly (a purged manifest ends the drain as a superseded holder's does) and, with a write it could
+        // not commit, reports no detach: it writes nothing.
         let resp = tokio::time::timeout(std::time::Duration::from_secs(30), request(&zombie, Method::DELETE, "/api/exports/vol1", None))
             .await
             .expect("a purged volume's release must end promptly, not retry the drain");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let released: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(released["dropped_blocks"], 1, "{released}");
+        assert!(!resp.status().is_success(), "a detach owing an uncommittable write is not reported, got {}", resp.status());
         // What instd does for a volume whose lineage is gone: purge this node's copy. No definition is left, so nothing is claimed.
         let resp = request(&zombie, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -6502,7 +6509,7 @@ mod tests {
         let pool = config.s3_prefix.clone().unwrap_or_else(|| "vol1".to_string());
         let hold = router.hold_attach("vol1").unwrap();
         let a = router.begin_unsaved("vol1", &pool, 1, 1);
-        let intake = crate::block::router::Intake { base: src.base, head: None, grant: None };
+        let intake = crate::block::router::Intake { base: src.base, ..Default::default() };
         let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
         router.stamp_writer("vol1", &a);
         assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);

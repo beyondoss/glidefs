@@ -616,6 +616,8 @@ pub struct Intake {
     pub head: Option<crate::head::Read>,
     /// The create grant (CE-D1) the route asked for beside its source read: a fork's head create spends it instead of waiting for its own.
     pub grant: Option<Result<crate::head::Granted, crate::head::Error>>,
+    /// The open takes up a volume already served (`reopen_export`): it opens the head that is there and never makes one.
+    pub reopen: bool,
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
@@ -1936,10 +1938,10 @@ impl ExportRouter {
     /// a purge has the volume (`cache_loss::purged`) or a newer writer does (`cache_loss::superseded`).
     async fn superseded_now(&self, name: &str, cache: &WriteCache<Active>, content_store: &ContentStore, inc: Option<u128>) -> Result<bool, RouterError> {
         let head = content_store.heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
-        if glidefs_kernels::cache_loss::purged(head.as_ref().map(|r| r.head().life), cache.head_handle().is_some()) {
+        let Some(head) = head else { return Ok(false) };
+        if glidefs_kernels::cache_loss::purged(head.head().life) {
             return Ok(true);
         }
-        let Some(head) = head else { return Ok(false) };
         Ok(self.judge_superseded(*head.head(), inc, cache.local_attach_id()?, cache.held_composite())?)
     }
 
@@ -2082,7 +2084,7 @@ impl ExportRouter {
         // With no head, only a volume this node never served (`cache_loss::may_make_head`) is known to have nothing here the store lacks.
         let (mark, mark_since, head_tok) = match stored {
             Some(read) => (read.head().mark, read.head().mark_since, read.head().tok),
-            None if glidefs_kernels::cache_loss::may_make_head(self.local_pool(name)?.is_some(), false, None) => (0, 0, 0),
+            None if glidefs_kernels::cache_loss::may_make_head(self.local_pool(name)?.is_some(), !brought, false, None) => (0, 0, 0),
             None => return Err(e),
         };
         let reads = match crate::block::local_record::read(&config.token_path(), Some(16), "the held token") {
@@ -2745,7 +2747,7 @@ impl ExportRouter {
         let recorded = self.local_record(&name).map(|r| r.is_some_and(|r| r.pool == config.s3_prefix() && r.readonly));
         let readonly = readonly || matches!(recorded, Ok(true));
         let opened = match recorded {
-            Ok(_) => self.create_export(config.clone(), readonly, None, None).await,
+            Ok(_) => self.reopen_export(config.clone(), readonly).await,
             Err(e) => Err(e.into()),
         };
         let (rec, message) = match opened {
@@ -3035,7 +3037,7 @@ impl ExportRouter {
                 let pool = record.as_ref().map(|r| r.pool.as_str()).or(pool).ok_or_else(|| RouterError::PoolRecordMissing(name.to_string()))?;
                 let config = self.read_definition(name, pool).await?.ok_or_else(|| RouterError::HeadAbsent(name.to_string()))?;
                 info!(export = %name, unpublished = blocks, "taking up the detach an earlier process left unfinished");
-                self.create_export(config, record.is_some_and(|r| r.readonly), None, None).await?;
+                self.reopen_export(config, record.is_some_and(|r| r.readonly)).await?;
                 Ok(None)
             }
             // `node_debt` answers what it cannot tell with its cause; a kernel that refuses anything else is refusing loud.
@@ -3410,6 +3412,31 @@ impl ExportRouter {
         self.create_export_for(config, readonly, manifest_name, snapshot_sequence, None, None).await
     }
 
+    /// Open again a volume already served (a boot, its retry, a detach left unfinished, a resize, a handoff): from the head that is there. With
+    /// none it is refused and nothing is made: `config` is what was kept of the volume, not a request for a new one (`cache_loss::may_make_head`).
+    pub(crate) async fn reopen_export(&self, config: ExportConfig, readonly: bool) -> Result<(), RouterError> {
+        self.create_export_with(config, readonly, None, None, Intake { reopen: true, ..Default::default() }, None, None, None).await.map(|_| ())
+    }
+
+    /// An explicit create of a name this node serves: only the incarnation the head names answers it (`cache_loss::resident_on_create`). An export
+    /// of a volume that is gone is closed, and `true` says the create goes on as on a node that never had it.
+    pub(crate) async fn close_gone_resident(&self, name: &str) -> Result<bool, RouterError> {
+        use glidefs_kernels::cache_loss::{OnCreate, resident_on_create};
+        let Some((cache, pool, inc)) = self.exports.get(name).map(|e| (Arc::clone(&e.value().cache), e.value().pool.clone(), e.value().inc)) else {
+            return Ok(false);
+        };
+        let head = self.content_store_for_prefix(&pool).heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        match resident_on_create(head.map(|r| r.head().inc), inc, cache.dirty_block_count() + cache.syncing_block_count()) {
+            OnCreate::Answers => Ok(false),
+            OnCreate::Close => {
+                drop(cache);
+                self.close_superseded(name).await?;
+                Ok(true)
+            }
+            OnCreate::Refuse => Err(RouterError::HeadAbsent(name.to_string())),
+        }
+    }
+
     /// [`Self::create_export`] for an attach: with `attempt` (a new volume's attempt, `begin_unsaved`), a fork into a new name stamps the
     /// attempt's token and nonce into the child manifest it PUTs, so the attach fence finds the stored token equal to the caller's and stamps
     /// nothing (`fence_kernel::attach_seize`: equal tokens grant with `seize` false). The name has no prior owner, so the stamp is what the
@@ -3428,7 +3455,7 @@ impl ExportRouter {
             Some(image) => self.resolve_source(&FromRef::Image(image.to_string()), None).await?.base,
             None => None,
         };
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake { base, head: None, grant: None }, attempt, None, who).await.map(|_| ())
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake { base, ..Default::default() }, attempt, None, who).await.map(|_| ())
     }
 
     /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
@@ -3601,7 +3628,7 @@ impl ExportRouter {
                         None
                     }
                 };
-                if !glidefs_kernels::cache_loss::may_make_head(true, true, owed) {
+                if !glidefs_kernels::cache_loss::may_make_head(true, false, true, owed) {
                     return Err(RouterError::HeadAbsent(name.clone()));
                 }
                 info!(export = %name, "removing the files of a volume that is gone and owes nothing");
@@ -3894,7 +3921,7 @@ impl ExportRouter {
                 if let Some(source) = &config.source {
                     return Err(RouterError::LineageLost { name: name.clone(), source_ref: source.clone() });
                 }
-                if !glidefs_kernels::cache_loss::may_make_head(self.local_pool(&name)?.is_some(), stamp.is_some(), None) {
+                if !glidefs_kernels::cache_loss::may_make_head(self.local_pool(&name)?.is_some(), intake.reopen, stamp.is_some(), None) {
                     return Err(RouterError::HeadAbsent(name.clone()));
                 }
             }
@@ -6851,7 +6878,7 @@ impl ExportRouter {
         let reopened = match self.close_for_reopen(name).await {
             Ok(()) => {
                 self.resize_step(3).await;
-                match self.create_export(config.clone(), readonly, None, None).await {
+                match self.reopen_export(config.clone(), readonly).await {
                     Ok(()) => {
                         self.await_restamps(Some(name)).await;
                         if had_device { self.restore_device(name).await } else { Ok(()) }
@@ -7519,12 +7546,15 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
-        self.release_export(name, None).await.map(|_| ())
+        self.release_export(name, None, None, None).await.map(|_| ())
     }
 
     /// [`Self::detach_export`], returning the unpublished blocks it dropped: nonzero only for a superseded export ([`Self::close_superseded`]).
     /// `pool`: the caller's, used only where the directory records none.
-    pub(crate) async fn release_export(&self, name: &str, pool: Option<&str>) -> Result<u64, RouterError> {
+    /// `inc` and `token`: the incarnation and the fence token the request names (`None`: none), judged here, under the caller's hold of
+    /// the name, before anything is touched (`fence_kernel::detach_admit`).
+    pub async fn release_export(&self, name: &str, pool: Option<&str>, inc: Option<u128>, token: Option<(u64, u64)>) -> Result<u64, RouterError> {
+        self.admit_detach(name, inc, token)?;
         let dropped = if self.withheld.contains_key(name) && self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Absent {
             self.drop_withheld(name).await?;
             0
@@ -7544,6 +7574,33 @@ impl ExportRouter {
         };
         self.forget(name).await;
         Ok(dropped)
+    }
+
+    fn admit_detach(&self, name: &str, inc: Option<u128>, token: Option<(u64, u64)>) -> Result<(), RouterError> {
+        use glidefs_kernels::fence_kernel::{Detach, detach_admit};
+        validate_export_name(name)?;
+        let resident = self.exports.get(name).map(|e| (e.value().inc, e.value().cache.held_token()));
+        let other_inc = resident.zip(inc).is_some_and(|((here, _), named)| here != named);
+        // The attach that stands: the resident export's, else the one the directory records. A request with no token asks neither.
+        let held = match resident {
+            _ if token.is_none() => (0, 0),
+            Some((_, held)) => held,
+            None => WriteCache::<crate::block::state::Initializing>::read_held_token(&WriteCacheConfig {
+                cache_dir: self.cache_dir.clone(),
+                device_name: name.to_string(),
+                device_size: 0,
+                block_size: 0,
+            })?,
+        };
+        let compose = crate::block::fence::compose_token;
+        match detach_admit(other_inc, compose(held.0, held.1), token.map(|(generation, lease_revision)| compose(generation, lease_revision))) {
+            Detach::Ends => Ok(()),
+            Detach::OlderAttach => {
+                let (generation, lease_revision) = token.unwrap_or_default();
+                Err(RouterError::Fenced { name: name.to_string(), op: "detach", generation, lease_revision })
+            }
+            Detach::OtherIncarnation => Err(RouterError::StaleRecord(name.to_string())),
+        }
     }
 
     /// A detach of a withheld export (`export_lifecycle::detach_withheld`): refused while a retry can still serve it, because nothing has been
@@ -9453,7 +9510,7 @@ mod tests {
         // b is still attached and acknowledges a write it can never publish: the rollback gave its session up, so the detach releases the export
         // (`cache_loss::superseded`) and says what it dropped.
         b.get_handler("vol-race").await.unwrap().write(0, &[0xAB; 4096], false).await.unwrap();
-        assert_eq!(b.release_export("vol-race", None).await.unwrap(), 1, "the fenced writer's write is dropped, and said");
+        assert_eq!(b.release_export("vol-race", None, None, None).await.unwrap(), 1, "the fenced writer's write is dropped, and said");
         let end = head_of(&c, "vol-race").await;
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
     }
@@ -10089,6 +10146,8 @@ mod tests {
         use glidefs_kernels::export_lifecycle::Fate;
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("good"), false, None, None).await.unwrap();
+        router.detach_export("good").await.unwrap();
         assert_eq!(router.boot_recover(test_export_config("good")).await, Fate::Serve);
         let mut lost = test_export_config("lost");
         lost.source = Some("volume:gone".to_string());
