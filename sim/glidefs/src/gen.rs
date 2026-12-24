@@ -108,9 +108,10 @@ enum Shape {
     ForkAgain,
     CutInRotation,
     ForkInSweep,
+    BlessInSweep,
 }
 
-const SHAPES: [Shape; 23] = [
+const SHAPES: [Shape; 24] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -134,6 +135,7 @@ const SHAPES: [Shape; 23] = [
     Shape::ForkAgain,
     Shape::CutInRotation,
     Shape::ForkInSweep,
+    Shape::BlessInSweep,
 ];
 
 /// What one story switches on.
@@ -997,6 +999,28 @@ impl Gen {
                 }
                 self.upon(When::Ended(fork), 0, Act::Guest(other, Io::Read { page, pages: 4 }));
                 self.now += 15_000;
+            }
+            // A bless dies with packs uploaded and is abandoned, and the pass that deletes them meets a bless of the same image: the same
+            // packs, under the same keys.
+            Shape::BlessInSweep => {
+                if other == vol || self.vols[usize::from(other)].home != Home::Absent {
+                    return;
+                }
+                // The collector leaves a pool without a head alone: a fork of another base gives this one its head.
+                let image = self.below(usize::from(crate::history::IMAGES)) as u8;
+                let kept = (image + 1) % crate::history::IMAGES;
+                self.emit(Act::Bless { base: 1, image: kept, kill_ms: None });
+                self.order(self.last(), 0, other, Control::Fork { on: node, from: Source::Base(1) });
+                let kill_ms = Some(100 + self.below(600));
+                self.upon(self.last(), 0, Act::Bless { base: 0, image, kill_ms });
+                self.upon(self.last(), bless::LONG_MS, Act::AbandonBless { base: 0 });
+                self.upon(self.last(), 0, Act::Gc { grace_ms: 0 });
+                let pass = self.upon(self.last(), 0, Act::Gc { grace_ms: 0 });
+                // The collector and the operator share a machine.
+                let (nth, gap_ms) = (1 + self.below(60), self.below(60));
+                let again = self.upon(When::Asked { step: pass, by: self.nodes, nth }, gap_ms, Act::Bless { base: 0, image, kill_ms: None });
+                self.bases = self.bases.max(2);
+                self.upon(When::Ended(again), 0, Act::Gc { grace_ms: 0 });
             }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
             // log. More blocks than one sector of the log has records for (14), and a flush among them, so that the

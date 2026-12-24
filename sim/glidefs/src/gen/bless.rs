@@ -8,7 +8,7 @@ use simos::Rng;
 /// How many base names the story uses: the ones promotes use too.
 const BASES: u8 = 2;
 /// Past the lease a bless leaves behind, so an abandon may be allowed.
-const LONG_MS: u32 = 1_300_000;
+pub(super) const LONG_MS: u32 = 1_300_000;
 
 /// How often a story blesses, out of 100 per beat: one story in ten does. A stream of its own, so that the others are as they were.
 pub(super) fn rate(seed: u64) -> usize {

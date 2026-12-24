@@ -302,6 +302,11 @@ impl Owner {
         }
     }
 
+    /// `boot` said that it dropped what it could not publish, so it owes it no more.
+    pub fn dropped(&mut self, boot: Boot) {
+        self.owes.remove(&boot);
+    }
+
     /// Whether a newer attach had been answered when something was sent to `node` at `sent`.
     pub fn replaced(&self, node: NodeId, sent: Time) -> bool {
         self.superseded(node) && sent > self.token_at

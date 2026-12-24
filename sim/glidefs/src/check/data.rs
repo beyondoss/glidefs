@@ -299,7 +299,8 @@ impl Data {
     #[allow(clippy::too_many_arguments)]
     fn io_answered(&mut self, step: StepId, vol: Vol, on: Boot, io: Io, at: Time, mut reign: u32, answer: &Answer) -> Result<(), Violation> {
         let (now, disk) = (self.now, self.disk(on.node));
-        let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
+        // Asked of an earlier volume of the name, it says nothing of this one: a node that stalled answers its old guest long after the purge.
+        let Some(v) = self.volumes.get_mut(&vol).filter(|v| at >= v.born) else { return Ok(()) };
         let ok = matches!(answer, Answer::Ok | Answer::Pages(_));
         // An answered request proves that the node serves the volume, whatever became of the attach that made it do so.
         if ok && v.owner.holder != Some(disk) {
@@ -515,6 +516,9 @@ impl Data {
                 _ => v.owner.mark.answer(key, |_| true),
             };
             return Ok(());
+        }
+        if matches!(answer, Answer::Dropped(_)) {
+            v.owner.dropped(on);
         }
         if matches!(answer, Answer::Dropped(_)) && !v.owner.may_be_superseded(on.node) {
             let text = format!("step {step}: node {} dropped unpublished writes of volume {vol}, which nobody took from it; {}", on.node, story(v));

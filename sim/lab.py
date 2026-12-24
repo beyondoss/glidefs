@@ -153,7 +153,7 @@ def run(a):
     def part(i):
         with Machine() as m:
             m.put_program(program)
-            status, out = m.sh(f"cd /tmp/lab && mkdir failures && ./glidefs-sim run --seeds {edges[i]}..{edges[i + 1]} --twice-one-in {a.twice_one_in}")
+            status, out = m.sh(f"cd /tmp/lab && mkdir failures && GLIDEFS_SIM_AIM={a.aim} ./glidefs-sim run --seeds {edges[i]}..{edges[i + 1]} --twice-one-in {a.twice_one_in}")
             (where / f"part{i}.log").write_text(out)
             m.bring("failures", where)
         return status, out
@@ -311,6 +311,7 @@ for what in ("run", "replay", "shrink", "repeat", "build"):
         s.add_argument("seeds")
         s.add_argument("--vms", type=int, default=4)
         s.add_argument("--twice-one-in", type=int, default=20)
+        s.add_argument("--aim", default="", help="begin every story with this shape (gen.rs, `Shape`)")
     elif what != "build":
         s.add_argument("target")
         if what == "repeat":
