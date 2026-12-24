@@ -1999,7 +1999,6 @@ impl BlockHandler {
                 .volume_manifest
                 .read()
                 .chunk_idx_for_block(readahead_block);
-            let cache = Arc::clone(&self.cache);
             let pack_index_cache = Arc::clone(&self.pack_index_cache);
             let volume_manifest = Arc::clone(&self.volume_manifest);
             let content_store = Arc::clone(&self.content_store);
@@ -2007,14 +2006,7 @@ impl BlockHandler {
             // prefetch (e.g. corrupt pack index) must not propagate;
             // we just log + count and continue.
             let _handle = task::spawn_supervised("readahead-prefetch", async move {
-                let _ = cache
-                    .prefetch_chunk(
-                        chunk_idx,
-                        &pack_index_cache,
-                        &volume_manifest,
-                        &content_store,
-                    )
-                    .await;
+                let _ = WriteCache::<Active>::prefetch_chunk(chunk_idx, &pack_index_cache, &volume_manifest, &content_store).await;
             });
         }
     }

@@ -30,7 +30,7 @@ use object_store::path::Path;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
@@ -322,7 +322,7 @@ pub enum RouterError {
     LineageLost { name: String, source_ref: String },
 
     #[error(
-        "Drain incomplete for '{name}': {remaining} dirty blocks after {iterations} iterations"
+        "Drain incomplete for '{name}': {remaining} left after {iterations} iterations (blocks not stored yet, or requests still using the volume)"
     )]
     DrainIncomplete {
         name: String,
@@ -872,11 +872,27 @@ fn max_drain_iterations() -> usize {
 const CACHE_REF_WAIT_POLLS: u32 = 100;
 const CACHE_REF_WAIT_POLL: Duration = Duration::from_millis(50);
 
+/// Exports whose figures one list reads from the store at a time.
+const LIST_READS: usize = 16;
+
 /// Superblock offset in bytes (always 1024 for ext4).
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Superblock size in bytes.
 const EXT4_SUPERBLOCK_SIZE: u32 = 1024;
+
+/// [`read_fs_used_bytes`] for an answer about an export that may be detached meanwhile. The superblock can be a slow store read, and a handler
+/// held across it holds the cache its teardown waits for (`CACHE_REF_WAIT_POLLS`): the read ends when the handler closes, and an export already
+/// gone is not read.
+async fn fs_used_bytes_until_closed(handler: Weak<BlockHandler>) -> Option<u64> {
+    let handler = handler.upgrade()?;
+    let closed = handler.closed().clone();
+    tokio::select! {
+        biased;
+        () = closed.cancelled() => None,
+        used = read_fs_used_bytes(&handler) => used,
+    }
+}
 
 /// Read filesystem used bytes from ext4 superblock.
 ///
@@ -5547,11 +5563,11 @@ impl ExportRouter {
                 generation,
                 lease_revision,
             };
-            (info, Arc::clone(&state.handler), StoredSource::of(state))
+            (info, Arc::downgrade(&state.handler), StoredSource::of(state))
         };
         info.stored_bytes = stored.exact(info.stored_bytes).await;
         info.device = self.get_device_path(name).await;
-        info.fs_used_bytes = read_fs_used_bytes(&handler).await;
+        info.fs_used_bytes = fs_used_bytes_until_closed(handler).await;
         Some(info)
     }
 
@@ -5569,8 +5585,8 @@ impl ExportRouter {
     /// List all exports.
     pub async fn list_exports(&self) -> Vec<ExportInfo> {
         // First pass: collect basic info and handlers, dropping each
-        // shard guard immediately as we walk.
-        let (mut result, handlers): (Vec<ExportInfo>, Vec<(Arc<BlockHandler>, StoredSource)>) = self
+        // shard guard immediately as we walk. The handlers are weak: a list waits for the store, and holds no export open meanwhile.
+        let (result, handlers): (Vec<ExportInfo>, Vec<(Weak<BlockHandler>, StoredSource)>) = self
             .exports
             .iter()
             .map(|entry| {
@@ -5594,7 +5610,7 @@ impl ExportRouter {
                     generation,
                     lease_revision,
                 };
-                (info, (Arc::clone(&state.handler), StoredSource::of(state)))
+                (info, (Arc::downgrade(&state.handler), StoredSource::of(state)))
             })
             .unzip();
 
@@ -5603,13 +5619,16 @@ impl ExportRouter {
         // The device paths come from one look at each device server: a lock per export made the list wait N times behind every create
         // holding the ublk server.
         let paths = self.get_device_paths(result.iter().map(|i| i.name.as_str())).await;
-        for ((info, (handler, stored)), path) in result.iter_mut().zip(handlers.iter()).zip(paths) {
-            info.stored_bytes = stored.exact(info.stored_bytes).await;
-            info.device = path;
-            info.fs_used_bytes = read_fs_used_bytes(handler).await;
-        }
-
-        result
+        futures::stream::iter(result.into_iter().zip(handlers).zip(paths))
+            .map(|((mut info, (handler, stored)), path)| async move {
+                info.stored_bytes = stored.exact(info.stored_bytes).await;
+                info.device = path;
+                info.fs_used_bytes = fs_used_bytes_until_closed(handler).await;
+                info
+            })
+            .buffered(LIST_READS)
+            .collect()
+            .await
     }
 
     /// Get export names.
@@ -8997,6 +9016,29 @@ mod tests {
         assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
         router.drain_export("src").await.expect("the next flush publishes the block");
         assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
+    }
+
+    /// A list, or a GET of one export, waits for a superblock the store never answers. It holds no export open: the detach is reported.
+    #[tokio::test]
+    async fn a_detach_does_not_wait_for_a_list_of_the_exports() {
+        for whole_list in [true, false] {
+            let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (writer, store) = stalling_setup(&first, Stall { verb: "get", needle: "/p/", times: 0, for_secs: None }).await;
+            writer.detach_export("src").await.expect("the writer's detach");
+            let router = Arc::new(create_test_router_on(&second, store.clone()).await);
+            router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+            *store.stall.lock() = Some(Stall { verb: "get", needle: "/p/", times: u32::MAX, for_secs: None });
+            let asked = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { if whole_list { router.list_exports().await } else { router.get_export_info("src").await.into_iter().collect() } }
+            });
+            store.stalled.notified().await;
+            tokio::time::pause();
+            router.detach_export("src").await.expect("a request that only reads holds no export open");
+            let rows = asked.await.unwrap();
+            assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.fs_used_bytes)).collect::<Vec<_>>(), [("src", None)]);
+            tokio::time::resume();
+        }
     }
 
     /// A link on which a pack PUT takes 25 s, past the bound of its first try: the tries that follow wait longer, and one lands.

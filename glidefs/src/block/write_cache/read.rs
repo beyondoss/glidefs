@@ -1210,9 +1210,8 @@ impl WriteCache<Active> {
     ///
     /// Fetches all pack indices for the given chunk in parallel and inserts them
     /// into the PackIndexCache. This is a best-effort background operation —
-    /// errors are logged and the result ignored by callers.
+    /// errors are logged and the result ignored by callers. It takes no cache: a read-ahead outlives its read, and must not hold a detach up.
     pub async fn prefetch_chunk(
-        &self,
         chunk_idx: u32,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
@@ -1259,14 +1258,7 @@ impl WriteCache<Active> {
 
         stream::iter(chunk_indices.iter().copied())
             .for_each_concurrent(8, |chunk_idx| async move {
-                let _ = self
-                    .prefetch_chunk(
-                        chunk_idx as u32,
-                        pack_index_cache,
-                        volume_manifest,
-                        content_store,
-                    )
-                    .await;
+                let _ = Self::prefetch_chunk(chunk_idx as u32, pack_index_cache, volume_manifest, content_store).await;
             })
             .await;
     }
