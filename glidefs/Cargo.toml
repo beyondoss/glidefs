@@ -719,6 +719,8 @@ mut_closed_gc_outside_lock = []
 # The crash replay's directory-ahead-of-head states (`tests/g4_crash_replay`): an attach persists no id for the mark it sets / refuses a directory ahead of a clear mark.
 mut_attach_mark_not_persisted = []
 mut_attach_dir_ahead_refused = []
+# A late create or attach opens the volume, and marks its head, before the fence refuses it.
+mut_open_before_the_fence = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
 g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
