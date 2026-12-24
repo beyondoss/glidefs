@@ -693,6 +693,11 @@ impl V2Harness {
         self.volume_manifest.read().clone()
     }
 
+    /// One pass of the background flush, which starts over by itself for nothing.
+    async fn one_pass(&self) -> Result<FlushStats, CacheError> {
+        self.cache.flush_packs(&self.content_store, &self.pack_index_cache, &self.volume_manifest, None).await.map(|(stats, _)| stats)
+    }
+
     /// Raw flush returning the Result (so a test can assert on the error).
     async fn try_flush(&self) -> Result<FlushStats, CacheError> {
         self.cache
@@ -6265,7 +6270,7 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys, ahead_of_disk: false }).await.unwrap();
     // This writer's flush: its pack is named at slot 1, which the head has passed.
     h.cache.write(4096, b"mine").unwrap();
-    match h.try_flush().await {
+    match h.one_pass().await {
         Err(CacheError::SlotLost { restage }) => assert_eq!(restage, vec![1], "the one block this pass claimed (block 1) is re-staged: its pack is unnamed by the stored head"),
         other => panic!("expected SlotLost, got {other:?}"),
     }
@@ -6292,6 +6297,45 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     assert_eq!(h.read(100 * 4096, 4096).await.as_ref(), their_data.as_slice(), "the predecessor's acknowledged write is kept");
 }
 
+/// A compaction names its pack at the head's next slot and swaps it in after a flush has taken that slot: no commit may carry the name any more.
+/// The next cut or drain starts over and succeeds, with every write (simulator story 700398: both answered 500, on a healthy volume alone).
+#[tokio::test]
+async fn a_cut_or_drain_starts_over_when_a_compaction_named_a_passed_slot() {
+    use crate::block::pack_ref::PackRef;
+    for (drain, dirty) in [(false, false), (false, true), (true, false), (true, true)] {
+        let h = V2Harness::new().await;
+        h.cache.write(4096, b"one").unwrap();
+        h.flush().await;
+        let old = h.manifest().chunks[&0].packs.clone();
+        // The compaction uploads the chunk's live block under slot 2, and a flush takes that slot.
+        let mut data = vec![0u8; 4096];
+        data[..3].copy_from_slice(b"one");
+        let blocks = vec![(crate::block::block_map::blake3_128(&data), 1u32, Bytes::from(crate::block::block_map::lz4_compress(&data)))];
+        let compacted = PackRef::vol("test", h.stored_head().await.head().inc, 0, 2, crate::block::pack::content_pack_id(&blocks));
+        h.content_store.put_volume_pack(compacted, &blocks, 4096).await.unwrap();
+        h.cache.write(2 * 4096, b"two").unwrap();
+        h.flush().await;
+        assert_eq!(h.stored_head().await.head().published, 2);
+        h.volume_manifest.write().replace_packs_cas_listing(0, &old, vec![compacted]).expect("the swap");
+        if dirty {
+            h.cache.write(3 * 4096, b"three").unwrap();
+        }
+        if drain {
+            h.cache.flush_to_s3(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await.expect("a drain");
+        } else {
+            let cut = h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await.expect("a cut");
+            assert!(cut.snapshot_persisted);
+        }
+        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&h.stored_head().await.body.manifest).unwrap();
+        assert!(!stored.chunks[&0].packs.contains(&compacted), "the passed name is in no head");
+        assert_eq!(stored.chunks[&0].packs, h.manifest().chunks[&0].packs);
+        assert_eq!(stored.chunks[&0].packs.len(), 2 + usize::from(dirty));
+        assert_eq!(h.cache.dirty_block_count(), 0);
+        assert_eq!(h.read(4096, 3).await.as_ref(), b"one");
+        assert_eq!(h.read(2 * 4096, 3).await.as_ref(), b"two");
+    }
+}
+
 /// A block the stored head already names (the predecessor flushed the same bytes at the same slot: one key) is durable: `restage_plan` does not
 /// re-stage it (`mut_restage_everything` does), the failed pass gives back nothing, and the next pass settles the block without losing it.
 #[tokio::test]
@@ -6312,7 +6356,7 @@ async fn a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names() {
     let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
     peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys, ahead_of_disk: false }).await.unwrap();
     h.cache.write(4096, b"mine").unwrap();
-    match h.try_flush().await {
+    match h.one_pass().await {
         Err(CacheError::SlotLost { restage }) => assert!(restage.is_empty(), "the stored head names this block's pack: {restage:?}"),
         other => panic!("expected SlotLost, got {other:?}"),
     }
