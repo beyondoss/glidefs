@@ -258,6 +258,11 @@ pub enum RouterError {
     #[error("base '{0}' already exists and holds a different manifest")]
     BaseConflict(String),
 
+    /// Another attempt's base, of the same manifest and not registered, is at the name: a promote still running, or one that died (`promote_plan`,
+    /// `Outcome::Held`). The same request sent twice at once is this, not a conflict of content.
+    #[error("base '{0}' is held by another promote or bless of the same content that has not registered it; ask again once that one has ended")]
+    BaseHeld(String),
+
     /// A fork failed after it PUT the child's manifest and the rollback could not remove it (or could not tell whether it is there): the manifest
     /// may remain, pinning every pack it names (`object_owner::child_rollback`). `cause` is why the fork failed, `rollback` why the removal did.
     #[error("fork '{name}' failed ({cause}) and its manifest may remain: {rollback}")]
@@ -4628,7 +4633,8 @@ impl ExportRouter {
     /// it can be forked by name and profiled (`.boot-set` warm on fork).
     ///
     /// Idempotent for the same content: `Ok(false)` without writing when `bases/{base_name}` already holds this snapshot's manifest.
-    /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict` (the API answers 409).
+    /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict`, and one another attempt wrote and has not
+    /// registered is `RouterError::BaseHeld` (the API answers both 409).
     /// `request_id` makes the attempt's nonce: a caller that retries after a crash passes the same id and finds its own base.
     pub async fn promote_snapshot_to_base(
         &self,
@@ -4776,7 +4782,8 @@ impl ExportRouter {
                 debug!(export = %name, base = %base_name, "promote: base already holds this snapshot and is indexed, skipping");
                 Ok(false)
             }
-            Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
+            Outcome::Held => Err(RouterError::BaseHeld(base_name.to_string())),
+            Outcome::Conflict | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
             Outcome::Exhausted => {
                 // The store kept answering ambiguously or with nothing: fail visibly. A base this attempt wrote stays, unindexed and counted; a retry
                 // with the same request id resumes at the recheck.
@@ -11944,7 +11951,7 @@ mod tests {
         assert!(matches!(cs.create_base("bases/held", &crate::block::volume_manifest::VerifiedManifest::new(bytes).unwrap(), &theirs, &crate::block::base_trailer::Source { vol: "src".into(), inc: 1, seq: 1 }).await.unwrap(), BaseCreate::Landed(_)));
 
         let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;
-        assert!(matches!(held, Err(RouterError::BaseConflict(_))), "{held:?}");
+        assert!(matches!(held, Err(RouterError::BaseHeld(_))), "the content is the same: {held:?}");
         assert!(router.load_image_entry("held").await.unwrap().is_none(), "never indexed");
         let (_, nonce, _) = cs.get_base_object("bases/held").await.unwrap().expect("never deleted");
         assert_eq!(nonce, Some(theirs), "the other attempt's base is untouched");
