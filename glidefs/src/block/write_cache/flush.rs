@@ -255,7 +255,9 @@ fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
     map
 }
 
-/// Flush passes a snapshot / drain flush may take to get a skip-free cut.
+/// Flush passes a snapshot / drain flush may take to get a skip-free cut, and the times either may start over after a [`CacheError::SlotLost`]: a
+/// compaction names its pack at the head's next slot and swaps it in without the flush lock, so a commit in between leaves a name no later commit
+/// may carry. That commit wrote nothing and the manifest is the head's again, so the whole of it is run again rather than answered as an error.
 const PUBLISH_FLUSH_PASSES: usize = 3;
 
 
@@ -2741,9 +2743,13 @@ impl WriteCache<Active> {
         use glidefs_kernels::cut_publish::{pass_verdict, Verdict};
         let mut pass = 1;
         loop {
-            let (stats, seq) = self
-                .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, None)
-                .await?;
+            let (stats, seq) = match self.flush_dirty_inner(content_store, pack_index_cache, volume_manifest, None).await {
+                Err(CacheError::SlotLost { .. }) if pass < max_passes => {
+                    pass += 1;
+                    continue;
+                }
+                flushed => flushed?,
+            };
             // Unexplained mismatch = possible cache-file corruption: retrying would re-read the same bytes with no baseline and upload
             // them; only write races are retried. A pass that never rotated flushed nothing. The kernel decides
             // (`cut_publish::thm_a_published_cut_holds_every_write_acked_before_it`).
@@ -2786,23 +2792,29 @@ impl WriteCache<Active> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = _flush_guard.hold();
-        let (stats, _seq_cutpoint) = self
-            .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
-            .await
-            // A pass the flushing file stopped for good says so: a drain ends on it (`detach_handoff::drain_err`).
-            .map_err(|e| match e {
-                CacheError::FlushBlocked | CacheError::FlushStranded { .. } if self.rotation_stuck() => CacheError::FlushStuck,
-                e => e,
-            })?;
-        if stats.packs_uploaded == 0 {
+        let mut starts = 1;
+        loop {
+            let (stats, _seq_cutpoint) = self
+                .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
+                .await
+                // A pass the flushing file stopped for good says so: a drain ends on it (`detach_handoff::drain_err`).
+                .map_err(|e| match e {
+                    CacheError::FlushBlocked | CacheError::FlushStranded { .. } if self.rotation_stuck() => CacheError::FlushStuck,
+                    e => e,
+                })?;
+            if stats.packs_uploaded > 0 {
+                return Ok(stats);
+            }
             // No packs uploaded → atomic flush skipped its internal sync.
             // Push the manifest unconditionally so the export is
             // discoverable by cold readers.
             // The idle path (nothing dirty, nothing uploaded) reaches the manifest PUT without the atomic flush's retry loop; a fenced
             // publish still reports `Fenced`, not a raw ETag mismatch.
-            self.publish_live(content_store, volume_manifest).await?;
+            match self.publish_live(content_store, volume_manifest).await {
+                Err(CacheError::SlotLost { .. }) if starts < PUBLISH_FLUSH_PASSES => starts += 1,
+                published => return published.map(|_| stats),
+            }
         }
-        Ok(stats)
     }
 
     /// Take a point-in-time snapshot.
@@ -2890,6 +2902,7 @@ impl WriteCache<Active> {
         // What the cut's W-cut left in the head: the recheck judges the fresh head against it.
         let mut commit = CutCommit { inc: 0, published: 0, man: 0, ver: 0 };
         let (mut cut, mut next) = start(Req { owned: owner.is_some() });
+        let mut starts = 1;
         loop {
             let obs = match next {
                 Next::Flush => {
@@ -2935,6 +2948,12 @@ impl WriteCache<Active> {
                             Obs::Err
                         }
                     },
+                    // The commit wrote nothing, and nor has the cut: it starts over ([`PUBLISH_FLUSH_PASSES`]).
+                    Err(CacheError::SlotLost { .. }) if starts < PUBLISH_FLUSH_PASSES => {
+                        starts += 1;
+                        (cut, next) = start(Req { owned: owner.is_some() });
+                        continue;
+                    }
                     Err(e) => {
                         error = Some(e);
                         Obs::Err
