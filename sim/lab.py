@@ -5,12 +5,12 @@
   sim/lab.py replay <seed|file> [--features f]   one story, in full, with GlideFS's own log
   sim/lab.py shrink <file> [--features f]        the shortest plan that breaks the same promise; written beside the file
   sim/lab.py repeat <seed|file>                  one story some times (--times 12), and where two plays of it part
-  sim/lab.py exam [bug ...] [--vms 8]            puts old bugs back, one at a time, and says which of them random stories find (EXAM.md)
+  sim/lab.py exam [bug ...] [--vms 3]            puts old bugs back, one at a time, and says which of them random stories find (EXAM.md)
   sim/lab.py build [--features f]                only build
 
 The program is built once for each state of the tree and kept, so a second look costs seconds. Needs the python package e2b and E2B_API_KEY.
 """
-import argparse, concurrent.futures as cf, datetime, hashlib, io, os, pathlib, queue, re, shlex, signal, subprocess, sys, tarfile, time
+import argparse, atexit, concurrent.futures as cf, datetime, hashlib, io, os, pathlib, queue, re, shlex, signal, subprocess, sys, tarfile, time
 from e2b import Sandbox
 from e2b.sandbox.commands.command_handle import CommandExitException
 
@@ -18,6 +18,9 @@ TREE = pathlib.Path(__file__).resolve().parent.parent
 HOME = pathlib.Path(os.environ.get("GLIDEFS_SIM_HOME", pathlib.Path.home() / ".cache/glidefs-sim"))
 TEMPLATE = os.environ.get("GFS_E2B_TEMPLATE", "glidefs-check-c4")
 LIFE = 55 * 60
+# What a machine of 4 vCPU and 8 GB costs, used or not. Every command ends by saying what it spent.
+DOLLARS_AN_HOUR = 0.33
+SPENT = []
 
 
 def git(*args, text=True):
@@ -43,6 +46,7 @@ class Machine:
     def __enter__(self):
         for _ in range(60):
             try:
+                self.since = time.time()
                 self.box = Sandbox.create(TEMPLATE, timeout=LIFE, metadata={"glidefs-sim": "lab"})
                 return self
             except Exception as e:
@@ -53,6 +57,7 @@ class Machine:
 
     def __exit__(self, *_):
         self.box.kill()
+        SPENT.append(time.time() - self.since)
 
     def sh(self, command, say=None):
         """The status and what was printed."""
@@ -296,8 +301,8 @@ p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDes
 sub = p.add_subparsers(dest="what", required=True)
 s = sub.add_parser("exam")
 s.add_argument("bugs", nargs="*")
-s.add_argument("--vms", type=int, default=8)
-s.add_argument("--stories", type=int, default=1000, help="how many each bug gets")
+s.add_argument("--vms", type=int, default=3)
+s.add_argument("--stories", type=int, default=200, help="how many each bug gets; those found on 12-23 were found within 11, and a miss pays for all of them")
 for what in ("run", "replay", "shrink", "repeat", "build"):
     s = sub.add_parser(what)
     s.add_argument("--features", default="", help="old bugs to put back (cargo features)")
@@ -310,6 +315,7 @@ for what in ("run", "replay", "shrink", "repeat", "build"):
         if what == "repeat":
             s.add_argument("--times", type=int, default=12)
 a = p.parse_args()
+atexit.register(lambda: SPENT and print(f"{sum(SPENT) / 3600:.1f} machine hours, about ${sum(SPENT) / 3600 * DOLLARS_AN_HOUR:.2f}", file=sys.stderr))
 # Stopped from outside, it still gives its machines back.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 if a.what == "run":

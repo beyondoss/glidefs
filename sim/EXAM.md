@@ -19,6 +19,9 @@ nothing in the compiler stops a person passing `--features glidefs/mut_x` to a r
 
 ## Scoreboard
 
+12-23, 1000 stories each, stopped for its cost after 23 of the 45 (the rows below are of 12-22): found bug22, bug23, 362, 436, 136, 195 and rollback-mark, each within 11 stories.
+Missed: 438, 82, bug26, 292e7ac, 213, 379, bug31, bug30, bug31b, 403, 240-fork, 252, 239, 201, 406-wal, 240-scan. More stories find no more: a miss needs a story aimed at it.
+
 12-22, 1000 stories each: 18 of 41 scored bugs found (before the untidy caller: 16 of 36). Each of the 23 missed has a test of its own that is red with it. Scoring, corrected (not an improvement of the simulator):
 
 * rollback-mark is found under `data/` too: the refused new node never takes the head, and the old one serves its cache over the rollback.
