@@ -658,6 +658,8 @@ pub struct Intake {
     pub grant: Option<Result<crate::head::Granted, crate::head::Error>>,
     /// The open takes up a volume already served (`reopen_export`): it opens the head that is there and never makes one.
     pub reopen: bool,
+    /// The token of the request that opens (a create or an attach over the API): a head it finds at a newer one refuses it.
+    pub token: Option<u128>,
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
@@ -3961,6 +3963,15 @@ impl ExportRouter {
                             create_kernel::Retry::Other if same && life == create_kernel::HLife::Purging => {}
                             create_kernel::Retry::Other => return Err(RouterError::NameExists(name.clone())),
                         }
+                    }
+                    // The fence, on the head already read and before anything opens. This open attaches at the token the directory holds, and
+                    // marks the head as written here: a late, out-of-date request refused only after that had a valid attach elsewhere told
+                    // `cache_lost` for as long as the mark stood.
+                    if let Some(token) = intake.token
+                        && glidefs_kernels::fence_kernel::attach_fence(read.head().tok, token) == glidefs_kernels::fence_kernel::Fence::Reject
+                        && !cfg!(feature = "mut_open_before_the_fence")
+                    {
+                        return Err(RouterError::Fenced { name: name.clone(), op: "attach", generation: (token >> 64) as u64, lease_revision: token as u64 });
                     }
                     match read.head().life {
                         HeadLife::Live => {}

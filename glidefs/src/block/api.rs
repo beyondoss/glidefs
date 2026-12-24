@@ -839,7 +839,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false }, attempt.as_ref(), Some(who), &hold)
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false, token: Some(crate::block::fence::compose_token(my_gen, my_lease)) }, attempt.as_ref(), Some(who), &hold)
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -5156,6 +5156,31 @@ mod tests {
         assert_eq!(before, after, "a refused tag writes nothing");
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/tag", Some(r#"{"tag": "vol1"}"#)).await;
         assert_eq!(resp.status(), StatusCode::OK, "the holder's own tag lands");
+    }
+
+    /// A create or an attach that arrives late, after the volume was attached at a newer token and released, is refused on the head it reads
+    /// and leaves that head as it is. The directory holds the newer token, so an open under it was granted and marked the head as written here:
+    /// until the refusal undid that, a valid attach elsewhere was told `cache_lost` (`mut_open_before_the_fence`).
+    #[tokio::test]
+    async fn a_late_create_or_attach_leaves_the_head_alone() {
+        let temp = TempDir::new().unwrap();
+        let node = create_test_router(&temp).await;
+        let late = r#"{"size_gb": 0.01, "generation": 3, "lease_revision": 2}"#;
+        let newer = r#"{"size_gb": 0.01, "generation": 3, "lease_revision": 3}"#;
+        assert_eq!(request(&node, Method::PUT, "/api/exports/vol1", Some(late)).await.status(), StatusCode::CREATED);
+        let attach = format!("/api/exports/vol1?{}", attach_q(&node, "vol1", "vol1").await);
+        assert_eq!(request(&node, Method::PUT, &attach, Some(newer)).await.status(), StatusCode::OK);
+        assert!(request(&node, Method::DELETE, "/api/exports/vol1", None).await.status().is_success());
+        let head = || async { node.content_store_for_test("vol1").heads().unwrap().read("vol1").await.unwrap().unwrap() };
+        let before = head().await;
+        for uri in ["/api/exports/vol1", &attach] {
+            let resp = request(&node, Method::PUT, uri, Some(late)).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let why = body_json(resp).await["error"].as_str().unwrap().to_string();
+            assert!(why.contains("(fenced)"), "{why}");
+            assert_eq!(head().await.etag, before.etag, "a refused request wrote the head");
+        }
+        assert_eq!(request(&node, Method::PUT, &attach, Some(newer)).await.status(), StatusCode::CREATED, "the current token attaches");
     }
 
     /// A purge carrying the overriding token `(u64::MAX, u64::MAX)` (instd's `datavolume:` delete) claims a volume a zombie still holds on
