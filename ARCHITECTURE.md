@@ -259,7 +259,7 @@ Each flush cycle produces one delta pack per dirty chunk and appends its ID to t
 
 **Compaction algorithm** (`compact_chunk()`; every decision is `compaction_kernel`, see "Store writes proven in `kernels/`"):
 1. Merge all pack indices — newest entry wins per `chunk_offset` (`plan`); zero blocks are kept as tombstones without a fetch; an empty merge uploads nothing and only removes the packs
-2. Fetch live blocks with S3 range-reads (the clean cache is not consulted: it holds uncompressed blocks); each block's hash is verified (`hash_matches`) because the result may become the only copy
+2. Fetch live blocks with S3 range-reads (the clean cache is not consulted: it holds uncompressed blocks). Live blocks of one pack that lie within 256 KiB of each other share a request, up to 4 MiB (`range_requests`): one request per block was most of a busy volume's S3 requests. Each block's hash is verified (`hash_matches`) because the result may become the only copy
 3. Stream to a single GLPK base pack via `stream_chunk_pack()`
 4. Upload completes — index and trailer appended by the streaming writer (no manifest names the result yet; a crash leaves an orphan for GC)
 5. `replace_packs_cas(chunk_idx, old_pack_ids, [new_pack_id])` (`swap_packs`) — CAS-replaces old pack_ids in the in-memory manifest, detecting a diverged list; packs appended since stay named

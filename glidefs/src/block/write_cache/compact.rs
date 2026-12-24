@@ -26,7 +26,50 @@ use glidefs_kernels::compaction_kernel::{self as kernel, Trigger};
 
 use super::CacheError;
 
-type FetchResult = Result<(Blake3Hash, u32, Bytes), CacheError>;
+/// Bytes nobody needs that a range request reads to reach the next live block of the same pack. S3 bills the request and not the bytes (in its
+/// region), and a round trip costs more time than this many bytes; a slow uplink still loses less than a second to one.
+const MAX_GAP: u32 = 256 * 1024;
+
+/// The most bytes one range request of a compaction asks for: what a failed request repeats, and 1/8 of what a compaction has in flight.
+const MAX_RANGE: u32 = 4 * 1024 * 1024;
+
+/// A live block to copy out of `pack`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fetch {
+    pack: PackRef,
+    hash: Blake3Hash,
+    chunk_offset: u32,
+    offset: u32,
+    len: u32,
+}
+
+impl Fetch {
+    fn end(&self) -> u32 {
+        self.offset.saturating_add(self.len)
+    }
+}
+
+/// Cut `fetches` into the range requests that read them, each a run of one pack. `compaction_kernel::plan` lists them pack by pack in index
+/// order, which is offset order within a pack; anything else only starts a new run. A wrong cut cannot copy wrong bytes: each block is hashed.
+fn range_requests(fetches: &[Fetch]) -> Vec<Vec<Fetch>> {
+    let mut requests = Vec::new();
+    let mut rest = fetches;
+    while let Some(&first) = rest.first() {
+        let (mut n, mut end) = (1, first.end());
+        while let Some(next) = rest.get(n)
+            && next.pack == first.pack
+            && next.offset >= end
+            && next.offset - end <= MAX_GAP
+            && next.end() - first.offset <= MAX_RANGE
+        {
+            (n, end) = (n + 1, next.end());
+        }
+        let (request, after) = rest.split_at(n);
+        requests.push(request.to_vec());
+        rest = after;
+    }
+    requests
+}
 
 /// Default compaction threshold: compact when a chunk has more than this many packs.
 pub const DEFAULT_COMPACTION_THRESHOLD: usize = 16;
@@ -108,12 +151,43 @@ async fn dead_block_counts(
     Ok((kernel::dead_entries(&offsets), offsets.len()))
 }
 
+/// Read one run of a pack's live blocks with one range request, and check each against its hash: once the collector deletes the source packs
+/// the compaction's copy is the only one. A damaged block drops the cached index of its pack, as on the read path.
+async fn fetch_run(chunk_idx: u32, run: Vec<Fetch>, content_store: &ContentStore, pack_index_cache: &PackIndexCache) -> Result<Vec<(Blake3Hash, u32, Bytes)>, CacheError> {
+    let (Some(&first), Some(&last)) = (run.first(), run.last()) else { return Ok(Vec::new()) };
+    let pack = first.pack;
+    let damaged = |e| {
+        crate::block::pack::DAMAGED_BLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        pack_index_cache.remove(pack);
+        e
+    };
+    let bytes = content_store.get_chunk_block(chunk_idx, pack, first.offset, last.end() - first.offset).await?;
+    let mut blocks = Vec::with_capacity(run.len());
+    for f in &run {
+        let at = (f.offset - first.offset) as usize;
+        let Some(compressed) = bytes.get(at..at + f.len as usize) else {
+            return Err(damaged(CacheError::DecompressFailed(format!("compaction: chunk {chunk_idx} pack {pack}: short reply for the block at {}", f.offset))));
+        };
+        let decompressed = crate::block::block_map::decompress_block(compressed)
+            .map_err(|e| damaged(CacheError::DecompressFailed(format!("compaction: chunk {chunk_idx} pack {pack} offset {}: {e}", f.offset))))?;
+        let actual = crate::block::block_map::blake3_128(&decompressed);
+        if !kernel::hash_matches(&f.hash.0, &actual.0) {
+            return Err(damaged(CacheError::HashMismatch { expected: format!("{:?}", f.hash), actual: format!("{actual:?}") }));
+        }
+        // A copy, so that the dead bytes between the blocks are freed with the reply.
+        blocks.push((f.hash, f.chunk_offset, Bytes::copy_from_slice(compressed)));
+        // A run can hold hundreds of blocks: let the runtime's other tasks in between two.
+        tokio::task::yield_now().await;
+    }
+    Ok(blocks)
+}
+
 /// Compact a single chunk: merge N delta packs into 1 base pack.
 ///
 /// Algorithm:
 /// 1. Load all pack indices (from cache or S3)
 /// 2. Build merged block map: newest entry wins per chunk_offset
-/// 3. For each live block: S3 range-read compressed data from source pack
+/// 3. S3 range-read the live blocks' compressed data from their source packs, neighbours in one request
 /// 4. Assemble new GLPK v3 base pack (no decompress/recompress)
 /// 5. Upload base pack
 /// 6. Update manifest: replace_packs(chunk_idx, [new_pack_id])
@@ -208,77 +282,37 @@ pub async fn compact_chunk(
 
     // 3. Fetch compressed block data from source packs.
     // Partition: zero tombstones (comp_length == 0) go directly into the output
-    // without an S3 fetch. Non-zero blocks use concurrent range-reads.
+    // without an S3 fetch.
     let zero_tombstones: Vec<(Blake3Hash, u32, Bytes)> = merge_plan
         .tombstones
         .iter()
         .map(|&i| (flat[i].1.hash, flat[i].1.chunk_offset, Bytes::new()))
         .collect();
-    let blocks_to_fetch: Vec<(u32, PackRef, Blake3Hash, u32, u32)> = merge_plan
+    let fetches: Vec<Fetch> = merge_plan
         .fetches
         .iter()
         .map(|&i| {
-            let (pid, e) = flat[i];
-            (e.chunk_offset, pid, e.hash, e.offset, e.comp_length)
+            let (pack, e) = flat[i];
+            Fetch { pack, hash: e.hash, chunk_offset: e.chunk_offset, offset: e.offset, len: e.comp_length }
         })
         .collect();
 
     let live_block_count = merge_plan.live();
 
-    // S3-first fetch: S3 range-reads return already-compressed data (zero-copy).
-    // The clean cache stores uncompressed blocks, so hits would require LZ4
-    // recompression (~40µs/block) — wasteful when the compressed bytes are
-    // already sitting in S3. Only fall back to the clean cache if the S3
-    // fetch fails.
-    let need_s3 = blocks_to_fetch;
-
-    let fetched_blocks: Vec<FetchResult> =
-        stream::iter(need_s3)
-            .map(|(chunk_offset, pid, hash, pack_offset, comp_length)| {
-                let cs = content_store;
-                async move {
-                    let compressed = cs
-                        .get_chunk_block(chunk_idx, pid, pack_offset, comp_length)
-                        .await?;
-                    // Verify integrity: decompress and check blake3 hash.
-                    // Compaction is the one data-movement path where corrupted
-                    // S3 data could become the sole copy after GC deletes the
-                    // original packs. The decompress+hash cost is acceptable
-                    // since compaction is not latency-sensitive.
-                    // A damaged block drops the cached index of its pack, as on the read path.
-                    let damaged = || {
-                        crate::block::pack::DAMAGED_BLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        pack_index_cache.remove(pid);
-                    };
-                    let decompressed = crate::block::block_map::decompress_block(&compressed)
-                        .map_err(|e| {
-                            damaged();
-                            CacheError::DecompressFailed(format!(
-                                "compaction: chunk {} pack {} offset {}: {}",
-                                chunk_idx, pid, pack_offset, e
-                            ))
-                        })?;
-                    let actual_hash = crate::block::block_map::blake3_128(&decompressed);
-                    if !kernel::hash_matches(&hash.0, &actual_hash.0) {
-                        damaged();
-                        return Err(CacheError::HashMismatch {
-                            expected: format!("{:?}", hash),
-                            actual: format!("{:?}", actual_hash),
-                        });
-                    }
-                    Ok((hash, chunk_offset, Bytes::copy_from_slice(&compressed)))
-                }
-            })
-            .buffer_unordered(8) // bounded concurrency for S3 reads
-            .collect()
-            .await;
+    // Always from S3, never from the clean cache: S3 holds the compressed bytes the new pack takes as they are, the cache holds uncompressed
+    // blocks that would have to be compressed again.
+    let fetched: Vec<Result<Vec<(Blake3Hash, u32, Bytes)>, CacheError>> = stream::iter(range_requests(&fetches))
+        .map(|run| fetch_run(chunk_idx, run, content_store, pack_index_cache))
+        .buffer_unordered(8) // bounded concurrency for S3 reads
+        .collect()
+        .await;
 
     // Collect results, propagating errors
     let mut blocks_for_pack: Vec<(Blake3Hash, u32, Bytes)> =
         Vec::with_capacity(live_block_count);
     blocks_for_pack.extend(zero_tombstones);
-    for result in fetched_blocks {
-        blocks_for_pack.push(result?);
+    for run in fetched {
+        blocks_for_pack.extend(run?);
     }
 
     // 4. Stream new GLPK v3 base pack to S3.
@@ -493,3 +527,28 @@ pub async fn compact_if_needed(
     Ok(results)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fetch(pack: u64, offset: u32, len: u32) -> Fetch {
+        Fetch { pack: PackRef::Chunk(pack), hash: Blake3Hash::default(), chunk_offset: 0, offset, len }
+    }
+
+    fn cut(fetches: &[Fetch]) -> Vec<usize> {
+        let requests = range_requests(fetches);
+        assert_eq!(requests.concat(), fetches, "every block is read once, in order");
+        requests.iter().map(|r| r.len()).collect()
+    }
+
+    #[test]
+    fn neighbours_share_a_request_up_to_the_gap_and_the_range() {
+        assert_eq!(cut(&[]), Vec::<usize>::new());
+        assert_eq!(cut(&[fetch(1, 0, 10), fetch(1, 10, 10), fetch(1, 20 + MAX_GAP, 10)]), [3]);
+        assert_eq!(cut(&[fetch(1, 0, 10), fetch(1, 11 + MAX_GAP, 10)]), [1, 1], "a gap over the limit");
+        assert_eq!(cut(&[fetch(1, 0, 10), fetch(2, 10, 10)]), [1, 1], "another pack");
+        assert_eq!(cut(&[fetch(1, 10, 10), fetch(1, 0, 10)]), [1, 1], "out of order");
+        assert_eq!(cut(&[fetch(1, 0, MAX_RANGE - 1), fetch(1, MAX_RANGE - 1, 1), fetch(1, MAX_RANGE, 1)]), [2, 1]);
+        assert_eq!(cut(&[fetch(1, 0, MAX_RANGE + 1), fetch(1, MAX_RANGE + 1, 1)]), [1, 1], "a block over the range is read alone");
+    }
+}
