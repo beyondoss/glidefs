@@ -1011,7 +1011,8 @@ impl Gen {
                 let kept = (image + 1) % crate::history::IMAGES;
                 self.emit(Act::Bless { base: 1, image: kept, kill_ms: None });
                 self.order(self.last(), 0, other, Control::Fork { on: node, from: Source::Base(1) });
-                let kill_ms = Some(100 + self.below(600));
+                // A bless takes some 300 ms, and its pack lands before the last third.
+                let kill_ms = Some(120 + self.below(180));
                 self.upon(self.last(), 0, Act::Bless { base: 0, image, kill_ms });
                 self.upon(self.last(), bless::LONG_MS, Act::AbandonBless { base: 0 });
                 self.upon(self.last(), 0, Act::Gc { grace_ms: 0 });
