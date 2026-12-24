@@ -6476,12 +6476,14 @@ async fn a_base_writing_cache_stores_chunks_packs() {
     assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
 }
 
-/// An object store that counts its PUTs and DELETEs by key, over an in-memory one: the requests of one flush, as the bill sees them.
+/// An object store that counts its PUTs and DELETEs by key, and its GETs with their bytes, over an in-memory one: the requests of one flush, as the bill sees them.
 #[derive(Debug, Default)]
 struct PutCounter {
     inner: InMemory,
     puts: parking_lot::Mutex<Vec<String>>,
     deletes: std::sync::atomic::AtomicU64,
+    gets: std::sync::atomic::AtomicU64,
+    get_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Display for PutCounter {
@@ -6501,7 +6503,10 @@ impl object_store::ObjectStore for PutCounter {
         self.inner.put_multipart_opts(l, o).await
     }
     async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
-        self.inner.get_opts(l, o).await
+        let reply = self.inner.get_opts(l, o).await?;
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.get_bytes.fetch_add(reply.range.end - reply.range.start, Ordering::Relaxed);
+        Ok(reply)
     }
     async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
         self.deletes.fetch_add(1, Ordering::Relaxed);
@@ -6540,6 +6545,51 @@ async fn a_flush_of_n_chunks_is_n_pack_puts_and_one_head_cas() {
     assert_eq!((packs, heads, puts.len()), (N, 1, N + 1), "N pack PUTs and one head CAS, nothing else: {puts:?}");
     assert_eq!(store.deletes.load(Ordering::Relaxed), deletes_before, "no marker or claim to delete: {puts:?}");
     assert_eq!(h.stored_head().await.head().published, 1);
+}
+
+/// A compaction asks S3 for runs of a pack, not for every live block (GlideNFS measured 26,000 GETs in 90 s on one volume of random writes): random
+/// overwrites of a 128 MiB chunk in 16 flushes, half of each block incompressible, and the chunk reads back the same.
+#[tokio::test]
+async fn a_compaction_reads_neighbouring_blocks_in_one_request() {
+    const BLOCK: usize = 128 * 1024;
+    let size = crate::block::volume_manifest::DEFAULT_CHUNK_SIZE;
+    let blocks = size / BLOCK as u64;
+    let store = Arc::new(PutCounter::default());
+    let h = V2Harness::with_store(size, BLOCK, store.clone()).await;
+    h.cache.set_compression_level(1);
+    let mut seed = 7u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut newest = std::collections::HashMap::new();
+    for _ in 0..16 {
+        for _ in 0..200 {
+            let mut data = vec![0u8; BLOCK];
+            for word in data[..BLOCK / 2].chunks_exact_mut(8) {
+                word.copy_from_slice(&random().to_le_bytes());
+            }
+            let b = random() % blocks;
+            h.cache.write(b * BLOCK as u64, &data).unwrap();
+            newest.insert(b, crate::block::block_map::blake3_128(&data));
+        }
+        h.flush().await;
+    }
+    let packs = h.manifest().chunks[&0].packs.clone();
+    let (gets, bytes) = (store.gets.load(Ordering::Relaxed), store.get_bytes.load(Ordering::Relaxed));
+    let per_chunk = h.volume_manifest.read().blocks_per_chunk();
+    let clean: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(1 << 20));
+    let done = super::compact::compact_chunk(0, &packs, per_chunk, &h.content_store, &h.pack_index_cache, &h.volume_manifest, &clean, &super::compact::test_namer("test")).await.unwrap();
+    let (gets, bytes) = (store.gets.load(Ordering::Relaxed) - gets, store.get_bytes.load(Ordering::Relaxed) - bytes);
+    println!("compaction: {} packs, {} live blocks, {gets} GETs, {} MiB read for {} MiB kept", packs.len(), done.live_blocks, bytes >> 20, done.new_pack_size >> 20);
+    assert_eq!(done.live_blocks, newest.len());
+    assert!(gets * 4 <= done.live_blocks as u64, "{gets} GETs for {} blocks", done.live_blocks);
+    assert!(bytes <= done.new_pack_size * 3, "{bytes} bytes read for {}", done.new_pack_size);
+    for (b, hash) in newest {
+        assert_eq!(crate::block::block_map::blake3_128(&h.read(b * BLOCK as u64, BLOCK).await), hash, "block {b}");
+    }
 }
 
 /// A slot-lost failure is never retried in place by the publish loop, whichever arm would otherwise catch it.
