@@ -122,7 +122,7 @@ async fn a_flush_that_cannot_sync_the_directory_writes_no_marker() {
     cache.flush().unwrap();
     cache.inner.dir_sync_fails.store(true, Ordering::Release);
     cache.rotate_data_file().unwrap();
-    cache.write(0, b"after the rotation").unwrap();
+    cache.write(262_144, b"after the rotation").unwrap();
     let before = wal_len();
     assert!(cache.flush().is_err(), "the directory cannot be synced");
     assert_eq!(wal_len(), before, "no marker was written");
