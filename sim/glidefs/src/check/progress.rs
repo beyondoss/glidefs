@@ -23,6 +23,7 @@
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
 //! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`) |
 //! | 503 `retry_later` on a `PUT` or a `DELETE` | or another step's `PUT`, `DELETE` or rollback of the name ran on the node while it did: they take the name one at a time (`block/api.rs`, `held_response`) |
+//! | 503 `retry_later` on any | or an attach of the volume (or the fork's source) ran on the node while it did: an upload makes way for an attach (`CacheError::AttachWaits`) |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source, or another claiming call of the name ran there while this one did. A node that started with the files of a volume whose purge may have happened withholds it and retries the recovery, and each try claims the name |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
@@ -150,6 +151,8 @@ struct Call {
     /// Its node was superseded, or was reopening a volume it reads for a resize, at some point since the call was sent.
     superseded: bool,
     reopened: bool,
+    /// An attach of the volume, or of the one a fork reads, was in its node at some point since the call was sent: an upload makes way for it.
+    attached: bool,
     /// Another step's call that writes the head was pending at some point while this attach was.
     raced: bool,
     /// Another step's claiming call of the name was pending on its node at some point while this one was.
@@ -489,7 +492,9 @@ impl Progress {
         }
         let resizes = |o: &Call| matches!(o.op, Control::Resize { .. });
         let resizing: Vec<(Boot, Vol)> = self.calls.values().filter(|o| resizes(o)).map(|o| (o.on, o.vol)).collect();
-        for o in self.calls.values_mut() {
+        let attaching: Vec<((StepId, u32), Boot, Vol)> = self.calls.iter().filter(|(_, o)| attaches(o.request)).map(|(&key, o)| (key, o.on, o.vol)).collect();
+        for (&key, o) in &mut self.calls {
+            o.attached |= attaching.iter().any(|&(other, on, vol)| other != key && on == o.on && touches(o.vol, o.op).any(|t| t == vol));
             o.superseded |= self.vols.get(&o.vol).is_some_and(|v| v.mine.get(&o.on.node).is_some_and(|&mine| v.top > mine));
             o.reopened |= !resizes(o)
                 && touches(o.vol, o.op).any(|vol| resizing.contains(&(o.on, vol)) || self.vols.get(&vol).is_some_and(|v| v.resizing.contains(&o.on.node)));
@@ -719,7 +724,7 @@ impl Progress {
                 let taken = |s: &State| s.mine.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
                 // A call that got no answer may run on, and holds the name until it ends. Once all is healed there is none.
                 let runs_on = !self.settled && takes_name(c.request) && v.held.contains(&node);
-                unfinished || c.raced || c.held || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
+                unfinished || c.raced || c.held || c.attached || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
             }
             503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
@@ -849,7 +854,7 @@ impl Rule for Progress {
             What::Control { step, call, vol, on, op, request, token } => {
                 let stale = self.stale.contains(step);
                 let late = self.late.contains(&(*step, *call));
-                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, late, superseded: false, reopened: false, raced: false, claimed: false, held: false, remade: false };
+                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, late, superseded: false, reopened: false, attached: false, raced: false, claimed: false, held: false, remade: false };
                 self.control(*step, *call, c);
             }
             What::Io { step, vol, on, io } => {
@@ -1124,7 +1129,7 @@ mod tests {
         assert_eq!(during(N0, true, Request::Detach), None);
         assert_eq!(during(N0, false, Request::Detach).as_deref(), Some("wrong_refusal"), "the attach was over");
         assert_eq!(during(N1, true, Request::Detach).as_deref(), Some("wrong_refusal"), "it held the name on another node");
-        assert_eq!(during(N0, true, Request::Drain).as_deref(), Some("wrong_refusal"), "a drain takes no name");
+        assert_eq!(during(N0, true, Request::Drain), None, "a drain takes no name, but its upload makes way for the attach");
         let mut h = made();
         h.call(N0, 0, Control::Takeover { to: 0, accept_loss: true }, Request::Rollback, 1);
         let rollback = h.step;
@@ -1529,6 +1534,20 @@ mod tests {
         let attach = h.step;
         h.call(N0, 0, DRAIN.0, DRAIN.1, 1).refused(409, "superseded").late(attach, Answer::Ok);
         assert_eq!(h.judge(), None, "its new attach still ran");
+    }
+
+    #[test]
+    fn an_upload_makes_way_for_an_attach() {
+        let told = |on: NodeId| {
+            let mut h = made();
+            h.call(N0, 0, DRAIN.0, DRAIN.1, 1);
+            let drain = h.step;
+            h.call(Boot { node: on, boot: 1 }, 0, attach_on(on).0, Request::Attach, 1).ok();
+            h.late(drain, Answer::Refused { status: 503, code: "retry_later".into() });
+            h.judge()
+        };
+        assert_eq!(told(0), None);
+        assert_eq!(told(1).as_deref(), Some("wrong_refusal"), "an attach on another node stops nothing here");
     }
 
     #[test]

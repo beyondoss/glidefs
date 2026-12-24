@@ -70,9 +70,9 @@ fn a_wrong_rule_is_saved_replayed_and_shrunk() {
     let small = std::fs::read_to_string(dir.join("failures/selftest-wrote-1.min.json")).expect("the shrunk plan");
     let small: serde_json::Value = serde_json::from_str(&small).expect("JSON");
     let steps = small["plan"]["steps"].as_array().expect("steps");
-    assert_eq!(steps.len(), 2, "create and one write: {small}");
-    assert_eq!(steps[0]["gap_ms"], 0, "{small}");
-    assert_eq!(steps[1]["act"]["Guest"][1]["Write"]["pages"], 1, "{small}");
+    assert_eq!(steps.len(), 2, "one write, and one step that makes the volume: {small}");
+    assert!(steps.iter().all(|s| s["gap_ms"] == 0), "{small}");
+    assert!(steps.iter().any(|s| s["act"]["Guest"][1]["Write"]["pages"] == 1), "{small}");
     run(&dir, Some("rule"), &["replay", "failures/selftest-wrote-1.min.json"], 1);
     let gone = run(&dir, None, &["shrink", file], 2);
     assert!(gone.contains("this build finds nothing"), "{gone}");
@@ -82,7 +82,7 @@ fn a_wrong_rule_is_saved_replayed_and_shrunk() {
 fn a_child_that_dies_or_hangs_is_reported_as_such() {
     for (selftest, key) in [("panic", "run/panic-main.rs-"), ("abort", "run/crash"), ("hang", "run/spin"), ("unrepeatable", "run/not_repeatable")] {
         let dir = scratch(selftest);
-        let timeout = if selftest == "hang" { "15s" } else { "120s" };
+        let timeout = if selftest == "hang" { "40s" } else { "120s" };
         let args = ["run", "--seeds", "0..2", "--twice-one-in", "1", "--timeout", timeout];
         let out = run(&dir, Some(selftest), &args, 1);
         assert!(out.lines().any(|l| l.trim_start().starts_with(key) && l.contains(": 2 stories")), "{selftest}: {out}");

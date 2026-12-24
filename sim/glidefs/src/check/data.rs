@@ -482,6 +482,8 @@ impl Data {
         }
         if matches!(request, Request::Detach | Request::Purge) && matches!(answer, Answer::Ok | Answer::Dropped(_)) {
             self.resident.remove(&(on, vol));
+            // The process holds it no more: the same attach, delivered again, opens it anew.
+            self.opened.retain(|&(boot, of, _)| (boot, of) != (on, vol));
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
