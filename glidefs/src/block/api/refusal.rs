@@ -67,7 +67,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::BaseNotByImage(_) | R::InvalidFromRef(_) => With(StatusCode::BAD_REQUEST, e.to_string()),
         R::StaleRecord(_) => conflict(format!("stale_record: the record of '{name}' is not its current incarnation; re-read it")),
         R::ExpectMismatch(_) => conflict(format!("expect_mismatch: the head of '{name}' is not what the purge expected")),
-        R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::Fenced { .. }
+        R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::BaseHeld(_) | R::Fenced { .. }
         | R::CannotShrink { .. } => {
             conflict(e.to_string())
         }
