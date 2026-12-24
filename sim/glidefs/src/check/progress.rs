@@ -174,6 +174,10 @@ struct Guest {
 struct State {
     /// The newest token each node was sent in a `PUT`.
     sent: BTreeMap<NodeId, Token>,
+    /// The same, less the attaches it refused: what the node may hold the volume under.
+    mine: BTreeMap<NodeId, Token>,
+    /// The newest token of an attach each node answered without refusing it.
+    took: BTreeMap<NodeId, Token>,
     top: Token,
     /// The newest token of an attach that was not answered Ok: it may have seized the head all the same.
     unproven: Token,
@@ -249,9 +253,9 @@ fn syncs(r: Request) -> bool {
 }
 
 impl State {
-    /// Whether a newer token than the node's was sent since.
+    /// Whether a newer token than the one the node may hold was sent.
     fn superseded(&self, node: NodeId) -> bool {
-        self.sent.get(&node).is_none_or(|&mine| self.top > mine)
+        self.mine.get(&node).is_none_or(|&mine| self.top > mine)
     }
 
     /// What a call that was not refused may have done, whether or not it says so.
@@ -444,8 +448,10 @@ impl Progress {
         }
         let v = self.vols.entry(c.vol).or_default();
         if attaches(c.request) {
-            let sent = v.sent.entry(c.on.node).or_default();
-            *sent = (*sent).max(c.token);
+            for newest in [&mut v.sent, &mut v.mine] {
+                let token = newest.entry(c.on.node).or_default();
+                *token = (*token).max(c.token);
+            }
             v.top = v.top.max(c.token);
             v.knew.insert(c.on.node, v.purges);
             if v.holder.is_some_and(|h| h != c.on) {
@@ -484,7 +490,7 @@ impl Progress {
         let resizes = |o: &Call| matches!(o.op, Control::Resize { .. });
         let resizing: Vec<(Boot, Vol)> = self.calls.values().filter(|o| resizes(o)).map(|o| (o.on, o.vol)).collect();
         for o in self.calls.values_mut() {
-            o.superseded |= self.vols.get(&o.vol).is_some_and(|v| v.sent.get(&o.on.node).is_some_and(|&mine| v.top > mine));
+            o.superseded |= self.vols.get(&o.vol).is_some_and(|v| v.mine.get(&o.on.node).is_some_and(|&mine| v.top > mine));
             o.reopened |= !resizes(o)
                 && touches(o.vol, o.op).any(|vol| resizing.contains(&(o.on, vol)) || self.vols.get(&vol).is_some_and(|v| v.resizing.contains(&o.on.node)));
         }
@@ -509,7 +515,19 @@ impl Progress {
             v.given_up = false;
         }
         if matches!(answer, Answer::Refused { status: ..500, .. }) {
+            if attaches(c.request) {
+                // The node holds what it held. The token stays the newest sent: the attach may have raised the head before it was refused.
+                let here = |o: &&Call| o.vol == c.vol && o.on.node == c.on.node && attaches(o.request);
+                match self.calls.values().filter(here).map(|o| o.token).chain(v.took.get(&c.on.node).copied()).max() {
+                    Some(token) => v.mine.insert(c.on.node, token),
+                    None => v.mine.remove(&c.on.node),
+                };
+            }
             return;
+        }
+        if attaches(c.request) {
+            let took = v.took.entry(c.on.node).or_default();
+            *took = (*took).max(c.token);
         }
         let ok = done(answer);
         // The files a flip hit are dropped, removed or written again by a call that opens or closes the volume there.
@@ -562,6 +580,7 @@ impl Progress {
         if c.request == Request::Create {
             v.top = c.token;
             v.sent = BTreeMap::from([(c.on.node, c.token)]);
+            (v.mine, v.took) = (v.sent.clone(), v.sent.clone());
         }
         match (c.request, c.op) {
             (Request::Create | Request::Attach, op) => {
@@ -697,7 +716,7 @@ impl Progress {
             404 | 410 if code == "lineage_lost" => gone || source_gone,
             // A fork cuts its live source, and a head another node has since written refuses the cut's recheck (`CutRefused`).
             503 if code == "retry_later" => {
-                let taken = |s: &State| s.sent.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
+                let taken = |s: &State| s.mine.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
                 // A call that got no answer may run on, and holds the name until it ends. Once all is healed there is none.
                 let runs_on = !self.settled && takes_name(c.request) && v.held.contains(&node);
                 unfinished || c.raced || c.held || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
@@ -1510,6 +1529,21 @@ mod tests {
         let attach = h.step;
         h.call(N0, 0, DRAIN.0, DRAIN.1, 1).refused(409, "superseded").late(attach, Answer::Ok);
         assert_eq!(h.judge(), None, "its new attach still ran");
+    }
+
+    #[test]
+    fn a_refused_attach_leaves_a_replaced_holder_replaced() {
+        let flip = |h: &mut H| {
+            h.push(What::Rotted { node: 0, file: "vol-0.wal".into(), vol: Some(0), page: None });
+        };
+        let mut h = made();
+        flip(&mut h);
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok().call(N0, 0, attach_on(0).0, Request::Attach, 3).refused(409, "local_file_damaged");
+        assert_eq!(h.then(DRAIN, 3, 409, "superseded"), None);
+        let mut h = made();
+        flip(&mut h);
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok().call(N0, 0, attach_on(0).0, Request::Attach, 3).ok();
+        assert_eq!(h.then(DRAIN, 3, 409, "superseded").as_deref(), Some("wrong_refusal"), "this one was not refused");
     }
 
     #[test]
