@@ -267,6 +267,12 @@ impl InFlight {
         Some(Sent(Arc::clone(self), name.to_string()))
     }
 
+    /// A `PUT` answered OK has given the volume a device, also one whose removal failed half way (`block/api.rs`, the attach of an export with no
+    /// device).
+    fn registered(&self, name: &str) {
+        self.devs().gone.remove(name);
+    }
+
     async fn remove(&self, name: &str, h: Option<Arc<BlockHandler>>) {
         if let Some(h) = h {
             self.devs().gone.insert(name.to_string(), Arc::downgrade(&h));
@@ -925,6 +931,7 @@ impl Node {
             let body = response.into_body().collect().await.ok()?.to_bytes();
             if let Some(name) = put.filter(|n| status < 300 && !n.contains('/')) {
                 d.devices.keep(&name).await;
+                d.in_flight.registered(&name);
             }
             if changes {
                 d.devices.sync(&d.router, || d.held.lock().expect("no thread dies holding the devices").is_some()).await;
@@ -953,7 +960,10 @@ impl Node {
                     Some(h) => match d.in_flight.send(&name(vol), &h) {
                         Some(_sent) => Some(d.transport.io(h, step, io).await),
                         // Sent to a device that is going: the kernel fails it (`del_gendisk`), and the daemon never sees it.
-                        None => Some(Answer::IoError(format!("errno {}", libc::EIO))),
+                        None => {
+                            tracing::warn!(target: "glidefs::device", "the device of the volume is gone: the kernel answers EIO");
+                            Some(Answer::IoError(format!("errno {}", libc::EIO)))
+                        }
                     },
                     None => None,
                 })

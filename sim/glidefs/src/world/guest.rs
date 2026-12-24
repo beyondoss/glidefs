@@ -77,7 +77,7 @@ async fn zero_copy(device: Device, step: StepId, io: Io) -> Answer {
     if let Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } | Io::Read { page, pages } = io {
         // The kernel refuses what reaches past the disk's capacity; the device never sees it.
         if at(page + pages) > size {
-            return failed(-libc::EIO);
+            return failed(eio("the kernel's bound", format!("{io:?} on a device of {size} bytes")));
         }
     }
     let per_request = MAX_IO_BYTES / PAGE as u32;
@@ -104,6 +104,12 @@ async fn zero_copy(device: Device, step: StepId, io: Io) -> Answer {
     }
 }
 
+/// What the kernel is told of any error. The reason is in the story's log, as the guest never hears it.
+fn eio(at: &str, why: impl std::fmt::Debug) -> i32 {
+    tracing::warn!(target: "glidefs::device", ?why, "{at} failed: the device answers EIO");
+    -libc::EIO
+}
+
 fn failed(errno: i32) -> Answer {
     Answer::IoError(format!("errno {}", -errno))
 }
@@ -128,7 +134,7 @@ impl Device {
 
     /// A deferred arm: the work runs as a task, and its result comes back to the worker. A task that dies answers EIO (`SubmitGuard`).
     fn deferred<T: Send + 'static>(&self, task: impl Future<Output = Result<T, i32>> + Send + 'static) -> Result<T, i32> {
-        Handle::current().block_on(self.dispatch.spawn(task)).unwrap_or(Err(-libc::EIO))
+        Handle::current().block_on(self.dispatch.spawn(task)).unwrap_or_else(|e| Err(eio("the dispatch runtime", e)))
     }
 
     fn target(&self) -> Result<Arc<Target>, i32> {
@@ -139,7 +145,7 @@ impl Device {
             std::fs::remove_file(&path)?;
             Target::new(Arc::clone(&self.handler), self.dispatch.clone(), OwnedFd::from(f))
         });
-        file.map(Arc::new).map_err(|_| -libc::EIO)
+        file.map(Arc::new).map_err(|e| eio("the scratch slot", e))
     }
 
     /// `dispatch`'s WRITE arm (`device.rs:1583`).
@@ -149,16 +155,19 @@ impl Device {
         if let Some(gate) = h.try_zc_inflight_enter()
             && let Some(prepared) = h.pre_write_sync(offset, length, fua)
         {
-            let Ok(claims) = prepared else { return -libc::EIO };
+            let claims = match prepared {
+                Ok(claims) => claims,
+                Err(e) => return eio("pre_write_sync", e),
+            };
             match h.zc_promote_for_write_with(&gate, offset, length) {
                 Ok(promoted) => return self.write_fixed(ZcWriteHold::new(claims, gate, promoted), offset, data, fua),
                 // A flush evicted a block under us: the deferred arm backfills it again. The gate goes before the claims.
                 Err(CommandError::BlockEvicted) => drop(gate),
-                Err(_) => return -libc::EIO,
+                Err(e) => return eio("zc_promote_for_write", e),
             }
         }
         let h = Arc::clone(h);
-        match self.deferred(async move { h.zc_prepare_write(offset, length, fua).await.map_err(|_| -libc::EIO) }) {
+        match self.deferred(async move { h.zc_prepare_write(offset, length, fua).await.map_err(|e| eio("zc_prepare_write", e)) }) {
             Ok(hold) => self.write_fixed(hold, offset, data, fua),
             Err(errno) => errno,
         }
@@ -167,10 +176,16 @@ impl Device {
     /// The `WRITE_FIXED` of the held write, then what the worker does with its completion (`ublk-core/src/zc.rs`, `finalize`): `after_write`
     /// (`device.rs:1821`) and, for FUA, `sync_owed` (`device.rs:1878`).
     fn write_fixed(&self, hold: ZcWriteHold, offset: u64, data: &[u8], fua: bool) -> i32 {
-        let Ok(target) = self.target() else { return -libc::EIO };
+        let target = match self.target() {
+            Ok(target) => target,
+            Err(errno) => return errno,
+        };
         let length = data.len() as u32;
         let written = write_pages(hold.gate().as_raw_fd_for_ublk_zc(), offset, data);
         let result = completion_kernel::finish(completion_kernel::on_chunk(completion_kernel::start(length), length, written));
+        if result < 0 {
+            eio("WRITE_FIXED", (written, length));
+        }
         let keepalive: Box<dyn Any + Send> = Box::new(hold);
         let op_flags = UBLK_IO_OP_WRITE | if fua { UBLK_IO_F_FUA } else { 0 };
         let ack = target.target().after_write(UBLK_IO_OP_WRITE as u8, op_flags, offset, length, 0, result, Some(&*keepalive));
@@ -205,7 +220,7 @@ impl Device {
                     return Ok((action, gate));
                 }
             }
-            let plan = h.resolve_read(offset, length).await.map_err(|_| -libc::EIO)?;
+            let plan = h.resolve_read(offset, length).await.map_err(|e| eio("resolve_read", e))?;
             let gate = h.zc_inflight_enter();
             Ok((theirs.read_cold(&plan), gate))
         })?;
@@ -218,7 +233,7 @@ impl Device {
     fn flush(&self) -> i32 {
         let h = Arc::clone(&self.handler);
         let flushed = self.deferred(async move {
-            tokio::task::spawn_blocking(move || h.flush()).await.ok().and_then(Result::ok).ok_or(-libc::EIO)
+            tokio::task::spawn_blocking(move || h.flush()).await.map_err(|e| eio("flush", e))?.map_err(|e| eio("flush", e))
         });
         flushed.map_or_else(|errno| errno, |()| 0)
     }
@@ -255,7 +270,7 @@ fn read_fixed(target: &Target, action: ZcAction, offset: u64, length: u32) -> Re
     let mut bio = vec![0xAA; length as usize];
     let mut io = completion_kernel::start(length);
     let chunks = match action {
-        ZcAction::Complete(result) => return Err(result.min(-libc::EIO)),
+        ZcAction::Complete(result) => return Err(eio("a read the device completed at once", result)),
         ZcAction::Chunks(chunks) => chunks,
     };
     for chunk in chunks {

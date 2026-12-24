@@ -1075,9 +1075,10 @@ mod tests {
     fn an_attach_after_one_that_got_no_answer_may_be_told_to_retry() {
         let after = |answer: Answer| {
             let mut h = made();
-            h.push(What::Fault { step: 0, fault: Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Narrow { kib_s: 100 }, for_ms: 600_000 } });
-            h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).answer(0, answer);
-            h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).refused(503, "retry_later");
+            // A link that was down for a moment excuses the first, and nothing after it.
+            h.push(What::Fault { step: 0, fault: Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Down, for_ms: 1 } });
+            h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).wait(29).answer(0, answer);
+            h.wait(600).call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).refused(503, "retry_later");
             h.judge()
         };
         assert_eq!(after(Answer::TimedOut), None, "the first may still run");
