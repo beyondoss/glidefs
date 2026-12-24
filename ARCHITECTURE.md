@@ -470,8 +470,8 @@ Saving the data: a drain, snapshot or detach uploads from the cache (each block 
 
 - the active file, always;
 - the rotated (flushing) file, once per rotation (`rotated_synced`): writes acknowledged before the rotation live there and the rotation does not sync it. A flush syncs it itself before it publishes (above), and this holds until the file is unlinked;
-- the WAL, always;
-- the cache directory while any change of it is unsynced (`dir_epoch > dir_synced_epoch`): a rotation's rename and new file, a metadata snapshot's rename are durable only after a directory fsync. A failed directory fsync leaves the epoch pending, so every FLUSH retries it and fails until it succeeds.
+- the cache directory while any change of it is unsynced (`dir_epoch > dir_synced_epoch`): a rotation's rename and new file, a metadata snapshot's rename are durable only after a directory fsync. A failed directory fsync leaves the epoch pending, so every FLUSH retries it and fails until it succeeds;
+- the WAL, always, and last (`durability::flush_next`). Its marker tells recovery to trust the records below it, so what those records rest on is durable first, the files' names included. With the marker first, a power loss could keep the records and lose the new active file a rotation had created: recovery took that file's zeros for the newest data, over data an earlier FLUSH had saved.
 
 `checkpoint()` takes `flush_lock` (a flush that checkpoints itself, and `sync_manifest_locked`, call `checkpoint_locked`), so a snapshot is never taken in the middle of a rotation, upload or eviction and the model's atomic Checkpoint step is the code's; a write racing the snapshot is the model's `quiet = false` Checkpoint followed by a Write. It truncates the WAL only when `durability::checkpoint_verdict` says so: the snapshot is saved, its rename is covered by a directory fsync, nothing was appended since, no handoff runs. A failed directory fsync keeps the WAL and the checkpoint returns an error.
 

@@ -33,7 +33,7 @@
 use crate::store::{Body, Cond, Key, Op, Reply, Store};
 use glidefs_kernels::durability::{
     self as dur, Admit, Ckpt, Group, GroupState, Mark, Recover, RecoverFacts, Record, Tally, Transport, WriteFacts, checkpoint_data_plan, checkpoint_verdict,
-    decode_io, flush_marker, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
+    FlushPlan, FlushStep, decode_io, flush_marker, flush_next, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
 };
 use glidefs_kernels::flush_kernel::{self, Event, Phase};
 use glidefs_kernels::flushing_file::{self, Presence, Recopy, Rotate, Unlink, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
@@ -137,11 +137,12 @@ struct Dir {
     meta: Option<Meta>,
 }
 
-/// A directory change: a rotation (the active file renamed to the flushing name, a new one created), the flushing file unlinked, the
-/// `.meta` renamed into place.
+/// A directory change: a rotation's two (the active file renamed to the flushing name, then a new one created under the active name; a crash
+/// may keep the first alone), the flushing file unlinked, the `.meta` renamed into place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DirOp {
-    Rotate(u8),
+    Rename,
+    Create(u8),
     Unlink,
     Meta(Meta),
 }
@@ -171,10 +172,11 @@ impl Disk {
 
 fn apply(d: &mut Dir, op: DirOp) {
     match op {
-        DirOp::Rotate(new) => {
+        DirOp::Rename => {
             d.flushing = Some(d.active);
-            d.active = new;
+            d.active = NOFILE;
         }
+        DirOp::Create(new) => d.active = new,
         DirOp::Unlink => d.flushing = None,
         DirOp::Meta(m) => d.meta = Some(m),
     }
@@ -275,11 +277,19 @@ struct Guest {
 // The daemon
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// A FLUSH's run (`flush_once`), one stage per step.
+impl Run {
+    fn next(&self) -> FlushStep {
+        let [sync_active, sync_rotated, sync_wal, sync_dir] = self.left;
+        flush_next(FlushPlan { sync_active, sync_rotated, sync_wal, sync_dir })
+    }
+}
+
+/// A FLUSH's run (`flush_once`). Stages: 0 the plan, 1 the next sync the kernel names, 2 and 3 the WAL sync begun and done, 4 the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Run {
     stage: u8,
-    plan: [bool; 4],
+    /// What is left of the plan: active, rotated, WAL, directory.
+    left: [bool; 4],
     next_seq: u8,
     cap_epoch: u8,
     covers: u8,
@@ -739,7 +749,7 @@ impl Wp {
             return;
         }
         out.push(A::Fl { fail: false });
-        if s.fails > 0 && (r.stage == 5 || r.stage == 6) {
+        if s.fails > 0 && (r.stage == 3 || r.stage == 1 && r.next() == FlushStep::Dir) {
             out.push(A::Fl { fail: true });
         }
     }
@@ -1133,7 +1143,7 @@ impl S {
         if v == Group::Lead {
             // Site::WpStart: `Lead` means none runs; the kernel starts one.
             d.group.0.start()?;
-            d.fl = Some(Run { stage: 0, plan: [false; 4], next_seq: 0, cap_epoch: 0, covers: 0, ok: true, rot: NOFILE });
+            d.fl = Some(Run { stage: 0, left: [false; 4], next_seq: 0, cap_epoch: 0, covers: 0, ok: true, rot: NOFILE });
         }
         Some(v)
     }
@@ -1204,61 +1214,61 @@ impl S {
             0 => {
                 // Site::WpFlushPlan: the plan, taken under the rotation gate.
                 let p = flush_plan(d.rot.is_some(), d.rot_synced, d.dir_epoch as u64, d.dir_synced as u64);
-                r.plan = [p.sync_active, p.sync_rotated, p.sync_wal, p.sync_dir];
+                r.left = [p.sync_active, p.sync_rotated, p.sync_wal, p.sync_dir];
                 r.next_seq = d.seq + 1;
                 r.cap_epoch = d.dir_epoch;
                 r.rot = d.rot.unwrap_or(NOFILE);
             }
-            1 => {
-                // Site::WpSyncActive
-                if r.plan[0] {
+            1 => match r.next() {
+                FlushStep::Active => {
+                    // Site::WpSyncActive
                     fsync(&mut disk.ino[d.act as usize]);
+                    r.left[0] = false;
+                    r.stage = 0;
                 }
-            }
-            2 => {
-                // Site::WpSyncRotated
-                if r.plan[1] && r.rot != NOFILE {
-                    fsync(&mut disk.ino[r.rot as usize]);
-                    d.rot_synced = true;
+                FlushStep::Rotated => {
+                    // Site::WpSyncRotated
+                    if r.rot != NOFILE {
+                        fsync(&mut disk.ino[r.rot as usize]);
+                        d.rot_synced = true;
+                    }
+                    r.left[1] = false;
+                    r.stage = 0;
                 }
-            }
-            3 => {
-                // Site::WpMarker: a marker over every record whose data the syncs above made durable.
-                if r.plan[2] {
+                FlushStep::Dir => {
+                    // Site::WpDirSync
+                    if fail {
+                        r.ok = false;
+                        r.stage = 3;
+                    } else {
+                        sync_dir(d, disk, r.cap_epoch);
+                        r.left[3] = false;
+                        r.stage = 0;
+                    }
+                }
+                FlushStep::Wal => {
+                    // Site::WpMarker: a marker over every record whose data the syncs above made durable.
                     if let Some(below) = flush_marker(r.next_seq as u64, d.marker_below as u64) {
                         disk.wal.push(Rec { blk: MARKER, seq: below as u8, started: d.w_started, done: d.w_done, sess: d.sess, hole: false });
                         d.marker_below = d.marker_below.max(below as u8);
                     }
+                    r.left[2] = false;
                 }
-            }
-            4 => {
+                FlushStep::Done => r.stage = 3,
+            },
+            2 => {
                 // Site::WpWalSync: counted as begun before the fdatasync.
-                if r.plan[2] {
-                    d.w_started += 1;
-                    r.covers = disk.wal.len() as u8;
-                }
+                d.w_started += 1;
+                r.covers = disk.wal.len() as u8;
             }
-            5 => {
-                if r.plan[2] {
-                    if fail {
-                        r.ok = false;
-                    } else {
-                        disk.wal_dur = disk.wal_dur.max(r.covers.min(disk.wal.len() as u8));
-                        d.w_done += 1;
-                    }
-                }
-                if !r.ok {
-                    r.stage = 6;
-                }
-            }
-            6 => {
-                // Site::WpDirSync
-                if r.plan[3] {
-                    if fail {
-                        r.ok = false;
-                    } else {
-                        sync_dir(d, disk, r.cap_epoch);
-                    }
+            3 => {
+                if fail {
+                    r.ok = false;
+                } else {
+                    disk.wal_dur = disk.wal_dur.max(r.covers.min(disk.wal.len() as u8));
+                    d.w_done += 1;
+                    // Back to stage 1 for what is left.
+                    r.stage = 0;
                 }
             }
             _ => {
@@ -1331,7 +1341,8 @@ impl S {
                     }
                 }
                 d.dir_epoch += 1;
-                disk.pend.push((d.dir_epoch, DirOp::Rotate(new)));
+                disk.pend.push((d.dir_epoch, DirOp::Rename));
+                disk.pend.push((d.dir_epoch, DirOp::Create(new)));
                 d.rot = Some(d.act);
                 d.act = new;
                 d.rot_synced = false;
@@ -1546,6 +1557,12 @@ impl S {
                 r.unlink = plan.unlink();
                 r.rewrite = plan.rewrite_wal();
                 r.act = dir.active;
+                if r.act == NOFILE {
+                    // A crash kept a rotation's rename and lost the file it created: the open creates an empty one.
+                    r.act = disk.ino.len() as u8;
+                    disk.ino.push([Cell::default(); NB]);
+                    disk.pend.push((1, DirOp::Create(r.act)));
+                }
                 r.flushing = dir.flushing;
                 // The durable marker, else a `.meta` written during the rotation (its rotation sequence), else recovery refuses.
                 let boundary = match disk.rot_marker {

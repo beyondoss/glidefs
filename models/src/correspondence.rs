@@ -347,7 +347,7 @@ pub fn info(s: Site) -> SiteInfo {
         WpVerdict => s!("FLUSH: the group commit's verdict for a caller (GroupState::verdict)", "glidefs/src/block/write_cache/flush.rs", "match st.verdict(need) {"),
         WpStart => s!("FLUSH: the caller that leads starts the next flush (GroupState::start)", "glidefs/src/block/write_cache/flush.rs", "if st.start().is_none() {"),
         WpEnd => s!("FLUSH: the flush ends, with its result (GroupState::end)", "glidefs/src/block/write_cache/flush.rs", "g.lock().end(matches!(r, Ok(Ok(()))));"),
-        WpFlushPlan => s!("FLUSH: what the flush syncs (durability::flush_plan), under the rotation gate", "glidefs/src/block/write_cache/flush.rs", "let plan = flush_plan("),
+        WpFlushPlan => s!("FLUSH: what the flush syncs (durability::flush_plan), under the rotation gate", "glidefs/src/block/write_cache/flush.rs", "let mut left = flush_plan("),
         WpSyncActive => s!("FLUSH: fsync the active data file", "glidefs/src/block/write_cache/flush.rs", "df.sync_all(&self.inner.local_sync, SyncOf::Data)?;"),
         WpSyncRotated => s!("FLUSH: fsync the rotated file if it holds unsynced acknowledged writes", "glidefs/src/block/write_cache/flush.rs", "rotated.sync_all(&self.inner.local_sync, SyncOf::Rotated)?;"),
         WpMarker => s!("FLUSH: append the marker over every record whose data the syncs made durable (durability::flush_marker)", "glidefs/src/block/write_cache/flush.rs", "self.inner.wal.append_marker(next_seq)?;"),

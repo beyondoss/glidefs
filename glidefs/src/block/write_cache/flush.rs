@@ -334,13 +334,13 @@ impl WriteCache<Active> {
 
     /// One flush: the data files, the marker and the WAL, the directory, as the plan says.
     fn flush_once(&self) -> Result<(), CacheError> {
-        use glidefs_kernels::durability::flush_plan;
+        use glidefs_kernels::durability::{FlushStep, flush_next, flush_plan};
         // The plan and its syncs run under the rotation gate: a rotation (the data-file write lock) cannot move acknowledged writes
         // from the active file to the rotated file between the two.
         let df = self.inner.data_file.read();
         let rotated = self.inner.flushing_file.lock().clone();
         let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
-        let plan = flush_plan(
+        let mut left = flush_plan(
             rotated.is_some(),
             self.inner.rotated_synced.load(Ordering::Acquire),
             dir_epoch,
@@ -351,21 +351,30 @@ impl WriteCache<Active> {
         // durable every entry appended by then, including a write's that landed after these syncs began and whose data is not durable (H-2):
         // the marker tells recovery which records it may trust (`durability::replay_action`).
         let next_seq = self.inner.sequence.current() + 1;
-        if plan.sync_active {
-            df.sync_all(&self.inner.local_sync, SyncOf::Data)?;
-        }
-        if plan.sync_rotated {
-            if let Some(rotated) = &rotated {
-                rotated.sync_all(&self.inner.local_sync, SyncOf::Rotated)?;
-                self.inner.rotated_synced.store(true, Ordering::Release);
+        loop {
+            match flush_next(left) {
+                FlushStep::Active => {
+                    df.sync_all(&self.inner.local_sync, SyncOf::Data)?;
+                    left.sync_active = false;
+                }
+                FlushStep::Rotated => {
+                    if let Some(rotated) = &rotated {
+                        rotated.sync_all(&self.inner.local_sync, SyncOf::Rotated)?;
+                        self.inner.rotated_synced.store(true, Ordering::Release);
+                    }
+                    left.sync_rotated = false;
+                }
+                FlushStep::Dir => {
+                    self.inner.sync_cache_dir(dir_epoch)?;
+                    left.sync_dir = false;
+                }
+                FlushStep::Wal => {
+                    self.inner.wal.append_marker(next_seq)?;
+                    self.inner.wal.sync(&self.inner.local_sync)?;
+                    left.sync_wal = false;
+                }
+                FlushStep::Done => break,
             }
-        }
-        if plan.sync_wal {
-            self.inner.wal.append_marker(next_seq)?;
-            self.inner.wal.sync(&self.inner.local_sync)?;
-        }
-        if plan.sync_dir {
-            self.inner.sync_cache_dir(dir_epoch)?;
         }
         debug!("local flush complete");
         Ok(())
