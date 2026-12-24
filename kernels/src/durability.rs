@@ -11,7 +11,8 @@
 //! Decisions:
 //! * [`write_admit`]: whether a write is admitted, whatever the path (async, NBD, zero-copy pre-write and commit), and whether it syncs after.
 //! * [`decode_io`]: the operation and the FUA bit of a ublk descriptor's `op_flags`.
-//! * [`flush_plan`]: what a guest FLUSH syncs: the active file, the rotated file still being uploaded, the WAL, and the directory.
+//! * [`flush_plan`]: what a guest FLUSH syncs: the active file, the rotated file still being uploaded, the WAL, and the directory;
+//!   [`flush_next`] orders those syncs, the WAL last.
 //! * [`checkpoint_verdict`]: whether a checkpoint may truncate the WAL.
 //! * [`open_trust`]: what an open may believe of the files it finds: a daemon restart is not a power loss.
 //! * [`replay_floor`], [`recover_plan`], [`wal_record_verdict`]: crash recovery.
@@ -377,6 +378,44 @@ pub fn flush_plan(rotated_exists: bool, rotated_synced: bool, dir_epoch: u64, di
         sync_rotated: rotated_exists && !rotated_synced && !cfg!(feature = "mut_d1_today"),
         sync_wal: true,
         sync_dir: dir_epoch > dir_synced_epoch && !cfg!(feature = "mut_d7b_today"),
+    }
+}
+
+/// The next sync of a FLUSH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushStep {
+    Active,
+    Rotated,
+    Dir,
+    /// The marker is appended and the WAL synced.
+    Wal,
+    Done,
+}
+
+/// What a FLUSH syncs next, given what is `left` of its plan (the caller clears a flag once its sync succeeded). The WAL is last: its marker
+/// tells recovery to trust the records below it, so everything those records rest on is durable before the marker is written, the names of the
+/// files included. A marker that lands before the directory does lets a crash lose the active file a rotation created and keep the records:
+/// recovery then reads the new, empty file as the newest data.
+pub fn flush_next(left: FlushPlan) -> (r: FlushStep)
+    ensures
+        r == FlushStep::Wal ==> left.sync_wal && !left.sync_active && !left.sync_rotated && !left.sync_dir,
+        r == FlushStep::Done <==> !left.sync_active && !left.sync_rotated && !left.sync_wal && !left.sync_dir,
+        r == FlushStep::Active ==> left.sync_active,
+        r == FlushStep::Rotated ==> left.sync_rotated,
+        r == FlushStep::Dir ==> left.sync_dir,
+{
+    if left.sync_active {
+        FlushStep::Active
+    } else if left.sync_rotated {
+        FlushStep::Rotated
+    } else if left.sync_wal && cfg!(feature = "mut_flush_marker_before_directory") {
+        FlushStep::Wal
+    } else if left.sync_dir {
+        FlushStep::Dir
+    } else if left.sync_wal {
+        FlushStep::Wal
+    } else {
+        FlushStep::Done
     }
 }
 
@@ -2054,6 +2093,25 @@ mod tests {
         assert!(!p.sync_rotated && p.sync_dir);
         let p = flush_plan(false, false, 3, 3);
         assert!(!p.sync_rotated && !p.sync_dir);
+    }
+
+    /// Red under `mut_flush_marker_before_directory`: the WAL, which carries the marker, is synced after everything else.
+    #[test]
+    fn a_flush_syncs_the_wal_last() {
+        let mut left = flush_plan(true, false, 4, 3);
+        let mut order = vec![];
+        loop {
+            let step = flush_next(left);
+            order.push(step);
+            match step {
+                FlushStep::Active => left.sync_active = false,
+                FlushStep::Rotated => left.sync_rotated = false,
+                FlushStep::Dir => left.sync_dir = false,
+                FlushStep::Wal => left.sync_wal = false,
+                FlushStep::Done => break,
+            }
+        }
+        assert_eq!(order, [FlushStep::Active, FlushStep::Rotated, FlushStep::Dir, FlushStep::Wal, FlushStep::Done]);
     }
 
     /// Red under `mut_d7_today`: a checkpoint truncated the WAL though its directory fsync failed.

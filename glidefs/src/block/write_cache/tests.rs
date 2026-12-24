@@ -109,6 +109,28 @@ async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() 
     );
 }
 
+/// Red under `mut_flush_marker_before_directory`: a rotation's directory fsync failed, so the new active file's name may be lost. A FLUSH that
+/// cannot sync the directory either writes no marker: a crash would keep it, recovery would trust the records of writes to a file that is gone,
+/// and serve its zeros in place of what an earlier FLUSH saved.
+#[tokio::test]
+async fn a_flush_that_cannot_sync_the_directory_writes_no_marker() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    let wal_len = || std::fs::metadata(dir.path().join("test.wal")).unwrap().len();
+    cache.write(0, b"acknowledged and flushed").unwrap();
+    cache.flush().unwrap();
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    cache.rotate_data_file().unwrap();
+    cache.write(262_144, b"after the rotation").unwrap();
+    let before = wal_len();
+    assert!(cache.flush().is_err(), "the directory cannot be synced");
+    assert_eq!(wal_len(), before, "no marker was written");
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.flush().unwrap();
+    assert!(wal_len() > before, "the marker follows the directory");
+}
+
 /// Red under `mut_d7_today`: a checkpoint whose directory fsync failed truncated the WAL anyway; now it keeps the WAL, reports the failure,
 /// and the next checkpoint (the directory fsync succeeding) truncates.
 #[tokio::test]

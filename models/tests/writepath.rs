@@ -51,6 +51,7 @@ fn two_fua_writes_survive_a_crash() {
 }
 
 /// A write, a FLUSH, a rotation and upload in between, a later write and FLUSH, one crash.
+/// Red under `mut_flush_marker_before_directory`: a crash keeps the marker and loses the active file the rotation created.
 #[test]
 fn a_write_survives_an_upload_and_a_crash() {
     holds(Wp::new(vec![W0, FLUSH, W0, FLUSH], Transport::UserCopy).crashes(1).cycles(1));

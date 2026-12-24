@@ -296,6 +296,8 @@ mut_h4_today = []
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.
 mut_d7b_today = []
+# A FLUSH writes its marker and syncs the WAL before it syncs the directory.
+mut_flush_marker_before_directory = []
 # A write is admitted on a fenced or degraded export (the zero-copy path).
 mut_w1_today = []
 # A failed sync of the data files or the WAL leaves no trace (origin/main): the next FLUSH answers Ok.
