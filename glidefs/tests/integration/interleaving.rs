@@ -2060,8 +2060,8 @@ async fn wf_write_during_syncing_with_flush_gate() {
     });
 
     // Wait for flush to reach AfterRotation (blocks are SYNCING, write lock released).
-    let ev = flush_events.recv().await.unwrap(); // AfterCrcPrepass
-    assert_eq!(ev.step, FlushStep::AfterCrcPrepass);
+    let ev = flush_events.recv().await.unwrap(); // BeforeRotation
+    assert_eq!(ev.step, FlushStep::BeforeRotation);
     flush_proceed.send(()).unwrap(); // proceed past CRC
 
     let ev = flush_events.recv().await.unwrap(); // AfterRotation
@@ -2105,13 +2105,11 @@ async fn wf_write_during_syncing_with_flush_gate() {
     );
 }
 
-/// WF-13: Write's transition_to_dirty (CLEAN→DIRTY) races with flush's
-/// DIRTY→SYNCING CAS. The flush CRC pre-pass sees the block as DIRTY,
-/// but between CRC and rotation, a new write completes (block goes
-/// CLEAN→DIRTY with new data). The rotation's CAS DIRTY→SYNCING claims
-/// the block with the new data. CRC mismatch → block skipped, retried.
+/// WF-13: a write completes just before the rotation. The rotation claims the
+/// block with the new data and takes that data's baseline with it, so the flush
+/// uploads it: nothing mismatches, nothing is skipped.
 #[tokio::test]
-async fn wf13_write_between_crc_and_rotation() {
+async fn wf13_write_just_before_the_rotation() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
     let (cache, cs, pic, vm, _cc, _m) =
@@ -2133,18 +2131,15 @@ async fn wf13_write_between_crc_and_rotation() {
         cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
     });
 
-    // Wait for CRC pre-pass to complete.
     let ev = flush_events.recv().await.unwrap();
-    assert_eq!(ev.step, FlushStep::AfterCrcPrepass);
+    assert_eq!(ev.step, FlushStep::BeforeRotation);
 
-    // BEFORE releasing flush past CRC: write NEW data to block 0.
-    // This overwrites the data that CRC was computed from.
+    // Before the rotation: write NEW data to block 0.
     cache.write(0, &vec![0xBB; BLOCK_SIZE]).unwrap();
 
     // Release flush — rotation will claim block 0 (DIRTY→SYNCING).
-    // The flushing file has 0xBB (the new data, since pwrite completed
-    // before rotation). CRC was computed from 0xAA. Mismatch → skip.
-    flush_proceed.send(()).unwrap(); // proceed past CRC
+    // The flushing file has 0xBB, and so does the baseline.
+    flush_proceed.send(()).unwrap();
 
     // Flush continues. Let it run to completion.
     let ev = flush_events.recv().await.unwrap();
@@ -2165,16 +2160,8 @@ async fn wf13_write_between_crc_and_rotation() {
 
     let (stats, _) = flush_handle.await.unwrap().unwrap();
 
-    // The block had a CRC mismatch — it should have been skipped
-    // (CRC-mismatched or CAS-failed) and the data preserved.
-    // Whether it uploaded depends on timing of the write vs CRC read,
-    // but either way the data must not be corrupted.
-    // After flush, block 0 is either DIRTY (skipped) or NP (uploaded).
-    let state = cache.block_state(0);
-    assert!(
-        state == 0 || state == 2,
-        "block should be DIRTY (skipped) or NP (uploaded). got {state}"
-    );
+    assert_eq!(stats.blocks_crc_mismatched, 0, "the baseline is of the bytes flushed");
+    assert_eq!(cache.block_state(0), 0, "uploaded and evicted");
 }
 
 /// PF-02/WF-15: Flush evicts block (SYNCING→NP) while promote is reading
@@ -2348,7 +2335,7 @@ async fn rf03_read_syncing_during_compute() {
     });
 
     // Advance flush past CRC and rotation.
-    flush_events.recv().await.unwrap(); // AfterCrcPrepass
+    flush_events.recv().await.unwrap(); // BeforeRotation
     flush_proceed.send(()).unwrap();
     flush_events.recv().await.unwrap(); // AfterRotation
     // Block is now SYNCING. Don't release flush yet — it's between
@@ -2486,61 +2473,6 @@ async fn cw3_torn_write_recovery() {
 // Remaining enumerated interleavings
 // ============================================================================
 
-/// WF-01: Write sees DIRTY while flush CRC pre-pass reads same block.
-/// Both do concurrent I/O on the active file — write does pwrite, flush
-/// CRC does pread. Under the read lock (shared), both proceed.
-#[tokio::test]
-async fn wf01_write_during_crc_prepass() {
-    let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, _cc, _m) =
-        super::create_test_cache(&dir, "wf01", Arc::clone(&s3)).await;
-
-    cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
-
-    let (flush_sp, mut flush_events, flush_proceed) = FlushSyncPoints::new();
-    cache.set_flush_sync(std::sync::Arc::new(flush_sp));
-
-    let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
-    let pic_f = Arc::clone(&pic);
-    let vm_f = Arc::clone(&vm);
-    let flush_handle = tokio::spawn(async move {
-        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-    });
-
-    // Wait for CRC pre-pass to complete.
-    let ev = flush_events.recv().await.unwrap();
-    assert_eq!(ev.step, FlushStep::AfterCrcPrepass);
-
-    // Write to block 0 while CRC has been computed but rotation hasn't happened.
-    // Block is still DIRTY. Write overwrites the data CRC was computed from.
-    cache.write(0, &vec![0xCC; BLOCK_SIZE]).unwrap();
-
-    // Release flush. CRC mismatch may cause block 0 to be skipped.
-    flush_proceed.send(()).unwrap();
-    flush_events.recv().await.unwrap(); // AfterRotation
-    flush_proceed.send(()).unwrap();
-    flush_events.recv().await.unwrap(); // AfterCompute
-    flush_proceed.send(()).unwrap();
-    flush_events.recv().await.unwrap(); // BeforeEvict
-    flush_proceed.send(()).unwrap();
-    flush_events.recv().await.unwrap(); // AfterEvict
-    flush_proceed.send(()).unwrap();
-
-    let (stats, _) = flush_handle.await.unwrap().unwrap();
-
-    // Block 0: either uploaded (CRC matched if write landed after CRC read)
-    // or skipped (CRC mismatch). Either way data is not lost.
-    // Block 1 should have been uploaded normally.
-    assert!(stats.packs_uploaded >= 1, "at least block 1 should upload");
-
-    // Block 0 should still have 0xCC data.
-    let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
-    assert!(b0.iter().all(|&b| b == 0xCC), "block 0 has latest write. first=0x{:02X}", b0[0]);
-}
-
 /// WF-06: Write promote and flush compute_flush_batch both read from the
 /// flushing file concurrently. Both use Arc<SyncFile> with pread (safe).
 #[tokio::test]
@@ -2565,7 +2497,7 @@ async fn wf06_promote_concurrent_with_compute() {
         cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
     });
 
-    flush_events.recv().await.unwrap(); // AfterCrcPrepass
+    flush_events.recv().await.unwrap(); // BeforeRotation
     flush_proceed.send(()).unwrap();
     flush_events.recv().await.unwrap(); // AfterRotation
     // Blocks are SYNCING. Flush will proceed to compute (pread flushing).
