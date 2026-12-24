@@ -50,7 +50,7 @@ async fn rf03_gated_read_syncing_during_compute() {
     });
 
     // Advance flush past CRC and rotation. Block is now SYNCING.
-    flush_events.recv().await.unwrap(); // AfterCrcPrepass
+    flush_events.recv().await.unwrap(); // BeforeRotation
     flush_proceed.send(()).unwrap();
     flush_events.recv().await.unwrap(); // AfterRotation
     // Hold flush here — between rotation and compute.
@@ -117,7 +117,7 @@ async fn rf04_gated_read_recheck_during_eviction() {
         cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
     });
 
-    flush_events.recv().await.unwrap(); // AfterCrcPrepass
+    flush_events.recv().await.unwrap(); // BeforeRotation
     flush_proceed.send(()).unwrap();
     flush_events.recv().await.unwrap(); // AfterRotation
     flush_proceed.send(()).unwrap();
@@ -425,7 +425,7 @@ async fn sr_writer_cas_during_flush_rotation() {
     });
 
     // Advance flush past rotation.
-    flush_events.recv().await.unwrap(); // AfterCrcPrepass
+    flush_events.recv().await.unwrap(); // BeforeRotation
     flush_proceed.send(()).unwrap();
     flush_events.recv().await.unwrap(); // AfterRotation
     // Block is SYNCING. Flush paused.
@@ -574,7 +574,7 @@ async fn wf07_promote_during_s3_upload() {
     });
 
     // Advance flush to AfterCompute (compute done, about to upload).
-    flush_events.recv().await.unwrap(); // AfterCrcPrepass
+    flush_events.recv().await.unwrap(); // BeforeRotation
     flush_proceed.send(()).unwrap();
     flush_events.recv().await.unwrap(); // AfterRotation
     flush_proceed.send(()).unwrap();

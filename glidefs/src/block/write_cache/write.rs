@@ -412,6 +412,10 @@ impl WriteCache<Active> {
         let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
         Ok(())
         })();
+        if outcome.is_err() {
+            // Part of the range may be zeros now.
+            self.inner.invalidate_page_crcs(offset, len);
+        }
         if let Some(claims) = &claims {
             claims.settle_written(if outcome.is_ok() { len } else { 0 }, len);
         }

@@ -4768,48 +4768,87 @@ async fn publish_flush_fails_when_the_rotation_is_blocked() {
     assert_eq!(h.cache.dirty_block_count(), 0, "the retried cut flushed the write");
 }
 
-/// The benign race: a write lands between the CRC drain and rotation, so the
-/// drained baseline is stale for the flushing file. The first pass skips the
-/// block; snapshot() must re-flush internally and succeed with the block's
-/// latest data in S3.
+/// A write that lands just before the rotation is in the file the flush reads, with its baseline: the first pass flushes it and skips nothing.
+/// Both kinds of writer: one that records a new baseline, and the zero-copy one, which only clears the old. With the baselines taken before the
+/// rotation the second looked like corruption, and a snapshot of a disk under direct writes failed. Red under `mut_crcs_before_the_rotation`.
 #[cfg(feature = "test-utils")]
 #[tokio::test]
-async fn snapshot_survives_write_between_crc_drain_and_rotation() {
+async fn a_write_just_before_the_rotation_is_no_corruption() {
     use super::inner::{FlushStep, FlushSyncPoints};
-    let h = V2Harness::new().await;
-    h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
-
-    let (sp, mut events, proceed) = FlushSyncPoints::new();
-    *h.cache.inner().flush_sync.lock() = Some(std::sync::Arc::new(sp));
-
-    // Deterministic window: at the first AfterCrcPrepass gate (CRCs drained,
-    // not yet rotated) write new data, then release; every other gate just
-    // releases.
-    let inner = h.cache.inner();
-    let writer = tokio::spawn(async move {
-        let mut written = false;
-        while let Some(ev) = events.recv().await {
-            if ev.step == FlushStep::AfterCrcPrepass && !written {
-                // Same effect as WriteCache::write on an already-DIRTY block.
+    for zero_copy in [false, true] {
+        let h = V2Harness::new().await;
+        h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
+        let (sp, mut events, proceed) = FlushSyncPoints::new();
+        *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp.only(&[FlushStep::BeforeRotation])));
+        let inner = h.cache.inner();
+        let writer = tokio::spawn(async move {
+            while events.recv().await.is_some() {
+                // What a write of a block already DIRTY does to the file and the baselines.
                 let data = vec![0xCCu8; 4096];
                 inner.pwrite_data_file(&data, 0).unwrap();
-                inner.capture_page_crcs(0, &data);
-                written = true;
+                if zero_copy {
+                    inner.invalidate_page_crcs(0, 4096);
+                } else {
+                    inner.capture_page_crcs(0, &data);
+                }
+                let _ = proceed.send(());
             }
-            let _ = proceed.send(());
-        }
-    });
-    let res = h
-        .cache
-        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
-        .await;
-    writer.abort();
-    let res = res.expect("snapshot must retry the benign race, not fail");
-    assert_eq!(res.stats.blocks_crc_mismatched, 0, "final pass is clean");
-    assert_eq!(h.cache.dirty_block_count(), 0);
-    assert_eq!(h.read(0, 4096).await, vec![0xCCu8; 4096], "latest write is in the snapshot");
+        });
+        let res = h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await;
+        writer.abort();
+        let res = res.unwrap_or_else(|e| panic!("zero_copy={zero_copy}: {e}"));
+        assert_eq!((res.stats.blocks_crc_mismatched, res.stats.blocks_claimed), (0, 1), "zero_copy={zero_copy}: one pass took it");
+        assert_eq!(h.cache.dirty_block_count(), 0);
+        assert_eq!(h.read(0, 4096).await, vec![0xCCu8; 4096], "the write is in the snapshot");
+    }
 }
 
+/// A write that fails half way over a DIRTY block leaves the block holding part of it. The block's older baseline is of bytes that are gone:
+/// the next snapshot must not call it corrupt (a disk that was full for a moment). Red under `mut_failed_write_keeps_its_crc`.
+#[tokio::test]
+async fn a_write_that_failed_half_way_leaves_no_stale_baseline() {
+    let h = V2Harness::new().await;
+    h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
+    *h.cache.inner().write_fault.lock() = Some(1024);
+    h.cache.write(0, &vec![0xCCu8; 4096]).expect_err("the injected fault");
+    h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await.expect("nothing is corrupt");
+    let got = h.read(0, 4096).await;
+    assert!(got[..1024].iter().all(|b| *b == 0xCC) && got[1024..].iter().all(|b| *b == 0xAA), "what the disk held is what was cut");
+}
+
+/// The checkpoint that holds the WAL guard, met by a writer in flight and a rotation or materialization queued behind that writer: it waits
+/// its turn, and all three finish. It took the guard first and the data file second, so it stood behind the queued one, which waited for the
+/// writer, which waited for the guard; a 100 ms bound turned the deadlock into a failed snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_waits_its_turn_behind_a_writer_in_flight() {
+    let h = V2Harness::new().await;
+    h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
+    let inner = h.cache.inner();
+    inner.ckpt_skips.store(super::inner::CKPT_MAX_SKIPS, Ordering::Relaxed);
+    let (held, wait_held) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let inner = Arc::clone(&inner);
+        move || {
+            let df = inner.data_file.read();
+            held.send(()).unwrap();
+            // Long enough for the queued writer and the checkpoint to arrive, and past the bound that used to end the checkpoint.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mut rec = Vec::new();
+            crate::block::wal::serialize_entry(&mut rec, 0, inner.sequence.current());
+            inner.wal.append_batch(&mut rec).unwrap();
+            drop(df);
+        }
+    });
+    wait_held.recv().unwrap();
+    let queued = std::thread::spawn({
+        let inner = Arc::clone(&inner);
+        move || drop(inner.data_file.write())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    tokio::time::timeout(std::time::Duration::from_secs(20), h.cache.checkpoint()).await.expect("deadlock").expect("the checkpoint waits, it does not fail");
+    writer.join().unwrap();
+    queued.join().unwrap();
+}
 
 // ---------------------------------------------------------------------------
 // Checkpoint vs. acknowledged writes
