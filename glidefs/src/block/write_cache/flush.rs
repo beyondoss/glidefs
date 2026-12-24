@@ -57,11 +57,10 @@ enum BlockResult {
 /// Phase 2 (sequential): within-batch dedup via seen_hashes (cheap hash-set insertions).
 ///
 /// All blocks in `snapshot` have already been claimed (CAS DIRTY→SYNCING).
-/// CRC verification uses the ephemeral `crcs` HashMap (computed pre-rotation)
-/// and state discrimination:
-/// - CRC mismatch + state == SYNCING → SSD corruption or stale CRC from write
-///   between pre-pass and rotation (block retries next cycle)
-/// - CRC mismatch + state != SYNCING → concurrent write re-dirtied the block
+/// `crcs` are the baselines of the bytes in the flushing file, taken in the rotation's own critical section, so no write makes one stale: a
+/// mismatch means the file no longer holds what was written.
+/// - state == SYNCING → SSD corruption; the block stays dirty and a cut fails
+/// - state != SYNCING → a later write re-dirtied the block; the next pass takes what it left
 fn compute_flush_batch(
     inner: &CacheInner,
     snapshot: &[usize],
@@ -134,9 +133,8 @@ fn compute_flush_batch(
                                 crc_mismatched: true,
                             });
                         }
-                        // A newer write already re-recorded a baseline for this
-                        // block (map was drained empty before rotation): the
-                        // drained one was stale, not the data. A write race.
+                        // A write after the rotation is already on its way to
+                        // this block (it recorded a baseline of its own).
                         let raced = inner.page_crcs.contains_key(&(chunk_index as u32));
                         debug!(
                             chunk_index,
@@ -238,18 +236,17 @@ fn compute_flush_batch(
     })
 }
 
-/// Drain per-page CRC32C baselines captured at pwrite time.
+/// Take the per-page CRC32C baselines captured at pwrite time, leaving the map empty.
 ///
-/// Drain per-page CRC32C baselines captured at pwrite time.
-///
-/// Removes all entries from the DashMap, returning them for verification.
-/// The DashMap shrinks back to empty after each flush cycle.
+/// The caller holds the data-file write lock and swaps the file before it lets go. Every writer lands its bytes and records (or, zero-copy,
+/// clears) their baseline under one hold of the read lock, so what is taken here is of exactly the bytes in the file being swapped out. Taken
+/// before the lock, a write in between made a good block look corrupt, and one that only cleared a baseline left nothing to tell the race by.
 fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
     let mut map = HashMap::with_capacity(inner.page_crcs.len());
     // retain() with always-false predicate: removes every entry, giving
     // us ownership of the values. Locks each shard once.
     inner.page_crcs.retain(|key, value| {
-        map.insert(*key as usize, value.clone());
+        map.insert(*key as usize, std::mem::take(value));
         false // remove
     });
     map
@@ -1463,7 +1460,7 @@ impl WriteCache<Active> {
                 // The predecessor saves the block-state metadata file: it is the canonical record of what's PRESENT/DIRTY/SYNCING. A successor
                 // writes none until it serves (see `finish_recovery`). The WAL stays (the successor's `replay_wal_tail` reads it).
                 if !super::inner::successor_passive() {
-                    inner.save_block_states(None)?;
+                    inner.save_block_states()?;
                 }
                 debug!("checkpoint: skipping WAL truncate (handoff in progress)");
                 return Ok(());
@@ -1474,14 +1471,13 @@ impl WriteCache<Active> {
             if inner.ckpt_skips.load(std::sync::atomic::Ordering::Relaxed) >= super::inner::CKPT_MAX_SKIPS {
                 // Appends are excluded for the whole closure, so the WAL's length is the same before and after the snapshot.
                 let state = std::cell::Cell::new((0u64, false));
+                // The data file first, then the WAL guard: the order every writer takes them in. The other way round, a rotation or materialization
+                // queued for the data file waits on writers that wait on this guard, and this waits behind it.
+                let df = inner.data_file.read();
                 inner.wal.exclusive_then_truncate(
                     || {
                         let before = inner.wal.len()?;
-                        // Under the WAL guard the data file is taken with a bound: a queued rotation or materialization writer would otherwise wait on
-                        // appenders that wait on this guard. Contended, the checkpoint fails and retries on its timer.
-                        let (_, rename_epoch) = inner
-                            .save_block_states(Some(std::time::Duration::from_millis(100)))
-                            .map_err(std::io::Error::other)?;
+                        let (_, rename_epoch) = inner.save_block_states_with(Some(&df)).map_err(std::io::Error::other)?;
                         state.set((rename_epoch, inner.wal.len()? == before));
                         Ok(())
                     },
@@ -1497,6 +1493,7 @@ impl WriteCache<Active> {
                         ) == Ckpt::Truncate
                     },
                 )?;
+                drop(df);
                 if not_durable(state.get().0) {
                     return Err(CacheError::Io(std::io::Error::other(
                         "checkpoint: metadata rename not durable (directory fsync failed); WAL kept",
@@ -1507,7 +1504,7 @@ impl WriteCache<Active> {
                 return Ok(());
             }
 
-            let (covered_seq, rename_epoch) = inner.save_block_states(None)?;
+            let (covered_seq, rename_epoch) = inner.save_block_states()?;
 
             #[cfg(feature = "test-utils")]
             inner.sync_gate(super::inner::FlushStep::CheckpointAfterSnapshot);
@@ -1601,8 +1598,7 @@ impl WriteCache<Active> {
     /// 4. Store old handle in flushing_file Mutex
     #[cfg_attr(feature = "test-utils", allow(dead_code))]
     pub(crate) fn rotate_data_file(&self) -> Result<(), CacheError> {
-        let (_, ()) = self.rotate_data_file_inner(false)?;
-        Ok(())
+        self.rotate_data_file_inner(false).map(|_| ())
     }
 
     /// Snapshot dirty block indices AND rotate the data file atomically.
@@ -1612,10 +1608,9 @@ impl WriteCache<Active> {
     /// a race where a block becomes dirty (with data in the new active file)
     /// after rotation but is picked up by the CAS scan — compute_flush_batch
     /// would read zeros from the flushing file for that block.
-    #[cfg_attr(feature = "test-utils", allow(dead_code))]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn rotate_and_snapshot(&self) -> Result<Vec<usize>, CacheError> {
-        let (claimed, ()) = self.rotate_data_file_inner(true)?;
-        Ok(claimed)
+        self.rotate_data_file_inner(true).map(|(claimed, _)| claimed)
     }
 
     /// Core rotation logic. If `snapshot` is true, captures dirty block
@@ -1629,8 +1624,8 @@ impl WriteCache<Active> {
     /// the rename may be lost, but crash recovery handles the resulting
     /// state (no flushing file → SYNCING blocks converted to DIRTY).
     ///
-    /// All DIRTY blocks are claimed (CAS DIRTY→SYNCING).
-    fn rotate_data_file_inner(&self, snapshot: bool) -> Result<(Vec<usize>, ()), CacheError> {
+    /// All DIRTY blocks are claimed (CAS DIRTY→SYNCING), and the CRC baselines of their bytes taken ([`drain_page_crcs`]).
+    fn rotate_data_file_inner(&self, snapshot: bool) -> Result<(Vec<usize>, HashMap<usize, Box<[u32]>>), CacheError> {
         let active_path = self.inner.config.data_path();
         let flushing_path = self.inner.config.flushing_path();
 
@@ -1734,16 +1729,16 @@ impl WriteCache<Active> {
         };
 
         // Snapshot dirty blocks: CAS DIRTY→SYNCING under the lock.
-        let claimed = if snapshot {
+        let (claimed, crcs) = if snapshot {
             let mut claimed = Vec::new();
             for idx in self.inner.state_map.iter_with_state(SparseBlockState::DIRTY) {
                 if self.inner.transition_dirty_to_syncing(idx) {
                     claimed.push(idx);
                 }
             }
-            claimed
+            (claimed, drain_page_crcs(&self.inner))
         } else {
-            Vec::new()
+            (Vec::new(), HashMap::new())
         };
 
         // The rename and the new file are directory changes, complete now: they are durable only once a directory fsync covers this count.
@@ -1771,7 +1766,7 @@ impl WriteCache<Active> {
         }
 
         info!("rotated data file for flush");
-        Ok((claimed, ()))
+        Ok((claimed, crcs))
     }
 
     /// Chunked flush: claim dirty blocks via CAS DIRTY→SYNCING, partition by
@@ -1861,12 +1856,10 @@ impl WriteCache<Active> {
             }
         }
 
-        // Drain write-time CRC baselines BEFORE rotation.
-        // These were captured from guest write buffers at pwrite time.
-        let crcs = drain_page_crcs(&self.inner);
-
+        #[cfg(feature = "mut_crcs_before_the_rotation")]
+        let early = drain_page_crcs(&self.inner);
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::AfterCrcPrepass, crcs.len()).await;
+        self.flush_gate(super::inner::FlushStep::BeforeRotation, self.dirty_block_count() as usize).await;
 
         // Snapshot dirty blocks, claim (CAS DIRTY→SYNCING), AND rotate —
         // all under the data_file write lock.
@@ -1884,7 +1877,12 @@ impl WriteCache<Active> {
         // CAS SYNCING→DIRTY in transition_to_dirty, properly re-dirtying
         // the block. promote_syncing_blocks then copies data from
         // flushing→active so the new active file has complete block data.
-        let snapshot = self.rotate_and_snapshot()?;
+        let (snapshot, crcs) = self.rotate_data_file_inner(true)?;
+        #[cfg(feature = "mut_crcs_before_the_rotation")]
+        let crcs = {
+            drop(crcs);
+            early
+        };
 
         #[cfg(feature = "test-utils")]
         self.flush_gate(super::inner::FlushStep::AfterRotation, snapshot.len()).await;

@@ -959,7 +959,7 @@ pub(super) const CKPT_MAX_SKIPS: u32 = 2;
 #[cfg(feature = "test-utils")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushStep {
-    AfterCrcPrepass,  // F1→F2
+    BeforeRotation,   // F1→F2
     AfterRotation,    // F5
     AfterCompute,     // F6→F7
     BeforeEvict,      // F7→F8
@@ -1430,7 +1430,10 @@ impl CacheInner {
     /// block's claim is given back: a block given back is not present, so it holds no bytes. Only the failed write's own range is touched, so
     /// a writer beside it in the same block loses nothing. A range that cannot be emptied stops every later write of this cache until the
     /// restart whose cold open empties it (`slot_unemptied`): no later write can then make those bytes visible.
+    /// A block that keeps its bytes may hold part of the failed write, so the range's baselines go: an older one would call the block corrupt.
     pub(super) fn discard_failed_write(&self, df: &SyncFile, offset: u64, len: u64) {
+        #[cfg(not(feature = "mut_failed_write_keeps_its_crc"))]
+        self.invalidate_page_crcs(offset, len);
         use glidefs_kernels::cache_slot::{Slot, failed_write_slot};
         let block_size = self.config.block_size as u64;
         let end = offset.saturating_add(len).min(self.config.device_size);
@@ -1932,9 +1935,14 @@ impl CacheInner {
     /// of a block dirtied in between.
     ///
     /// The data of every block the snapshot names is made durable first (`durability::checkpoint_data_plan`), after the blocks are collected: a
-    /// durable DIRTY mark over data that never reached the disk reads zeros where the store holds an older value (H-2). `data_lock_wait` bounds
-    /// the wait for the data file's lock (a caller that holds the WAL guard must not block behind a queued writer); `None` waits.
-    pub(super) fn save_block_states(&self, data_lock_wait: Option<std::time::Duration>) -> Result<(u64, u64), CacheError> {
+    /// durable DIRTY mark over data that never reached the disk reads zeros where the store holds an older value (H-2).
+    pub(super) fn save_block_states(&self) -> Result<(u64, u64), CacheError> {
+        self.save_block_states_with(None)
+    }
+
+    /// [`Self::save_block_states`] for a caller that holds the data file's read lock (`held`). One that holds the WAL guard must: a writer takes
+    /// the data file, then the guard.
+    pub(super) fn save_block_states_with(&self, held: Option<&SyncFile>) -> Result<(u64, u64), CacheError> {
         let covered_seq = self.sequence.current();
         // Read BEFORE the state map is serialized: every eviction counted here changed its block's state before it was counted, so the
         // snapshot shows it. An eviction counted later is not claimed as covered.
@@ -1954,7 +1962,7 @@ impl CacheInner {
             .and_then(|n| n.to_str())
             .and_then(|n| glidefs_kernels::local_files::own_file(&self.config.device_name, n))
             .ok_or_else(|| CacheError::Io(std::io::Error::other("the checkpoint's temporary is not a file of its export")))?;
-        let saved = self.write_block_states(data_lock_wait, &path, &tmp_path, &tmp, covered_seq, evicted_at_snapshot);
+        let saved = self.write_block_states(held, &path, &tmp_path, &tmp, covered_seq, evicted_at_snapshot);
         if saved.is_err() && !cfg!(feature = "mut_save_leaves_tmp") {
             // Whatever failed after (or at) the create leaves the temporary: remove it. The save returns the error that caused the cleanup; a temporary
             // that cannot be removed is counted and logged, and the next cold open's sweep removes it.
@@ -1969,7 +1977,7 @@ impl CacheInner {
     /// The body of [`save_block_states`]: write the snapshot to `tmp_path` (the file `tmp` names), sync it and rename it over `path`.
     fn write_block_states(
         &self,
-        data_lock_wait: Option<std::time::Duration>,
+        held: Option<&SyncFile>,
         path: &std::path::Path,
         tmp_path: &std::path::Path,
         tmp: &glidefs_kernels::local_files::OwnFile,
@@ -2014,7 +2022,11 @@ impl CacheInner {
         let entry_count = entries.len() as u64;
         #[cfg(feature = "test-utils")]
         self.sync_gate(FlushStep::MetadataAfterEntries);
-        self.sync_data_for_snapshot(data_lock_wait).map_err(CacheError::Io)?;
+        match held {
+            Some(df) => self.sync_data_for_snapshot(df),
+            None => self.sync_data_for_snapshot(&self.data_file.read()),
+        }
+        .map_err(CacheError::Io)?;
         write_hashed!(&entry_count.to_le_bytes());
 
         for (idx, state) in &entries {
@@ -2061,17 +2073,7 @@ impl CacheInner {
     }
 
     /// Sync the data files a snapshot's blocks live in, as `durability::checkpoint_data_plan` says.
-    pub(super) fn sync_data_for_snapshot(&self, wait: Option<std::time::Duration>) -> std::io::Result<()> {
-        let df = match wait {
-            None => Some(self.data_file.read()),
-            Some(d) => self.data_file.try_read_for(d),
-        };
-        let Some(df) = df else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "the data file is busy: the checkpoint retries",
-            ));
-        };
+    pub(super) fn sync_data_for_snapshot(&self, df: &SyncFile) -> std::io::Result<()> {
         let rotated = self.flushing_file.lock().clone();
         let plan = glidefs_kernels::durability::checkpoint_data_plan(rotated.is_some(), self.rotated_synced.load(Ordering::Acquire));
         if plan.active {
@@ -2101,7 +2103,7 @@ impl CacheInner {
     /// Persist block states and presence.
     pub(super) fn save_metadata(&self) -> Result<(), CacheError> {
         let _ck = self.ckpt_lock.lock();
-        let (_, rename_epoch) = self.save_block_states(None)?;
+        let (_, rename_epoch) = self.save_block_states()?;
         if self.dir_synced_epoch.load(Ordering::Acquire) < rename_epoch {
             return Err(CacheError::Io(std::io::Error::other("metadata rename not yet durable: directory fsync failed")));
         }
