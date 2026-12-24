@@ -19,3 +19,4 @@ glidefs/src/oci/sandbox/vm_init/*.cpio
 *.bootset
 *.bootset.L*
 target-verus/
+__pycache__/

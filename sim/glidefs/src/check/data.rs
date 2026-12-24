@@ -20,7 +20,7 @@
 //! power loss, looks like an unfinished write ([`What::LostTail`]). What was published is kept.
 use super::content::{Content, Time};
 use super::copies::Cut;
-use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
+use super::ownership::{Ask, Call as Key, Disk, Mark, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
 use crate::plan::{Control, Fault, Io, NodeId, READS_FAIL, Source, StepId, Store, Vol};
@@ -44,6 +44,8 @@ struct Volume {
     /// The fork that may have made it, while none is answered Ok.
     /// The forks asked of it and not answered Ok, one of each source.
     forking: Vec<Forking>,
+    /// The disks a plain create of it was sent to.
+    blank: Vec<Disk>,
     snapshots: Vec<(u64, Rc<Cut>)>,
     /// What happened to the volume besides guest I/O, for a violation's text.
     story: Vec<String>,
@@ -433,7 +435,10 @@ impl Data {
                     }
                 }
                 Control::Fork { .. } => {}
-                _ => v.forking.iter_mut().for_each(|f| f.or_blank = true),
+                _ => {
+                    v.forking.iter_mut().for_each(|f| f.or_blank = true);
+                    v.blank.push(disk);
+                }
             }
         }
         if let (Request::Promote, Control::Promote { nth, base }) = (request, op)
@@ -554,6 +559,12 @@ impl Data {
                         story(v)
                     );
                     return Err(broken("ownership", "attached_below_the_fence", text));
+                }
+                // The head of a fork is under its source's prefix and a plain create's under its own name: they are two volumes, so the mark that
+                // forks nobody was answered Ok left is not the one this create meets. Only an earlier plain create elsewhere may have set that.
+                if matches!(op, Control::Create { .. }) && v.owner.holder.is_none() && v.blank.iter().all(|d| *d == disk) {
+                    v.owner.mark = Mark::default();
+                    v.owner.mark.send(key, on.node, Ask::Attach(disk));
                 }
                 let Ok(served) = v.owner.attached(key, disk, token, now) else {
                     let text = format!("step {step}: volume {vol} was opened on node {} while its writer's cache was elsewhere or lost; {}", on.node, story(v));

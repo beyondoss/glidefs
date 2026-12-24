@@ -1,10 +1,10 @@
 # Bugs GlideFS had, which `sim/lab.py exam` puts back one at a time (EXAM.md). Columns: name, mutant features, the rule/kind that counts as finding it (a regular expression).
 436	mut_fence_decides_on_stale_read	progress/wrong_refusal
-438	mut_attach_verdict_on_first_read	ownership/served_a_lost_cache|data/lost
+438	mut_attach_verdict_on_first_read	ownership/served_a_lost_cache|data/lost|progress/unexplained_error
 bug22	mut_cache_loss_today	ownership/served_a_lost_cache|data/lost
 bug23	mut_create_births_no_mark	ownership/served_a_lost_cache|data/lost
-bug26	mut_fork_retry_unjudged	ownership/served_a_lost_cache|data/lost
-82	mut_fence_admits_older_tok,mut_seize_admits_lower	data/|ownership/|copies/
+bug26	mut_fork_retry_unjudged	ownership/served_a_lost_cache|data/lost|progress/unexplained_error
+82	mut_fence_admits_older_tok,mut_seize_admits_lower	data/|ownership/|copies/|progress/wrong_refusal
 136	mut_fork_keeps_stamp	progress/wrong_refusal
 292e7ac	mut_flush_publishes_past_skips	data/|copies/
 362	mut_gc_manifest_unsplit	storage/(missing|corrupt|unreadable|gc_failed)

@@ -22,7 +22,7 @@ struct Stage {
 
 impl Stage {
     fn run(&mut self, act: Act) {
-        let step = Step { id: self.plan.steps.len() as StepId + 1, gap_ms: GAP, act };
+        let step = Step { id: self.plan.steps.len() as StepId + 1, gap_ms: GAP, act, when: None };
         lanes::run(&self.world, std::slice::from_ref(&step));
         self.plan.steps.push(step);
     }

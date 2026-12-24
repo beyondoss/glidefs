@@ -717,6 +717,23 @@ fn a_refused_fork_leaves_nothing_to_the_next_create() {
     h.legal();
 }
 
+/// Seed 700285: a fork made its head and was never answered, its disk was lost, and a plain create then made another volume of that name.
+#[test]
+fn a_plain_create_is_not_the_volume_a_lost_fork_made() {
+    let after = |first: Control| {
+        let mut h = H::new();
+        h.call(0, 1, first, 1);
+        h.down(0, DiskLeft::Nothing);
+        let s = h.call(0, 1, first, 1);
+        h.answer(s, Answer::Refused { status: 409, code: "cache_lost".into() });
+        h.ctl(0, 1, Control::Create { on: 0 }, 1);
+        h
+    };
+    after(Control::Fork { on: 0, from: Source::Volume(0) }).legal();
+    // The same plain create, answered Ok on the empty disk after it was refused there.
+    after(Control::Create { on: 0 }).illegal("served_a_lost_cache");
+}
+
 #[test]
 fn a_rollback_goes_back_no_further_than_the_last_publish() {
     for newer in [false, true] {

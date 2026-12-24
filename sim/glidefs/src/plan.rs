@@ -54,9 +54,31 @@ pub enum GuestPath {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub id: StepId,
-    /// Virtual milliseconds after the lane's previous step ended.
+    /// Virtual milliseconds after the lane's previous step ended, or after `when` if that is later.
     pub gap_ms: u32,
     pub act: Act,
+    /// What the step waits for besides its lane. Lanes drift apart, so a step aimed at a moment of another lane's names the moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
+}
+
+/// A moment of an earlier step's. A step the plan does not have, or has not before this one, is not waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum When {
+    Began(StepId),
+    Ended(StepId),
+    /// `by` (a node, or the collector's machine) sent its `nth` request to the cloud since the step began, or the step ended first.
+    Asked { step: StepId, by: NodeId, nth: u32 },
+    /// The same of the `nth` sync asked of node `by`'s disk.
+    Synced { step: StepId, by: NodeId, nth: u32 },
+}
+
+impl When {
+    pub fn step(self) -> StepId {
+        match self {
+            When::Began(s) | When::Ended(s) | When::Asked { step: s, .. } | When::Synced { step: s, .. } => s,
+        }
+    }
 }
 
 /// Steps of one lane run in order; lanes race.

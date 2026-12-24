@@ -42,6 +42,7 @@ pub struct World {
     /// The threads that end the faults still running.
     healers: Mutex<Vec<JoinHandle<()>>>,
     control: control::Control,
+    moments: lanes::Moments,
 }
 
 struct Line {
@@ -82,7 +83,7 @@ impl World {
             n.start();
             assert!(n.wait_up(DEADLINE), "a healthy node starts");
         }
-        World { history, cloud, collector, nodes, spare, lines, healers: Mutex::default(), control: control::Control::new() }
+        World { history, cloud, collector, nodes, spare, lines, healers: Mutex::default(), control: control::Control::new(), moments: Default::default() }
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {

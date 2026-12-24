@@ -146,7 +146,7 @@ def build(features):
 def run(a):
     first, end = map(int, a.seeds.split(".."))
     program = build(a.features)
-    where = HOME / "runs" / f"{datetime.datetime.now():%m%d-%H%M%S}-{first}-{end}"
+    where = HOME / "runs" / f"{datetime.datetime.now():%m%d-%H%M%S}-{first}-{end}-{os.getpid()}"
     where.mkdir(parents=True)
     edges = [first + (end - first) * i // a.vms for i in range(a.vms + 1)]
 
@@ -226,7 +226,7 @@ def exam(a):
     if unknown := set(a.bugs) - {r[0] for r in rows}:
         sys.exit(f"no bug named {', '.join(sorted(unknown))}; there are: {' '.join(r[0] for r in rows)}")
     rows = [r for r in rows if not a.bugs or r[0] in a.bugs]
-    where = HOME / "exams" / f"{datetime.datetime.now():%m%d-%H%M%S}"
+    where = HOME / "exams" / f"{datetime.datetime.now():%m%d-%H%M%S}-{os.getpid()}"
     where.mkdir(parents=True)
     todo, answers = queue.Queue(), {}
     for r in rows:
@@ -246,7 +246,7 @@ def exam(a):
         start = time.time()
         for first in range(0, a.stories, 200):
             end = min(first + 200, a.stories)
-            status, out = m.sh(f"cd /tmp/lab && ./glidefs-sim run --seeds {first}..{end} --twice-one-in 0")
+            status, out = m.sh(f"cd /tmp/lab && GLIDEFS_SIM_AIM={a.aim} ./glidefs-sim run --seeds {first}..{end} --twice-one-in 0")
             if status not in (0, 1):
                 raise RuntimeError(out[-2000:])
             names = m.sh("cd /tmp/lab && find failures -name '*.json'")[1].split()
@@ -303,6 +303,7 @@ s = sub.add_parser("exam")
 s.add_argument("bugs", nargs="*")
 s.add_argument("--vms", type=int, default=3)
 s.add_argument("--stories", type=int, default=200, help="how many each bug gets; those found on 12-23 were found within 11, and a miss pays for all of them")
+s.add_argument("--aim", default="", help="begin every story with this shape (gen.rs, `Shape`)")
 for what in ("run", "replay", "shrink", "repeat", "build"):
     s = sub.add_parser(what)
     s.add_argument("--features", default="", help="old bugs to put back (cargo features)")

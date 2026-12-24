@@ -98,7 +98,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
   entries are the CLI's own code on stores the caller built (`run_bless_for_test`, `abandon_bless_for_test`, feature `test-utils`).
   Left out: `bless --oci`, `--layered` and `POST /api/bless`, which pull from a registry over TCP (they would need the pull step passed in by
   production code); faults on the image file; base deletion, which GlideFS does not have ("Bases are never deleted, by design").
-* **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for the operator's blesses, one for chaos. Steps in a lane run in order; lanes race.
+* **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for the operator's blesses, one for chaos. Steps in a lane run in order; lanes race. A step aimed at a moment of another lane's names it (`plan::When`): that step's begin or end, or the k-th storage request or disk sync a machine makes since. Estimated gaps drift apart; a named moment does not.
 * **Settle.** After the plan, every fault heals, dead nodes restart, writes stop, GC runs past its grace. Then promises about "eventually" are judged.
 
 ## Layer 4: the promises

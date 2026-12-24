@@ -12,7 +12,7 @@ mod reach;
 pub use reach::{needs, reach, unbuilt};
 
 use crate::plan::{
-    Act, Control, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, StepId, Store, VOLUME_PAGES, Vol,
+    Act, Control, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, StepId, Store, VOLUME_PAGES, Vol, When,
 };
 use simos::Rng;
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ const KINDS: [Kind; 12] = [
     Kind::Link,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     ForkAndCollect,
     DeleteWhileForking,
@@ -104,9 +104,13 @@ enum Shape {
     AttachInUpload,
     ManyUpload,
     WriteInCut,
+    RacedAttach,
+    ForkAgain,
+    CutInRotation,
+    ForkInSweep,
 }
 
-const SHAPES: [Shape; 19] = [
+const SHAPES: [Shape; 23] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -126,6 +130,10 @@ const SHAPES: [Shape; 19] = [
     Shape::AttachInUpload,
     Shape::ManyUpload,
     Shape::WriteInCut,
+    Shape::RacedAttach,
+    Shape::ForkAgain,
+    Shape::CutInRotation,
+    Shape::ForkInSweep,
 ];
 
 /// What one story switches on.
@@ -199,8 +207,29 @@ impl Gen {
         *free = at.max(*free) + takes(&act);
         let id = self.steps.len() as u32 + 1;
         self.remember(id, &act);
-        self.steps.push(Step { id, gap_ms, act });
+        self.steps.push(Step { id, gap_ms, act, when: None });
         id
+    }
+
+    /// Add `act` to start `gap_ms` after `when`, whatever the lanes have drifted by then. The guess of when that is stays a guess: what follows and
+    /// has to come after it names it in turn.
+    fn upon(&mut self, when: When, gap_ms: u32, act: Act) -> StepId {
+        self.now += gap_ms;
+        let id = self.emit(act);
+        let step = self.steps.last_mut().expect("the step just added");
+        (step.when, step.gap_ms) = (Some(when), gap_ms);
+        id
+    }
+
+    /// [`Self::upon`] for a caller's order that nothing else troubles.
+    fn order(&mut self, when: When, gap_ms: u32, vol: Vol, op: Control) -> StepId {
+        let id = self.upon(when, gap_ms, Act::Control(vol, op));
+        self.guess(vol, op);
+        id
+    }
+
+    fn last(&self) -> When {
+        When::Ended(self.steps.last().map_or(0, |s| s.id))
     }
 
     fn emit(&mut self, act: Act) -> StepId {
@@ -372,7 +401,12 @@ impl Gen {
                 self.stale_burst(vol);
             }
         }
-        let g = &mut self.vols[v];
+        self.guess(vol, op);
+    }
+
+    /// What `op` makes of the volume, if all goes well.
+    fn guess(&mut self, vol: Vol, op: Control) {
+        let g = &mut self.vols[usize::from(vol)];
         match op {
             Control::Create { on } | Control::Fork { on, .. } => *g = Guess { home: Home::On(on), snapshots: 0, grown: 0, replaced: None },
             Control::Attach { on } | Control::Takeover { to: on, .. } => {
@@ -725,11 +759,10 @@ impl Gen {
                     self.after(vol);
                 }
                 self.gc_at(self.now, 0);
-                self.call(vol, Control::Detach);
-                self.after(vol);
-                self.gc_at(self.now, 0);
-                self.now += self.below(200);
-                self.call(vol, Control::Purge);
+                self.order(self.last(), 0, vol, Control::Detach);
+                let pass = self.upon(self.last(), 0, Act::Gc { grace_ms: 0 });
+                let when = When::Asked { step: pass, by: self.nodes, nth: 1 + self.below(25) };
+                self.order(when, 0, vol, Control::Purge);
                 self.after(vol);
                 self.collect();
             }
@@ -861,14 +894,109 @@ impl Gen {
                 self.after(vol);
                 for _ in 0..3 {
                     let page = self.pick(&self.profile.hot.clone()).expect("a hot block");
-                    self.put(vol, page, 1);
-                    self.now += 5;
-                    self.call(vol, Control::Snapshot);
-                    for _ in 0..20 {
-                        self.put(vol, page, 1);
+                    self.put(vol, page, BLOCK_PAGES);
+                    let cut = self.order(self.last(), 5, vol, Control::Snapshot);
+                    let write = |fill| Act::Guest(vol, Io::Write { page, pages: BLOCK_PAGES, fua: false, fill });
+                    // The flush starts as the call arrives, and its next pass between two requests: a tight burst at each.
+                    for (when, writes) in [(When::Began(cut), 40), (When::Asked { step: cut, by: node, nth: 1 }, 10), (When::Asked { step: cut, by: node, nth: 2 }, 10)] {
+                        self.upon(when, 0, write(Fill::Own));
+                        for _ in 0..writes {
+                            let id = self.emit(write(Fill::Own));
+                            self.steps[id as usize - 1].gap_ms = 0;
+                        }
                     }
-                    self.after(vol);
+                    self.upon(When::Ended(cut), 0, Act::Guest(vol, Io::Flush));
                 }
+            }
+            // An attach the network kept arrives as the next node's leaves, after the volume was detached: one of the two loses its write of the head
+            // and has to judge the head again, for the other may have marked it since.
+            Shape::RacedAttach => {
+                let Some(to) = self.other_node(node) else { return };
+                let mut ranges = self.write(vol, 2);
+                self.after(vol);
+                self.call(vol, Control::Detach);
+                self.emit(Act::Control(vol, Control::Hold { nth: 0 }));
+                self.call(vol, Control::Attach { on: node });
+                self.after(vol);
+                ranges.extend(self.write(vol, 2));
+                self.call(vol, Control::Detach);
+                self.emit(Act::Control(vol, Control::Deliver { back: 0, with_next: true }));
+                self.call(vol, Control::Attach { on: to });
+                self.after(vol);
+                ranges.extend(self.write(vol, 2));
+                self.flush(vol);
+                self.read_back(vol, &ranges);
+            }
+            // A fork is served and written, its node loses the cache and keeps its name, and the fork's own create arrives again: the head is that
+            // creator's, but the writes nobody published went with the disk.
+            Shape::ForkAgain => {
+                if other == vol || self.vols[usize::from(other)].home != Home::Absent {
+                    return;
+                }
+                self.after(vol);
+                self.write(vol, 2);
+                self.order(self.last(), 0, vol, Control::Snapshot);
+                // Of a snapshot: its node need not hold the volume, which it has lost too when the create comes again.
+                let fork = self.order(self.last(), 0, other, Control::Fork { on: node, from: Source::Snapshot(vol, nth) });
+                let page = self.pick(&self.profile.hot.clone()).expect("a hot block");
+                self.upon(When::Ended(fork), 0, Act::Guest(other, Io::Write { page, pages: 4, fua: false, fill: Fill::Own }));
+                self.upon(self.last(), 0, Act::Guest(other, Io::Flush));
+                let (at, down_ms) = (self.below(100), 10 + self.below(500));
+                let lost = self.upon(self.last(), at, Act::Chaos(Fault::LoseDisk { node, down_ms, keeps_holder: true }));
+                let mut after = (When::Began(lost), down_ms + 1500);
+                for back in 0..6 {
+                    self.order(after.0, after.1, other, Control::Deliver { back, with_next: false });
+                    after = (self.last(), 0);
+                }
+                self.upon(self.last(), 0, Act::Guest(other, Io::Read { page, pages: 4 }));
+            }
+            // A write is acknowledged while a flush uploads. The flush then unlinks the file it uploaded and the sync of that fails, and the power goes
+            // as the next flush puts another file there: the old one is back, and nothing may take it for the newer.
+            Shape::CutInRotation => {
+                self.after(vol);
+                let page = self.pick(&self.profile.hot.clone()).expect("a hot block");
+                let write = Act::Guest(vol, Io::Write { page, pages: 3, fua: false, fill: Fill::Own });
+                let read = Act::Guest(vol, Io::Read { page, pages: 3 });
+                let mut back = (self.last(), 0);
+                for _ in 0..3 {
+                    self.upon(back.0, back.1, read.clone());
+                    self.upon(self.last(), 0, write.clone());
+                    let drain = self.order(self.last(), 0, vol, Control::Drain);
+                    self.upon(When::Asked { step: drain, by: node, nth: 1 }, 0, write.clone());
+                    self.upon(self.last(), 0, Act::Guest(vol, Io::Flush));
+                    let when = When::Synced { step: drain, by: node, nth: 1 + self.below(12) };
+                    self.upon(when, 0, Act::Chaos(Fault::FailSyncs { node, n: 1 }));
+                    let (when, down_ms) = (When::Synced { step: drain, by: node, nth: 1 + self.below(5) }, 10 + self.below(500));
+                    let cut = self.upon(when, 0, Act::Chaos(Fault::PowerLoss { node, down_ms }));
+                    back = (When::Began(cut), down_ms + 4000);
+                }
+                self.upon(back.0, back.1, read);
+            }
+            // Only a snapshot holds some blocks. While its fork is being made the fork's node stops, the snapshot is deleted on the volume's own, and
+            // the collector takes the blocks: the fork has to look at its source once more before it says it is there.
+            Shape::ForkInSweep => {
+                let Some(to) = self.other_node(node) else { return };
+                if other == vol || self.vols[usize::from(other)].home != Home::Absent {
+                    return;
+                }
+                self.after(vol);
+                let page = self.pick(&self.profile.hot.clone()).expect("a hot block");
+                let write = Act::Guest(vol, Io::Write { page, pages: 4, fua: false, fill: Fill::Own });
+                self.emit(write.clone());
+                self.order(self.last(), 0, vol, Control::Snapshot);
+                for _ in 0..2 {
+                    self.upon(self.last(), 0, write.clone());
+                    self.order(self.last(), 0, vol, Control::Drain);
+                }
+                let fork = self.order(self.last(), 0, other, Control::Fork { on: to, from: Source::Snapshot(vol, nth) });
+                let when = When::Asked { step: fork, by: to, nth: 1 + self.below(10) };
+                let stall = self.upon(when, 0, Act::Chaos(Fault::Stall { node: to, for_ms: 15_000 }));
+                self.order(When::Began(stall), 0, vol, Control::DeleteSnapshot { nth });
+                for _ in 0..3 {
+                    self.upon(self.last(), 0, Act::Gc { grace_ms: 0 });
+                }
+                self.upon(When::Ended(fork), 0, Act::Guest(other, Io::Read { page, pages: 4 }));
+                self.now += 15_000;
             }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
             // log. More blocks than one sector of the log has records for (14), and a flush among them, so that the
@@ -925,6 +1053,12 @@ fn profile(rng: &mut Rng) -> Profile {
     }
 }
 
+/// The shape every story begins with, if the caller names one (`GLIDEFS_SIM_AIM=CutInPass`): for trying a shape against the bug it is for.
+fn aimed() -> Option<Shape> {
+    let name = std::env::var("GLIDEFS_SIM_AIM").ok().filter(|n| !n.is_empty())?;
+    Some(SHAPES.into_iter().find(|s| format!("{s:?}") == name).unwrap_or_else(|| panic!("no shape is named {name}")))
+}
+
 pub fn plan(seed: u64) -> Plan {
     // Not the stream the schedule draws from the same seed.
     let mut rng = Rng::new(seed ^ 0x706c_616e);
@@ -942,7 +1076,9 @@ pub fn plan(seed: u64) -> Plan {
     g.call(0, Control::Create { on: 0 });
     g.settle_calls();
     // Picked per beat like the other shapes, these came up in one story of a hundred, too few to find the bugs they are for.
-    if setup.flush_blocks.is_none() {
+    if let Some(shape) = aimed() {
+        g.shape(shape);
+    } else if setup.flush_blocks.is_none() {
         match g.below(4) {
             0 => g.shape(Shape::NarrowUpload),
             1 => g.shape(Shape::CutAfterCheckpoint),
@@ -950,10 +1086,14 @@ pub fn plan(seed: u64) -> Plan {
             _ => {}
         }
     } else {
-        match g.below(12) {
+        match g.below(16) {
             0 => g.shape(Shape::AttachInUpload),
             1 => g.shape(Shape::WriteInCut),
             2 => g.shape(Shape::CreateCut),
+            3 => g.shape(Shape::RacedAttach),
+            4 => g.shape(Shape::ForkAgain),
+            5 => g.shape(Shape::CutInRotation),
+            6 => g.shape(Shape::ForkInSweep),
             _ => {}
         }
     }

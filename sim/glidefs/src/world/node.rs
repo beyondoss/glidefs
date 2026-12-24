@@ -639,6 +639,10 @@ impl Node {
         self.disk.set_full(full > 0);
     }
 
+    pub fn syncs(&self) -> u32 {
+        self.disk.syncs()
+    }
+
     pub fn fail_syncs(&self, n: u32) {
         self.disk.fail_syncs(n);
     }

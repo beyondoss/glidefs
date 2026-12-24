@@ -21,7 +21,7 @@
 //! | 409 `owner_closed` | an owner's close may have happened |
 //! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
-//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`) |
+//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`). On a snapshot: the volume was |
 //! | 503 `retry_later` on a `PUT` or a `DELETE` | or another step's `PUT`, `DELETE` or rollback of the name ran on the node while it did: they take the name one at a time (`block/api.rs`, `held_response`) |
 //! | 503 `retry_later` on any | or an attach of the volume (or the fork's source) ran on the node while it did: an upload makes way for an attach (`CacheError::AttachWaits`) |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source, or another claiming call of the name ran there while this one did. A node that started with the files of a volume whose purge may have happened withholds it and retries the recovery, and each try claims the name |
@@ -47,7 +47,7 @@
 //! | Excuse | Opened by | Closed by |
 //! |---|---|---|
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
-//! | a deadline, and no error; not an attach's, which sends next to nothing | a `Narrow` link: what shares it is late, and that is all | its end plus `RECOVERY`; `Settled` |
+//! | a deadline, and no error; not an attach's, which sends next to nothing (a resize's is one: it waits for the upload under way) | a `Narrow` link: what shares it is late, and that is all | its end plus `RECOVERY`; `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | a power cut or a new disk on its node (a restart of the daemon keeps the latch); an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
@@ -298,7 +298,8 @@ impl Progress {
     /// Whether a late answer to the call has no excuse. An attach sends next to nothing, so that others fill the link excuses it nothing.
     fn prompt_call(&self, c: &Call, limit: Duration) -> bool {
         match c.request {
-            Request::Attach => self.healthy(c.on.node, c.at, c.at + limit),
+            // A resize closes the export, and so waits for the upload under way.
+            Request::Attach if !matches!(c.op, Control::Resize { .. }) => self.healthy(c.on.node, c.at, c.at + limit),
             _ => self.prompt(c.on.node, c.at, c.at + limit),
         }
     }
@@ -508,7 +509,8 @@ impl Progress {
 
     /// What a call's answer leaves of the volume.
     fn answered(&mut self, c: Call, answer: &Answer) {
-        if done(answer) || matches!(answer, Answer::Refused { status: ..500, .. }) {
+        // Nobody acts on the answer of a delivery: the caller goes on with the source it asked for.
+        if !c.late && (done(answer) || matches!(answer, Answer::Refused { status: ..500, .. })) {
             self.forks.retain(|(fork, _)| *fork != (c.vol, c.op));
         }
         let v = self.vols.entry(c.vol).or_default();
@@ -724,7 +726,9 @@ impl Progress {
                 let taken = |s: &State| s.mine.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
                 // A call that got no answer may run on, and holds the name until it ends. Once all is healed there is none.
                 let runs_on = !self.settled && takes_name(c.request) && v.held.contains(&node);
-                unfinished || c.raced || c.held || c.attached || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
+                // The head a cut names its commit in is another owner's now.
+                let cut_refused = c.request == Request::Snapshot && (fenced || superseded);
+                unfinished || cut_refused || c.raced || c.held || c.attached || runs_on || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
             }
             503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
@@ -1110,6 +1114,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_of_a_superseded_holder_may_be_told_to_retry() {
+        let cut = |taken: bool| {
+            let mut h = made();
+            if taken {
+                h.call(N1, 0, Control::Attach { on: 1 }, Request::Attach, 2).ok();
+            }
+            h.call(N0, 0, Control::Snapshot, Request::Snapshot, 1).refused(503, "retry_later");
+            h.judge()
+        };
+        assert_eq!(cut(true), None);
+        assert_eq!(cut(false).as_deref(), Some("wrong_refusal"), "the head still names its commits");
+    }
+
+    #[test]
     fn a_detach_beside_an_attach_of_the_name_may_be_told_to_retry() {
         // Another step's attach of the volume, pending on `on` while a `request` on node 0 is refused.
         let during = |on: Boot, pending: bool, request: Request| {
@@ -1348,6 +1366,10 @@ mod tests {
         h.fault(Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Narrow { kib_s: 2048 }, for_ms: 100_000 });
         h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).wait(31).answer(0, Answer::TimedOut);
         assert_eq!(h.judge().as_deref(), Some("no_answer"), "an attach waits for no upload");
+        let mut h = made();
+        h.fault(Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Narrow { kib_s: 2048 }, for_ms: 100_000 });
+        h.call(N0, 0, Control::Resize { grow_pages: 32 }, Request::Attach, 1).wait(31).answer(0, Answer::TimedOut);
+        assert_eq!(h.judge(), None, "a resize does");
         assert_eq!(drain(5, Answer::Refused { status: 500, code: "Cache error".into() }).as_deref(), Some("unexplained_error"));
     }
 

@@ -80,6 +80,8 @@ struct Line {
     faults: [Option<LinkFault>; 2],
     /// By [`Side`]: an error fault that is the credentials having stopped being good, so every request is refused until it ends.
     denied: [bool; 2],
+    /// How many requests this end has sent.
+    asked: u32,
     /// How often the process at this end has died.
     deaths: u32,
     /// When what is already on the wire has crossed, up and down, while a [`LinkFault::Narrow`] says how fast it does.
@@ -165,6 +167,11 @@ impl Cloud {
         lock(&self.net).lines.values_mut().for_each(|l| (l.faults, l.denied) = ([None; 2], [false; 2]));
     }
 
+    /// How many requests `who` has sent.
+    pub fn asked(&self, who: LinkId) -> u32 {
+        self.line(who).asked
+    }
+
     /// How many uploads the bucket has put together from parts.
     pub fn multipart_uploads(&self) -> u64 {
         lock(&self.bucket).multipart
@@ -230,6 +237,7 @@ impl Cloud {
             let sent = lock(&cloud.bucket).seq();
             return Some(land(cloud, sent).await);
         };
+        lock(&self.net).lines.entry(who).or_default().asked += 1;
         let (reply, answered) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
             let sent = lock(&cloud.bucket).seq();

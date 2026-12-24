@@ -54,7 +54,7 @@ impl<'a> Look<'a> {
 
     fn control(&mut self, vol: Vol, op: Control) {
         self.step += 1;
-        let step = Step { id: self.step, gap_ms: 0, act: Act::Control(vol, op) };
+        let step = Step { id: self.step, gap_ms: 0, act: Act::Control(vol, op), when: None };
         self.world.control.step(self.world, &step, vol, op);
     }
 

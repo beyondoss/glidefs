@@ -106,7 +106,7 @@ impl Disk {
             let mut s = state();
             let id = s.volumes.len();
             let (nodes, journal, rng) = (Vec::new(), Vec::new(), Rng::new(seed));
-            s.volumes.push(Volume { root: dir.to_path_buf(), nodes, journal, full: false, fail_syncs: 0, fail_reads: 0, rng });
+            s.volumes.push(Volume { root: dir.to_path_buf(), nodes, journal, full: false, syncs: 0, fail_syncs: 0, fail_reads: 0, rng });
             s.adopt(id, dir);
             Disk { id, path: dir.to_path_buf() }
         })
@@ -150,6 +150,11 @@ impl Disk {
     /// Whether a write that needs a new block answers `ENOSPC`.
     pub fn set_full(&self, full: bool) {
         inside(|| state().volumes[self.id].full = full);
+    }
+
+    /// How many syncs this disk was asked for, over all its machine's lives.
+    pub fn syncs(&self) -> u32 {
+        inside(|| state().volumes[self.id].syncs)
     }
 
     /// The next `n` `fsync`/`fdatasync` answer `EIO`.
@@ -233,6 +238,8 @@ struct Volume {
     nodes: Vec<Node>,
     journal: Vec<(u64, DirChange)>,
     full: bool,
+    /// How many syncs were asked of it.
+    syncs: u32,
     fail_syncs: u32,
     fail_reads: u32,
     rng: Rng,
@@ -745,6 +752,7 @@ impl State {
     /// A sync begins: what it covers, how long it takes (0.1 to 10 ms), and whether it fails.
     pub fn sync_begins(&mut self, disk: usize) -> (u64, u64, bool) {
         let v = &mut self.volumes[disk];
+        v.syncs += 1;
         let fails = v.fail_syncs > 0;
         v.fail_syncs -= u32::from(fails);
         (self.seq, 100_000 + v.rng.next() % 9_900_000, fails)
