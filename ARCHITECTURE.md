@@ -89,9 +89,9 @@ WriteCache ──► is_present(block_idx)?
                       │           └─ miss ▼
                       │
                       └── Tier 3: S3 range GET                        50-300ms
-                                  ├── circuit breaker OPEN? → EIO immediately (no S3 call)
+                                  ├── circuit breaker OPEN? → no S3 call; the guest's request waits (see Failure Modes)
                                   └── ContentStore::get_chunk_block(chunk_idx, pack_id, offset, comp_length)
-                                      ├── S3 error → EIO to guest (block stays NOT_PRESENT; next read retries)
+                                      ├── S3 unreachable → block stays NOT_PRESENT; the guest's request waits and runs again, up to 300 s
                                       ├── BLAKE3 mismatch → HashMismatch error → EIO to guest
                                       └── OK → decompress (zstd or legacy LZ4, auto-detected) → verify BLAKE3 → insert CleanCache → return
 ```
@@ -357,8 +357,9 @@ A lock-free circuit breaker protects against S3 outages. All mutable state is pa
 | From | Event | To | Default |
 |------|-------|----|---------|
 | Closed | N consecutive connectivity failures | Open | N = 5 |
-| Open | Reset timeout elapsed | Half-Open | 30s |
-| Half-Open | Probe request succeeds (×3) | Closed | 3 probes |
+| Open | Reset timeout elapsed | Half-Open | 1s |
+| Half-Open | A probe request succeeds | Closed | up to 3 probes at a time |
+| Half-Open | Every probe was dropped before it recorded an outcome, and the reset timeout elapsed | Half-Open, permits refilled | 1s |
 | Half-Open | Any probe fails | Open | — |
 
 Two failure policies: **Consecutive** (N failures in a row) and **Windowed** (N failures within a time window). Only connectivity errors count — business logic errors (404, etc.) don't trip the breaker. (`circuit_breaker.rs`)
@@ -1384,13 +1385,13 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | Failure | What Actually Happens | Recovery |
 |---------|----------------------|---------|
 | S3 PUT fails during flush | Blocks stay SYNCING in flushing file. Exponential backoff (1s → 30s max). Manifest sync skipped. Checkpoint still runs (prevents WAL growth). | Retry on next checkpoint fire (5s interval, demand-driven) or next flush trigger. Blocks are not lost — WAL + SSD preserve them. |
-| S3 GET fails during read | Guest receives EIO. Block stays NOT_PRESENT. No retry in read path. | Next read attempt retries S3. Circuit breaker opens after 5 consecutive failures → fast-fail for 30s. |
+| S3 is unreachable during a guest read, or a guest write that needs the rest of its block | The request waits and runs again (`BlockHandler::ride_out`): it is answered when the store is back, and gets EIO only after 300 s, what one unanswered store request is given. Between attempts it holds nothing (no claim, block lock, eviction pin or gate admission), so flushes, handoffs and other requests go on. A device's removal and the handler's close end the wait. API reads (`fs_used_bytes`) do not wait. Counted in `glidefs_store_waits_total` and `glidefs_store_waits_failed_total`. | Automatic, about a second after the store is back. An answer that is not an outage (a missing object, a hash mismatch) is still EIO at once. |
 | A crash between a snapshot manifest's delete and its index entry's (the order before `purge_index`) | The entry `index/snapshots/{volume}@{sequence}.json` outlives its manifest; no purge lists it (a purge finds entries through the manifest listing). `glidefs gc` lists the index prefix, reads each entry (GET) and HEADs its manifest (reads bounded to 8 in flight), and deletes the entry only when the HEAD says absent and the entry is older than `--grace-period`; an entry it cannot read or HEAD, or that does not name its own key, stays and is logged. Counted in the GC report (`Index entries checked`, `Orphan index entries`, `Orphan entries deleted`); `--dry-run` deletes nothing | Run `glidefs gc`; a pass cut short by the delete budget resumes on the next |
 | Manifest PUT fails after pack upload | Packs are orphaned in S3 (uploaded but not referenced). `manifest_pending` flag set. | Retry on next checkpoint fire (5s interval, active while manifest pending). On drain/snapshot: 3 retries with exponential backoff. GC grace period (24h) prevents premature deletion of orphaned packs. |
 | SSD full (>95%) | New-block writes rejected with ENOSPC. Overwrites succeed. At 90%: pressure-flush dirtiest exports every 5s. | Automatic: pressure-flush frees SSD space. Normal mode resumes when utilization drops below 80%. |
 | WAL append fails | Write returns error to guest. Block state changes are not committed. | Guest retries the write. If SSD is the issue, capacity monitor will pressure-flush. |
 | Crash mid-flush (flushing file exists) | On restart: `load_metadata()` converts SYNCING→DIRTY. Dirty block data copied from flushing file to active file. Flushing file deleted. | Automatic. All blocks re-flushed on next cycle. Packs uploaded before crash may be orphaned — GC cleans them after grace period. |
-| Circuit breaker opens (5 consecutive S3 failures) | All S3 operations fail immediately (no network call). Writes continue to local SSD. Reads for non-local blocks fail with EIO. | Half-open after 30s: 3 probe requests allowed. If any succeed, circuit closes. If all fail, re-open for another 30s. |
+| Circuit breaker opens (5 consecutive S3 failures) | All S3 operations fail immediately (no network call). Writes continue to local SSD. Guest requests for non-local blocks wait (the row above); API calls fail. | Half-open after 1s: 3 probe requests allowed. If one succeeds, the circuit closes. If one fails, it opens for another 1s. |
 | Export discovery fails on startup (S3 unreachable) | Warning logged. Server starts with config-defined exports only. Dynamically-created exports from prior sessions are not restored. | Config-defined exports work locally. Discovery retried on next restart. |
 | NBD module not loaded | Netlink family resolution fails with descriptive error. | `modprobe nbd` then retry. |
 | A request reaches a daemon that is stopping | **503** `retry_later` (`stop_answer`); a `PUT` or `POST` already running that finished its work answers its 2xx | The caller repeats it; the next process answers |
