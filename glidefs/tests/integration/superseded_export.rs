@@ -75,6 +75,8 @@ struct PausedStore {
     armed: AtomicBool,
     /// Every write is refused while set.
     failing: AtomicBool,
+    /// A purge's incarnation tomb is refused while set, which leaves its head claimed.
+    failing_tombs: AtomicBool,
     /// Packs do not arrive while set: a link that carries nothing big.
     clogged: AtomicBool,
     /// A pack's PUT was sent.
@@ -91,14 +93,14 @@ impl std::fmt::Display for PausedStore {
 
 impl PausedStore {
     fn over(inner: &Arc<dyn ObjectStore>) -> Arc<PausedStore> {
-        Arc::new(PausedStore { inner: Arc::clone(inner), armed: AtomicBool::new(false), failing: AtomicBool::new(false), clogged: AtomicBool::new(false), pack_sent: Notify::new(), reached: Notify::new(), release: Notify::new() })
+        Arc::new(PausedStore { inner: Arc::clone(inner), armed: AtomicBool::new(false), failing: AtomicBool::new(false), failing_tombs: AtomicBool::new(false), clogged: AtomicBool::new(false), pack_sent: Notify::new(), reached: Notify::new(), release: Notify::new() })
     }
 }
 
 #[async_trait::async_trait]
 impl ObjectStore for PausedStore {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
-        if self.failing.load(Ordering::SeqCst) {
+        if self.failing.load(Ordering::SeqCst) || (self.failing_tombs.load(Ordering::SeqCst) && location.as_ref().ends_with(".purged")) {
             return Err(object_store::Error::Generic { store: "PausedStore", source: "the store refuses writes".into() });
         }
         if self.clogged.load(Ordering::SeqCst) && payload.content_length() >= BLOCK as usize {
@@ -890,6 +892,94 @@ async fn a_rollback_gets_a_volume_out_of_the_refusal_a_torn_record_after_a_faile
     n0.write(3, 0xA3).await;
     n0.drain(&vol).await;
     assert_eq!(n0.read(3).await, 0xA3);
+}
+
+/// node0 was down while node1 took the volume over. Its restart finds a writer mark that is not its own: it was replaced, which is `superseded`
+/// (the holder releases it), not `cache_lost` (an operator would be told to roll back a volume another node owns), and so again after a second
+/// restart over the directory the first one removed.
+#[tokio::test]
+async fn a_node_replaced_while_down_answers_superseded() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let config = n0.config(&vol).await;
+    n1.take_over(&s3, &vol, 2).await;
+
+    let mut n0 = n0;
+    for _ in 0..2 {
+        n0 = n0.restart(&s3).await;
+        n0.router.boot_recover(config.clone()).await;
+        let (status, body) = n0.call(Method::GET, &vol, "", "").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with("superseded:"), "{body}");
+    }
+    let (status, body) = n0.call(Method::DELETE, &vol, "", "&generation=1&lease_revision=0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(n0.router.withheld_answer("vol").is_none(), "the node holds nothing of it");
+}
+
+/// A damaged `.node-holder` matters only where the answer turns on it: a head above the held token and marked by another writer already says
+/// superseded.
+#[tokio::test]
+async fn a_damaged_node_holder_does_not_hide_a_takeover() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let config = n0.config(&vol).await;
+    n1.take_over(&s3, &vol, 2).await;
+    let holder = n0.dir.path().join(".node-holder");
+    let mut bytes = std::fs::read(&holder).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&holder, bytes).unwrap();
+
+    let n0 = n0.restart(&s3).await;
+    n0.router.boot_recover(config).await;
+    let (status, body) = n0.call(Method::GET, &vol, "", "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().starts_with("superseded:"), "{body}");
+}
+
+/// Another node's purge claimed the volume while node0 still served it with unpublished writes. Nothing node0 holds can ever be published: its
+/// tag says `superseded`, and its detach releases the export and says what it dropped.
+#[tokio::test]
+async fn a_purged_volumes_holder_is_answered_superseded_and_released() {
+    let s3 = bucket();
+    let paused = PausedStore::over(&s3);
+    let claiming: Arc<dyn ObjectStore> = paused.clone();
+    let (n0, n1) = (node(1, &s3).await, node(2, &claiming).await);
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+    let (status, body) = n0.call(Method::POST, &vol, "/snapshot", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    n0.write(2, 0xA2).await;
+    paused.failing_tombs.store(true, Ordering::SeqCst);
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert!(!status.is_success(), "{status} {body}");
+
+    let (status, body) = n0.request(Method::POST, format!("/api/exports/vol/tag?pool={}&inc={}", vol.pool, vol.inc), r#"{"tag": "t"}"#.to_string()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().starts_with("superseded:"), "{body}");
+
+    let (status, body) = n0.call(Method::DELETE, &vol, "", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dropped_blocks"].as_u64(), Some(1), "{body}");
+    assert!(n0.router.get_handler("vol").await.is_none());
+}
+
+/// A purge that finished left no head: the holder's tag still says `superseded`.
+#[tokio::test]
+async fn a_tag_of_a_purged_volume_answers_superseded() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = n0.request(Method::POST, format!("/api/exports/vol/tag?pool={}&inc={}", vol.pool, vol.inc), r#"{"tag": "t"}"#.to_string()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().starts_with("superseded:"), "{body}");
 }
 
 impl Node {

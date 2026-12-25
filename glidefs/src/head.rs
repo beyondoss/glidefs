@@ -1152,7 +1152,8 @@ impl HeadHandle {
         let io = Io::new(&*self.store, &self.key, vec![], Body::default());
         let Some(f) = io.read().await? else { return Err(Error::Gone) };
         let stored = *f.head();
-        if stored.inc != _st.v_own.head().inc {
+        // A head claimed by a purge is gone to its writer: its token (`MAX`) is no newer holder's.
+        if stored.inc != _st.v_own.head().inc || stored.life == HeadLife::Purging {
             return Err(Error::Gone);
         }
         if glidefs_kernels::fence_kernel::attach_fence(stored.tok, held) == glidefs_kernels::fence_kernel::Fence::Reject {
