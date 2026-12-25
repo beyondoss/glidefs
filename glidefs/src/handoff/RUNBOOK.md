@@ -25,7 +25,7 @@ Possible reasons (`AbortReason` variants in `handoff::protocol`):
 - `NoCommonStrategy` — neither side advertises a usable cutover strategy. Currently impossible (CRH always available); would indicate a build with PIOD-only and the other side unaware.
 - `WarmingFailed` — successor's WARMING (foyer open, S3 prefetch, router build) errored. Detail string says why. Common cause: bad config file or unreachable S3.
 - `ExportMismatch` — the successor could not adopt an export the predecessor lists. Each entry is `name: cause` (no head, a head that could not be read or did not answer in 10 s, another device size, a token below the predecessor's). Fix what the cause names.
-- `export recovery still pending on predecessor` — the predecessor is retrying a withheld export. Resolve the boot error and retry once all exports have recovered.
+- `export recovery still pending on predecessor: <names>` — the predecessor is retrying a withheld export that a successor would not find: a static export that never opened on this node, or one that is open and lacks only its block device. Resolve its error (or purge it) and retry. Any other withheld export does not block a handoff.
 - `FreezeFailed` — predecessor failed to fsync a WAL during freeze. Usually disk-error territory — check `dmesg` and SSD health.
 
 ## Symptom: `handoff complete outcome=RevivedFromFailedHandoff`

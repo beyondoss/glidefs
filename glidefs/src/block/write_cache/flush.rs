@@ -13,7 +13,7 @@ use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
 use crate::block::state::{Active, Draining};
 
-use super::inner::{CacheInner, is_zero_block};
+use super::inner::{Baselines, CacheInner, is_zero_block};
 use super::{CacheError, FlushStats, SnapshotResult, WriteCache};
 
 /// Result of CPU-heavy flush computation (pread + crc32 + blake3 + lz4).
@@ -57,11 +57,10 @@ enum BlockResult {
 /// Phase 2 (sequential): within-batch dedup via seen_hashes (cheap hash-set insertions).
 ///
 /// All blocks in `snapshot` have already been claimed (CAS DIRTY→SYNCING).
-/// CRC verification uses the ephemeral `crcs` HashMap (computed pre-rotation)
-/// and state discrimination:
-/// - CRC mismatch + state == SYNCING → SSD corruption or stale CRC from write
-///   between pre-pass and rotation (block retries next cycle)
-/// - CRC mismatch + state != SYNCING → concurrent write re-dirtied the block
+/// `crcs` are the baselines of the bytes in the flushing file, taken in the rotation's own critical section, so no write makes one stale: a
+/// mismatch means the file no longer holds what was written.
+/// - state == SYNCING → SSD corruption; the block stays dirty and a cut fails
+/// - state != SYNCING → a later write re-dirtied the block; the next pass takes what it left
 fn compute_flush_batch(
     inner: &CacheInner,
     snapshot: &[usize],
@@ -134,9 +133,8 @@ fn compute_flush_batch(
                                 crc_mismatched: true,
                             });
                         }
-                        // A newer write already re-recorded a baseline for this
-                        // block (map was drained empty before rotation): the
-                        // drained one was stale, not the data. A write race.
+                        // A write after the rotation is already on its way to
+                        // this block (it recorded a baseline of its own).
                         let raced = inner.page_crcs.contains_key(&(chunk_index as u32));
                         debug!(
                             chunk_index,
@@ -238,24 +236,25 @@ fn compute_flush_batch(
     })
 }
 
-/// Drain per-page CRC32C baselines captured at pwrite time.
+/// Take the per-page CRC32C baselines captured at pwrite time, leaving the map empty.
 ///
-/// Drain per-page CRC32C baselines captured at pwrite time.
-///
-/// Removes all entries from the DashMap, returning them for verification.
-/// The DashMap shrinks back to empty after each flush cycle.
+/// The caller holds the data-file write lock and swaps the file before it lets go. Every writer lands its bytes and records (or, zero-copy,
+/// clears) their baseline under one hold of the read lock, so what is taken here is of exactly the bytes in the file being swapped out. Taken
+/// before the lock, a write in between made a good block look corrupt, and one that only cleared a baseline left nothing to tell the race by.
 fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
     let mut map = HashMap::with_capacity(inner.page_crcs.len());
     // retain() with always-false predicate: removes every entry, giving
     // us ownership of the values. Locks each shard once.
     inner.page_crcs.retain(|key, value| {
-        map.insert(*key as usize, value.clone());
+        map.insert(*key as usize, std::mem::take(value));
         false // remove
     });
     map
 }
 
-/// Flush passes a snapshot / drain flush may take to get a skip-free cut.
+/// Flush passes a snapshot / drain flush may take to get a skip-free cut, and the times either may start over after a [`CacheError::SlotLost`]: a
+/// compaction names its pack at the head's next slot and swaps it in without the flush lock, so a commit in between leaves a name no later commit
+/// may carry. That commit wrote nothing and the manifest is the head's again, so the whole of it is run again rather than answered as an error.
 const PUBLISH_FLUSH_PASSES: usize = 3;
 
 
@@ -334,13 +333,13 @@ impl WriteCache<Active> {
 
     /// One flush: the data files, the marker and the WAL, the directory, as the plan says.
     fn flush_once(&self) -> Result<(), CacheError> {
-        use glidefs_kernels::durability::flush_plan;
+        use glidefs_kernels::durability::{FlushStep, flush_next, flush_plan};
         // The plan and its syncs run under the rotation gate: a rotation (the data-file write lock) cannot move acknowledged writes
         // from the active file to the rotated file between the two.
         let df = self.inner.data_file.read();
         let rotated = self.inner.flushing_file.lock().clone();
         let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
-        let plan = flush_plan(
+        let mut left = flush_plan(
             rotated.is_some(),
             self.inner.rotated_synced.load(Ordering::Acquire),
             dir_epoch,
@@ -351,21 +350,30 @@ impl WriteCache<Active> {
         // durable every entry appended by then, including a write's that landed after these syncs began and whose data is not durable (H-2):
         // the marker tells recovery which records it may trust (`durability::replay_action`).
         let next_seq = self.inner.sequence.current() + 1;
-        if plan.sync_active {
-            df.sync_all(&self.inner.local_sync, SyncOf::Data)?;
-        }
-        if plan.sync_rotated {
-            if let Some(rotated) = &rotated {
-                rotated.sync_all(&self.inner.local_sync, SyncOf::Rotated)?;
-                self.inner.rotated_synced.store(true, Ordering::Release);
+        loop {
+            match flush_next(left) {
+                FlushStep::Active => {
+                    df.sync_all(&self.inner.local_sync, SyncOf::Data)?;
+                    left.sync_active = false;
+                }
+                FlushStep::Rotated => {
+                    if let Some(rotated) = &rotated {
+                        rotated.sync_all(&self.inner.local_sync, SyncOf::Rotated)?;
+                        self.inner.rotated_synced.store(true, Ordering::Release);
+                    }
+                    left.sync_rotated = false;
+                }
+                FlushStep::Dir => {
+                    self.inner.sync_cache_dir(dir_epoch)?;
+                    left.sync_dir = false;
+                }
+                FlushStep::Wal => {
+                    self.inner.wal.append_marker(next_seq)?;
+                    self.inner.wal.sync(&self.inner.local_sync)?;
+                    left.sync_wal = false;
+                }
+                FlushStep::Done => break,
             }
-        }
-        if plan.sync_wal {
-            self.inner.wal.append_marker(next_seq)?;
-            self.inner.wal.sync(&self.inner.local_sync)?;
-        }
-        if plan.sync_dir {
-            self.inner.sync_cache_dir(dir_epoch)?;
         }
         debug!("local flush complete");
         Ok(())
@@ -1407,7 +1415,8 @@ impl WriteCache<Active> {
     /// there are dirty blocks.
     ///
     /// Takes `flush_lock`: a checkpoint never runs while a flush rotates, uploads or evicts, so its snapshot is taken between a flush's
-    /// steps and the model's atomic Checkpoint step (`durability::Vol`) is the code's. A flush that checkpoints itself calls
+    /// steps and the model's atomic Checkpoint step (`durability::Vol`) is the code's. It may run while the blocks of a flush that stopped for an
+    /// attach wait SYNCING in the flushing file: it names them so, as one after a failed copy back does. A flush that checkpoints itself calls
     /// [`checkpoint_locked`](Self::checkpoint_locked).
     pub async fn checkpoint(&self) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
@@ -1452,7 +1461,7 @@ impl WriteCache<Active> {
                 // The predecessor saves the block-state metadata file: it is the canonical record of what's PRESENT/DIRTY/SYNCING. A successor
                 // writes none until it serves (see `finish_recovery`). The WAL stays (the successor's `replay_wal_tail` reads it).
                 if !super::inner::successor_passive() {
-                    inner.save_block_states(None)?;
+                    inner.save_block_states()?;
                 }
                 debug!("checkpoint: skipping WAL truncate (handoff in progress)");
                 return Ok(());
@@ -1463,14 +1472,13 @@ impl WriteCache<Active> {
             if inner.ckpt_skips.load(std::sync::atomic::Ordering::Relaxed) >= super::inner::CKPT_MAX_SKIPS {
                 // Appends are excluded for the whole closure, so the WAL's length is the same before and after the snapshot.
                 let state = std::cell::Cell::new((0u64, false));
+                // The data file first, then the WAL guard: the order every writer takes them in. The other way round, a rotation or materialization
+                // queued for the data file waits on writers that wait on this guard, and this waits behind it.
+                let df = inner.data_file.read();
                 inner.wal.exclusive_then_truncate(
                     || {
                         let before = inner.wal.len()?;
-                        // Under the WAL guard the data file is taken with a bound: a queued rotation or materialization writer would otherwise wait on
-                        // appenders that wait on this guard. Contended, the checkpoint fails and retries on its timer.
-                        let (_, rename_epoch) = inner
-                            .save_block_states(Some(std::time::Duration::from_millis(100)))
-                            .map_err(std::io::Error::other)?;
+                        let (_, rename_epoch) = inner.save_block_states_with(Some(&df)).map_err(std::io::Error::other)?;
                         state.set((rename_epoch, inner.wal.len()? == before));
                         Ok(())
                     },
@@ -1486,6 +1494,7 @@ impl WriteCache<Active> {
                         ) == Ckpt::Truncate
                     },
                 )?;
+                drop(df);
                 if not_durable(state.get().0) {
                     return Err(CacheError::Io(std::io::Error::other(
                         "checkpoint: metadata rename not durable (directory fsync failed); WAL kept",
@@ -1496,7 +1505,7 @@ impl WriteCache<Active> {
                 return Ok(());
             }
 
-            let (covered_seq, rename_epoch) = inner.save_block_states(None)?;
+            let (covered_seq, rename_epoch) = inner.save_block_states()?;
 
             #[cfg(feature = "test-utils")]
             inner.sync_gate(super::inner::FlushStep::CheckpointAfterSnapshot);
@@ -1590,8 +1599,7 @@ impl WriteCache<Active> {
     /// 4. Store old handle in flushing_file Mutex
     #[cfg_attr(feature = "test-utils", allow(dead_code))]
     pub(crate) fn rotate_data_file(&self) -> Result<(), CacheError> {
-        let (_, ()) = self.rotate_data_file_inner(false)?;
-        Ok(())
+        self.rotate_data_file_inner(false).map(|_| ())
     }
 
     /// Snapshot dirty block indices AND rotate the data file atomically.
@@ -1601,10 +1609,9 @@ impl WriteCache<Active> {
     /// a race where a block becomes dirty (with data in the new active file)
     /// after rotation but is picked up by the CAS scan — compute_flush_batch
     /// would read zeros from the flushing file for that block.
-    #[cfg_attr(feature = "test-utils", allow(dead_code))]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn rotate_and_snapshot(&self) -> Result<Vec<usize>, CacheError> {
-        let (claimed, ()) = self.rotate_data_file_inner(true)?;
-        Ok(claimed)
+        self.rotate_data_file_inner(true).map(|(claimed, _)| claimed)
     }
 
     /// Core rotation logic. If `snapshot` is true, captures dirty block
@@ -1618,8 +1625,8 @@ impl WriteCache<Active> {
     /// the rename may be lost, but crash recovery handles the resulting
     /// state (no flushing file → SYNCING blocks converted to DIRTY).
     ///
-    /// All DIRTY blocks are claimed (CAS DIRTY→SYNCING).
-    fn rotate_data_file_inner(&self, snapshot: bool) -> Result<(Vec<usize>, ()), CacheError> {
+    /// All DIRTY blocks are claimed (CAS DIRTY→SYNCING), and the CRC baselines of their bytes taken ([`drain_page_crcs`]).
+    fn rotate_data_file_inner(&self, snapshot: bool) -> Result<(Vec<usize>, HashMap<usize, Box<[u32]>>), CacheError> {
         let active_path = self.inner.config.data_path();
         let flushing_path = self.inner.config.flushing_path();
 
@@ -1723,16 +1730,16 @@ impl WriteCache<Active> {
         };
 
         // Snapshot dirty blocks: CAS DIRTY→SYNCING under the lock.
-        let claimed = if snapshot {
+        let (claimed, crcs) = if snapshot {
             let mut claimed = Vec::new();
             for idx in self.inner.state_map.iter_with_state(SparseBlockState::DIRTY) {
                 if self.inner.transition_dirty_to_syncing(idx) {
                     claimed.push(idx);
                 }
             }
-            claimed
+            (claimed, drain_page_crcs(&self.inner))
         } else {
-            Vec::new()
+            (Vec::new(), HashMap::new())
         };
 
         // The rename and the new file are directory changes, complete now: they are durable only once a directory fsync covers this count.
@@ -1760,7 +1767,7 @@ impl WriteCache<Active> {
         }
 
         info!("rotated data file for flush");
-        Ok((claimed, ()))
+        Ok((claimed, crcs))
     }
 
     /// Chunked flush: claim dirty blocks via CAS DIRTY→SYNCING, partition by
@@ -1779,6 +1786,43 @@ impl WriteCache<Active> {
         // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         self.resolve_head().await?;
+        // First what a flush that stopped for an attach left claimed; then the cycle below, which every caller counts on for the blocks dirtied since.
+        let resumed = self.resume_kept_claims(content_store, pack_index_cache, volume_manifest, clean_cache).await?;
+        let (mut stats, seq_cutpoint) = self.flush_cycle(content_store, pack_index_cache, volume_manifest, clean_cache).await?;
+        if let Some(resumed) = resumed {
+            stats.add(resumed);
+        }
+        Ok((stats, seq_cutpoint))
+    }
+
+    /// Upload the blocks a flush that stopped for an attach left SYNCING, from the flushing file they are in: no rotation, no copy
+    /// (`flushing_file::held_claims`). One written since has gone back to DIRTY and is left to the next rotation. `None`: nothing was kept.
+    async fn resume_kept_claims(
+        &self,
+        content_store: &ContentStore,
+        pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        clean_cache: Option<&Arc<dyn BlockCache>>,
+    ) -> Result<Option<FlushStats>, CacheError> {
+        use glidefs_kernels::flushing_file::{Held, held_claims};
+        let kept = self.inner.kept_baselines.lock().take();
+        let (Held::Resume, Some(crcs)) = (held_claims(kept.is_some()), kept) else { return Ok(None) };
+        let claimed: Vec<usize> = self.inner.state_map.iter_with_state(crate::block::block_map::SparseBlockState::SYNCING).collect();
+        if claimed.is_empty() {
+            return Ok(None);
+        }
+        info!(blocks = claimed.len(), "taking up the flush an attach stopped");
+        self.upload_claimed(&claimed, content_store, pack_index_cache, volume_manifest, clean_cache, crcs).await.map(Some)
+    }
+
+    /// One flush of what is dirty: rotate, upload, publish, evict.
+    async fn flush_cycle(
+        &self,
+        content_store: &ContentStore,
+        pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        clean_cache: Option<&Arc<dyn BlockCache>>,
+    ) -> Result<(FlushStats, u64), CacheError> {
         let seq_cutpoint = self.inner.sequence.current();
         if glidefs_kernels::durability::nothing_to_flush(self.local_sync_failed(), self.dirty_block_count(), self.syncing_block_count()) {
             return Ok((FlushStats::default(), seq_cutpoint));
@@ -1839,7 +1883,7 @@ impl WriteCache<Active> {
                         }
                     }
                     let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
-                    let stranded = self.requeue_claimed(&claimed);
+                    let stranded = self.requeue_claimed(&claimed).await;
                     if !stranded.is_empty() {
                         return Err(CacheError::FlushStranded { blocks: stranded.len() });
                     }
@@ -1850,12 +1894,10 @@ impl WriteCache<Active> {
             }
         }
 
-        // Drain write-time CRC baselines BEFORE rotation.
-        // These were captured from guest write buffers at pwrite time.
-        let crcs = drain_page_crcs(&self.inner);
-
+        #[cfg(feature = "mut_crcs_before_the_rotation")]
+        let early = drain_page_crcs(&self.inner);
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::AfterCrcPrepass, crcs.len()).await;
+        self.flush_gate(super::inner::FlushStep::BeforeRotation, self.dirty_block_count() as usize).await;
 
         // Snapshot dirty blocks, claim (CAS DIRTY→SYNCING), AND rotate —
         // all under the data_file write lock.
@@ -1873,7 +1915,12 @@ impl WriteCache<Active> {
         // CAS SYNCING→DIRTY in transition_to_dirty, properly re-dirtying
         // the block. promote_syncing_blocks then copies data from
         // flushing→active so the new active file has complete block data.
-        let snapshot = self.rotate_and_snapshot()?;
+        let (snapshot, crcs) = self.rotate_data_file_inner(true)?;
+        #[cfg(feature = "mut_crcs_before_the_rotation")]
+        let crcs = {
+            drop(crcs);
+            early
+        };
 
         #[cfg(feature = "test-utils")]
         self.flush_gate(super::inner::FlushStep::AfterRotation, snapshot.len()).await;
@@ -1889,10 +1936,32 @@ impl WriteCache<Active> {
 
         info!(dirty_blocks = snapshot.len(), seq_cutpoint, "starting flush");
 
+        let stats = self.upload_claimed(&snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, Arc::new(crcs)).await?;
+        Ok((stats, seq_cutpoint))
+    }
+
+    /// Upload and publish the blocks of `snapshot`, which are SYNCING in the flushing file, and settle them when that fails: stopped for an attach
+    /// they stay as they are, with their baselines, and the next flush goes on from there ([`Self::resume_kept_claims`]); after any other failure
+    /// they are given back.
+    async fn upload_claimed(
+        &self,
+        snapshot: &[usize],
+        content_store: &ContentStore,
+        pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        clean_cache: Option<&Arc<dyn BlockCache>>,
+        crcs: Baselines,
+    ) -> Result<FlushStats, CacheError> {
         let result = self
-            .flush_dirty_body(&snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, crcs)
+            .flush_dirty_body(snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, Arc::clone(&crcs))
             .await;
 
+        if let Err(CacheError::AttachWaits) = &result {
+            // The attach has waited for the uploads to stop, and waits for nothing else: a copy of gigabytes back to the active file held it for
+            // minutes.
+            *self.inner.kept_baselines.lock() = Some(crcs);
+            return result;
+        }
         if let Err(flush_err) = &result {
             // A `SlotLost` gives back exactly the blocks `restage_plan` returned; a block the stored head names stays as the pass left it
             // (SYNCING, with the flushing file) and the next pass's flushing-file recovery settles it. Any other failure gives back every claim.
@@ -1901,9 +1970,9 @@ impl WriteCache<Active> {
                     let plan: std::collections::HashSet<u64> = restage.iter().copied().collect();
                     snapshot.iter().copied().filter(|b| plan.contains(&(*b as u64))).collect()
                 }
-                _ => snapshot.clone(),
+                _ => snapshot.to_vec(),
             };
-            let stranded = self.requeue_claimed(&give_back);
+            let stranded = self.requeue_claimed(&give_back).await;
             if !stranded.is_empty() {
                 // Both the upload failed and the SSD copy of these blocks failed: their data exists only in the flushing file. They stay
                 // SYNCING and the flushing file stays, owned by the cache (`flush_kernel::Event::Stranded`: a stranded block never leaves
@@ -1924,84 +1993,23 @@ impl WriteCache<Active> {
             }
         }
 
-        result.map(|stats| (stats, seq_cutpoint))
+        result
     }
 
-    /// Give back the blocks a flush claimed and could not store: copy each still-SYNCING block's data from the flushing file to the active
-    /// file and hand it back DIRTY and logged ([`CacheInner::hand_back`](super::inner::CacheInner::hand_back)), under the data-file write
-    /// lock, so no write interleaves. Returns the blocks whose copy failed: still SYNCING, their data only in the flushing file.
-    ///
-    /// Lock ordering: data_file.write() THEN flushing_file.lock() (as `sync_read_local_block`).
-    fn requeue_claimed(&self, snapshot: &[usize]) -> Vec<usize> {
+    /// Give back the blocks a flush claimed and could not store: every still-SYNCING one goes back to the active file as DIRTY, on a blocking
+    /// thread and beside guest I/O ([`CacheInner::give_back`](super::inner::CacheInner::give_back)). Returns the blocks whose copy failed: still
+    /// SYNCING, their data only in the flushing file. The copies are not synced here: the flushing file stays until they are
+    /// (`flushing_file::unlink_verdict`, `retire_flushing_file`).
+    async fn requeue_claimed(&self, snapshot: &[usize]) -> Vec<usize> {
+        // A flush can be aborted at any await: the thread then stops at the block it is on.
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _stop_with_the_flush = stop.clone().drop_guard();
+        let (inner, blocks) = (Arc::clone(&self.inner), snapshot.to_vec());
+        if let Err(e) = crate::task::spawn_blocking_named("give-back", move || inner.give_back(&blocks, &stop)).await {
+            error!(error = %e, "giving back the blocks of a failed flush did not finish: the rest stay SYNCING in the flushing file");
+        }
         use crate::block::block_map::SparseBlockState;
-        use std::os::unix::fs::FileExt;
-        let block_size = self.inner.config.block_size;
-        let drained = self.inner.drain();
-        let df = drained.file();
-        let mut recovered = std::collections::HashSet::with_capacity(snapshot.len());
-        let mut stranded = Vec::new();
-        let mut copied_now: Vec<usize> = Vec::new();
-        let ff = self.inner.flushing_file.lock();
-        for &idx in snapshot {
-            if self.inner.state_map.get(idx) != SparseBlockState::SYNCING {
-                // Already re-dirtied by a concurrent write: its data is in the active file.
-                recovered.insert(idx);
-                continue;
-            }
-            let offset = idx as u64 * block_size as u64;
-            let valid_bytes = std::cmp::min(block_size as u64, self.inner.config.device_size.saturating_sub(offset)) as usize;
-            if valid_bytes == 0 {
-                recovered.insert(idx);
-                continue;
-            }
-            #[cfg(test)]
-            if self.inner.copy_fault.lock().contains(&idx) {
-                stranded.push(idx);
-                continue;
-            }
-            let copied = match ff.as_ref() {
-                Some(ff) => {
-                    let mut buf = vec![0u8; valid_bytes];
-                    match ff.read_exact_at(&mut buf, offset).and_then(|()| df.write_all_at(&buf, offset)) {
-                        Ok(()) => {
-                            self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
-                            true
-                        }
-                        Err(e) => {
-                            warn!(block = idx, error = %e, "copy from the flushing file to the active file failed");
-                            false
-                        }
-                    }
-                }
-                None => false,
-            };
-            if copied {
-                recovered.insert(idx);
-                copied_now.push(idx);
-            } else {
-                stranded.push(idx);
-            }
-        }
-        // The copies are in the page cache. Sync them now, under the write lock (no copy lands meanwhile): a block re-dirtied here must be
-        // durable in the active file before a checkpoint can list it DIRTY, because recovery keeps the active file's bytes for a block the
-        // `.meta` lists DIRTY after a rotation (`flushing_file::recopy_verdict`). A failed sync leaves the copied blocks SYNCING (stranded).
-        if !copied_now.is_empty() {
-            let c = self.inner.copied_epoch.load(Ordering::Acquire);
-            match df.sync_all(&self.inner.local_sync, SyncOf::Data) {
-                Ok(()) => {
-                    self.inner.synced_epoch.fetch_max(c, Ordering::AcqRel);
-                }
-                Err(e) => {
-                    warn!(error = %e, "sync after copying blocks back from the flushing file failed; they stay SYNCING");
-                    for idx in copied_now {
-                        recovered.remove(&idx);
-                        stranded.push(idx);
-                    }
-                }
-            }
-        }
-        self.inner.hand_back(&drained, recovered);
-        stranded
+        snapshot.iter().copied().filter(|&idx| self.inner.state_map.get(idx) == SparseBlockState::SYNCING).collect()
     }
 
     /// The verdict `flushing_file::unlink_verdict` over the live counters. The caller holds `flush_lock`: nothing claims or evicts while it
@@ -2078,7 +2086,7 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         clean_cache: Option<&Arc<dyn BlockCache>>,
-        crcs: HashMap<usize, Box<[u32]>>,
+        crcs: Baselines,
     ) -> Result<FlushStats, CacheError> {
         // Partition dirty blocks by chunk
         let mut per_chunk: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -2140,7 +2148,6 @@ impl WriteCache<Active> {
         let mut total_stats = FlushStats::default();
         let mut flushed_blocks: Vec<usize> = Vec::new();
         let mut staged_appends: Vec<(u32, crate::block::pack_ref::PackRef, Option<u32>)> = Vec::new();
-        let crcs = Arc::new(crcs);
 
         // Pipelined flush: compute batches sequentially (needs flushing file),
         // upload packs concurrently via FuturesUnordered. Each chunk's upload
@@ -2175,6 +2182,10 @@ impl WriteCache<Active> {
                     Some(result) = in_flight.next(), if !in_flight.is_empty() => uploaded.push(result),
                 }
             };
+            // As below, before the next chunk is read and sent.
+            if self.inner.flush_lock.attach_waits().now_or_never().is_some() {
+                return Err(CacheError::AttachWaits);
+            }
 
             total_stats.blocks_claimed += batch.stats.blocks_claimed;
             total_stats.blocks_deduped += batch.stats.blocks_deduped;
@@ -2191,7 +2202,8 @@ impl WriteCache<Active> {
             // since no guest write triggered promote-on-write for them.
             // Blocks already DIRTY (re-dirtied by guest write) were promoted
             // by the write path — don't overwrite active with stale data.
-            {
+            // Nothing skipped (every healthy batch): the write lock is not taken, which would wait for every write in flight.
+            if !batch.skipped.is_empty() {
                 // Lock ordering: data_file.write() THEN flushing_file.lock()
                 // (same order as sync_read_local_block to avoid deadlock).
                 let drained = self.inner.drain();
@@ -2404,9 +2416,14 @@ impl WriteCache<Active> {
             }
         }
 
-        // Wait for remaining in-flight uploads.
-        while let Some(result) = in_flight.next().await {
-            uploaded.push(result);
+        // Wait for remaining in-flight uploads, unless an attach waits for the lock this flush holds. Nothing names these packs yet, so they are
+        // given up like those of a failed flush: dropped (`BoundedMultipart` aborts what it had begun). Their blocks stay claimed.
+        while !in_flight.is_empty() {
+            tokio::select! {
+                biased;
+                () = self.inner.flush_lock.attach_waits() => return Err(CacheError::AttachWaits),
+                Some(result) = in_flight.next() => uploaded.push(result),
+            }
         }
         for result in uploaded {
             let (chunk_idx, pack_id, live, index_entries) = result?;
@@ -2723,9 +2740,13 @@ impl WriteCache<Active> {
         use glidefs_kernels::cut_publish::{pass_verdict, Verdict};
         let mut pass = 1;
         loop {
-            let (stats, seq) = self
-                .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, None)
-                .await?;
+            let (stats, seq) = match self.flush_dirty_inner(content_store, pack_index_cache, volume_manifest, None).await {
+                Err(CacheError::SlotLost { .. }) if pass < max_passes => {
+                    pass += 1;
+                    continue;
+                }
+                flushed => flushed?,
+            };
             // Unexplained mismatch = possible cache-file corruption: retrying would re-read the same bytes with no baseline and upload
             // them; only write races are retried. A pass that never rotated flushed nothing. The kernel decides
             // (`cut_publish::thm_a_published_cut_holds_every_write_acked_before_it`).
@@ -2768,23 +2789,29 @@ impl WriteCache<Active> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = _flush_guard.hold();
-        let (stats, _seq_cutpoint) = self
-            .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
-            .await
-            // A pass the flushing file stopped for good says so: a drain ends on it (`detach_handoff::drain_err`).
-            .map_err(|e| match e {
-                CacheError::FlushBlocked | CacheError::FlushStranded { .. } if self.rotation_stuck() => CacheError::FlushStuck,
-                e => e,
-            })?;
-        if stats.packs_uploaded == 0 {
+        let mut starts = 1;
+        loop {
+            let (stats, _seq_cutpoint) = self
+                .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
+                .await
+                // A pass the flushing file stopped for good says so: a drain ends on it (`detach_handoff::drain_err`).
+                .map_err(|e| match e {
+                    CacheError::FlushBlocked | CacheError::FlushStranded { .. } if self.rotation_stuck() => CacheError::FlushStuck,
+                    e => e,
+                })?;
+            if stats.packs_uploaded > 0 {
+                return Ok(stats);
+            }
             // No packs uploaded → atomic flush skipped its internal sync.
             // Push the manifest unconditionally so the export is
             // discoverable by cold readers.
             // The idle path (nothing dirty, nothing uploaded) reaches the manifest PUT without the atomic flush's retry loop; a fenced
             // publish still reports `Fenced`, not a raw ETag mismatch.
-            self.publish_live(content_store, volume_manifest).await?;
+            match self.publish_live(content_store, volume_manifest).await {
+                Err(CacheError::SlotLost { .. }) if starts < PUBLISH_FLUSH_PASSES => starts += 1,
+                published => return published.map(|_| stats),
+            }
         }
-        Ok(stats)
     }
 
     /// Take a point-in-time snapshot.
@@ -2872,6 +2899,7 @@ impl WriteCache<Active> {
         // What the cut's W-cut left in the head: the recheck judges the fresh head against it.
         let mut commit = CutCommit { inc: 0, published: 0, man: 0, ver: 0 };
         let (mut cut, mut next) = start(Req { owned: owner.is_some() });
+        let mut starts = 1;
         loop {
             let obs = match next {
                 Next::Flush => {
@@ -2917,6 +2945,12 @@ impl WriteCache<Active> {
                             Obs::Err
                         }
                     },
+                    // The commit wrote nothing, and nor has the cut: it starts over ([`PUBLISH_FLUSH_PASSES`]).
+                    Err(CacheError::SlotLost { .. }) if starts < PUBLISH_FLUSH_PASSES => {
+                        starts += 1;
+                        (cut, next) = start(Req { owned: owner.is_some() });
+                        continue;
+                    }
                     Err(e) => {
                         error = Some(e);
                         Obs::Err

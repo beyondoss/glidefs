@@ -57,7 +57,7 @@ proptest! {
                 super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
             let s3_data = cache2
-                .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+                .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
                 .await
                 .unwrap();
             prop_assert_eq!(s3_data.as_ref(), &data[..], "S3 read mismatch");
@@ -103,7 +103,7 @@ proptest! {
                 super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
             let s3_data = cache2
-                .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+                .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
                 .await
                 .unwrap();
             prop_assert_eq!(s3_data.as_ref(), &expected[..], "S3 should have last write");
@@ -158,7 +158,7 @@ proptest! {
             for (&block_idx, expected) in &block_data {
                 let offset = block_idx * BLOCK_SIZE as u64;
                 let s3_data = cache2
-                    .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+                    .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
                     .await
                     .unwrap();
                 prop_assert_eq!(
@@ -213,7 +213,7 @@ proptest! {
                 super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
             let s3_data = cache2
-                .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+                .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
                 .await
                 .unwrap();
             prop_assert_eq!(
@@ -278,7 +278,7 @@ proptest! {
 
             // Read unwritten block
             let data = cache
-                .read(offset, BLOCK_SIZE, clean_cache.as_ref(), &pack_index_cache, &volume_manifest, &content_store, &metrics)
+                .read(offset, BLOCK_SIZE, &clean_cache, &pack_index_cache, &volume_manifest, &content_store, &metrics)
                 .await
                 .unwrap();
 
@@ -320,7 +320,7 @@ proptest! {
                 super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
             let read_data = cache2
-                .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+                .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
                 .await
                 .unwrap();
 
@@ -377,7 +377,7 @@ async fn test_multi_batch_writes() {
     for (block_idx, data) in &expected {
         let offset = block_idx * BLOCK_SIZE as u64;
         let read_data = cache2
-            .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+            .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
             .await
             .unwrap();
         assert_eq!(
@@ -407,7 +407,7 @@ async fn test_alternating_read_write() {
         } else {
             // Read (should get last written value or zeros)
             let _ = cache
-                .read(offset, BLOCK_SIZE, clean_cache.as_ref(), &pack_index_cache, &volume_manifest, &content_store, &metrics)
+                .read(offset, BLOCK_SIZE, &clean_cache, &pack_index_cache, &volume_manifest, &content_store, &metrics)
                 .await
                 .unwrap();
         }
@@ -442,7 +442,7 @@ async fn test_device_boundary() {
         super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
     let read_data = cache2
-        .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
+        .read(offset, BLOCK_SIZE, &clean_cache2, &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
         .await
         .unwrap();
     assert_eq!(read_data.as_ref(), &data[..]);

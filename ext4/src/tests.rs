@@ -297,7 +297,7 @@ fn test_replace() {
         TestFile::new_link("link", "file2"),
         TestFile::new_file("file2", File { mode: 0o600, ..Default::default() }),
         TestFile::new_file("nolinks", File::default()),
-        TestFile::new_link("nolinks", "file").with_error(), // would orphan
+        TestFile::new_link("nolinks", "file"),
         TestFile::new_file("onelink", File::default()),
         TestFile::new_link("onelink2", "onelink"),
         TestFile::new_link("onelink", "file"),

@@ -221,7 +221,7 @@ fn bench_sequential_reads(c: &mut Criterion) {
                                 .read(
                                     i as u64 * BLOCK_SIZE as u64,
                                     BLOCK_SIZE,
-                                    cold_cache.as_ref(),
+                                    &cold_cache,
                                     &harness.pack_index_cache,
                                     &harness.volume_manifest,
                                     &harness.content_store,

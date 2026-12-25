@@ -142,10 +142,12 @@ jobs:
       contents: write
 
     steps:
-      - name: Download all artifacts
+      - name: Download the binaries
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          # The gate's jobs store their output in this run too; only the binaries are released.
+          pattern: glidefs-*
 
       - name: Prepare release files
         run: |
@@ -175,10 +177,12 @@ jobs:
       contents: read
 
     steps:
-      - name: Download all artifacts
+      - name: Download the binaries
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          # The gate's jobs store their output in this run too; only the binaries are released.
+          pattern: glidefs-*
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4

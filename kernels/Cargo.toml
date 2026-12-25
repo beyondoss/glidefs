@@ -34,10 +34,11 @@ mut_attempts_retries_permanent = []
 mut_backoff_uncapped = []
 # mut_alreadyexists_is_present: see kernels/src/pack_put.rs
 mut_alreadyexists_is_present = []
-# mut_request_unbounded, mut_request_bound_never_grows, mut_request_any_success_relaxes: see kernels/src/request_bound.rs
+# mut_request_unbounded, mut_request_bound_never_grows, mut_request_any_success_relaxes, mut_request_waits_out_the_peak: see kernels/src/request_bound.rs
 mut_request_unbounded = []
 mut_request_bound_never_grows = []
 mut_request_any_success_relaxes = []
+mut_request_waits_out_the_peak = []
 # mut_absent_after_conflict_is_ok: see kernels/src/pack_put.rs
 mut_absent_after_conflict_is_ok = []
 # mut_marker_released_unnamed: see kernels/src/marker_release.rs
@@ -295,6 +296,8 @@ mut_h4_today = []
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.
 mut_d7b_today = []
+# A FLUSH writes its marker and syncs the WAL before it syncs the directory.
+mut_flush_marker_before_directory = []
 # A write is admitted on a fenced or degraded export (the zero-copy path).
 mut_w1_today = []
 # A failed sync of the data files or the WAL leaves no trace (origin/main): the next FLUSH answers Ok.

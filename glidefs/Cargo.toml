@@ -546,6 +546,9 @@ mut_alreadyexists_is_present = ["glidefs-kernels/mut_alreadyexists_is_present"]
 mut_request_unbounded = ["glidefs-kernels/mut_request_unbounded"]
 mut_request_bound_never_grows = ["glidefs-kernels/mut_request_bound_never_grows"]
 mut_request_any_success_relaxes = ["glidefs-kernels/mut_request_any_success_relaxes"]
+mut_request_waits_out_the_peak = ["glidefs-kernels/mut_request_waits_out_the_peak"]
+# A request is waited for by its own bytes, not by what the link carries: `parts_that_share_a_slow_link_are_all_waited_for`.
+mut_request_bound_ignores_the_link = []
 mut_absent_after_conflict_is_ok = ["glidefs-kernels/mut_absent_after_conflict_is_ok"]
 mut_marker_released_unnamed = ["glidefs-kernels/mut_marker_released_unnamed"]
 mut_marker_try_dropped = ["glidefs-kernels/mut_marker_try_dropped"]
@@ -580,6 +583,7 @@ mut_d9_today = ["glidefs-kernels/mut_d9_today"]
 mut_h4_today = ["glidefs-kernels/mut_h4_today"]
 mut_d7_today = ["glidefs-kernels/mut_d7_today"]
 mut_d7b_today = ["glidefs-kernels/mut_d7b_today"]
+mut_flush_marker_before_directory = ["glidefs-kernels/mut_flush_marker_before_directory"]
 mut_w1_today = ["glidefs-kernels/mut_w1_today"]
 mut_failed_sync_forgotten = ["glidefs-kernels/mut_failed_sync_forgotten"]
 mut_publish_before_sync = ["glidefs-kernels/mut_publish_before_sync"]
@@ -715,6 +719,10 @@ mut_closed_gc_outside_lock = []
 # The crash replay's directory-ahead-of-head states (`tests/g4_crash_replay`): an attach persists no id for the mark it sets / refuses a directory ahead of a clear mark.
 mut_attach_mark_not_persisted = []
 mut_attach_dir_ahead_refused = []
+# A late create or attach opens the volume, and marks its head, before the fence refuses it.
+mut_open_before_the_fence = []
+mut_crcs_before_the_rotation = []
+mut_failed_write_keeps_its_crc = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
 g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
@@ -860,6 +868,12 @@ mut_promote_trailer_source_ignores_move = ["glidefs-kernels/mut_promote_trailer_
 
 mut_promote_retries_forever = ["glidefs-kernels/mut_promote_retries_forever"]
 mut_exists_retries_put = ["glidefs-kernels/mut_exists_retries_put"]
+# A read-ahead window (`block/read_window.rs`) hands its blocks over only once all of it has arrived: `a_read_waits_for_its_own_block_and_not_for_the_window` must fail.
+mut_window_handed_over_whole = []
+# A read waits for a read-ahead window however slow the link is: `a_read_asks_for_its_own_block_when_the_link_cannot_carry_the_window` must fail.
+mut_window_never_too_slow = []
+# A flush does not hear that an attach waits for its lock, so a wake waits for the whole upload: `an_attach_does_not_wait_for_an_upload` must fail.
+mut_attach_waits_for_upload = []
 
 [dependencies]
 glidefs-kernels = { path = "../kernels" }

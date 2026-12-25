@@ -1,10 +1,13 @@
-//! Every request to the object store is waited for no longer than `glidefs_kernels::request_bound` says for the bytes it carries.
+//! Every request to the object store is waited for no longer than `glidefs_kernels::request_bound` says for what the link carries meanwhile.
 //!
 //! An export's `flush_lock` is held across its uploads and an attach takes it, so one request whose reply is lost must not be waited for as
 //! long as the store client's request timeout (300 s by default). [`BoundedStore`] wraps the daemon's data store (`ExportRouter::new`, so every
 //! export's store shares what the link has shown) and the S3 head reads (`ObjectMetaStore`); head writes and DynamoDB requests have their own
 //! 10 s client bound (`metastore::HEAD_WRITE_TIMEOUT`). The one-shot CLI commands (bless, push, gc) hold no attach up and have no next try to
 //! wait longer on, so their data store is not wrapped.
+//!
+//! Requests in flight together share the link: 16 parts of 8 MiB on 37 Mbit/s are all answered after 29 s, none sooner. So [`Link`] keeps the load
+//! (the bytes of every request in flight) and when a request last left, and a try is given up by those, never by its own bytes alone.
 //!
 //! * A write (PUT, multipart create/part/complete/abort, DELETE, copy, a listing's next page) is tried once. Given up, it is an error its
 //!   caller handles as it does any store error: the flush backs off and runs again under the same names, the next try waiting longer
@@ -13,6 +16,8 @@
 //!   been spent on it: one lost reply costs one bound, and a read never fails sooner than the longest request timeout.
 //!
 //! A GET's body is read inside the try (`GetResult` carries it whole), so a reply that stops half way is given up like one that never starts.
+//! A GET marked [`AsItArrives`] is the exception: its caller takes the body as it comes, each piece waited for as above, and one not answered
+//! ends the stream with that error. Its caller asks again if it needs to (`read_window`).
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -37,41 +42,110 @@ pub fn given_up() -> u64 {
     GIVEN_UP.load(Ordering::Relaxed)
 }
 
-/// What one store's link has last shown, shared by every request of the store.
+/// One store's link, shared by every request of the store.
 #[derive(Debug, Default)]
-struct Link(parking_lot::Mutex<Option<Slow>>);
+struct Link(parking_lot::Mutex<LinkState>);
+
+#[derive(Debug, Default)]
+struct LinkState {
+    /// What the link has last shown (`None`: nothing yet).
+    slow: Option<Slow>,
+    /// The bytes of every request in flight.
+    load: u64,
+    /// When a request that carried bytes last left the link, answered or not.
+    left_at: Option<Instant>,
+}
+
+/// Set on `GetOptions::extensions`: the body is wanted as it arrives, not whole.
+#[derive(Clone, Copy, Debug)]
+pub struct AsItArrives;
+
+/// A request on the link: its bytes are part of the load until this is dropped, however the request ends.
+struct OnLink {
+    link: Arc<Link>,
+    bytes: u64,
+    since: Instant,
+}
+
+impl OnLink {
+    /// `n` of its bytes are in.
+    fn arrived(&mut self, n: u64) {
+        let n = n.min(self.bytes);
+        self.bytes -= n;
+        let mut state = self.link.0.lock();
+        state.load -= n;
+        state.left_at = Some(Instant::now());
+    }
+
+    /// The load now, and the seconds since a request last left the link or this one was sent.
+    fn look(&self) -> (u64, u64) {
+        // Mutation `mut_request_bound_ignores_the_link`: a request is waited for as if it had the link to itself.
+        if cfg!(feature = "mut_request_bound_ignores_the_link") {
+            return (self.bytes, self.since.elapsed().as_secs());
+        }
+        let state = self.link.0.lock();
+        let quiet_since = state.left_at.map_or(self.since, |at| at.max(self.since));
+        (state.load, quiet_since.elapsed().as_secs())
+    }
+}
+
+impl Drop for OnLink {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut state = self.link.0.lock();
+            state.load -= self.bytes;
+            state.left_at = Some(Instant::now());
+        }
+    }
+}
 
 impl Link {
     fn get(&self) -> Slow {
-        self.0.lock().unwrap_or(rb::FAST)
+        self.0.lock().slow.unwrap_or(rb::FAST)
+    }
+
+    fn enter(self: &Arc<Self>, bytes: u64) -> OnLink {
+        self.0.lock().load += bytes;
+        OnLink { link: Arc::clone(self), bytes, since: Instant::now() }
     }
 
     /// One try of a request carrying `bytes`: `None` when it is given up (counted, logged, and the next try waits longer).
-    async fn attempt<T>(&self, op: &'static str, at: &Path, bytes: u64, at_most: u64, fut: impl Future<Output = Result<T>>) -> Option<Result<T>> {
+    async fn attempt<T>(self: &Arc<Self>, op: &'static str, at: &Path, bytes: u64, at_most: u64, fut: impl Future<Output = Result<T>>) -> Option<Result<T>> {
         let level = self.get().level;
-        let secs = rb::bound_secs(bytes, level).min(at_most);
-        let started = Instant::now();
-        match tokio::time::timeout(Duration::from_secs(secs), fut).await {
-            Ok(r) => {
-                // An error reply is a reply: it says nothing about how long bytes take, so only a success is learned from.
-                if r.is_ok() {
-                    let mut link = self.0.lock();
-                    *link = Some(rb::after_success(link.unwrap_or(rb::FAST), bytes, started.elapsed().as_secs()));
+        let on = self.enter(bytes);
+        let mut fut = std::pin::pin!(fut);
+        let (mut peak, mut elapsed) = (0, 0);
+        loop {
+            // The load changes as others come and go, so it is looked at each second.
+            match tokio::time::timeout_at(on.since + Duration::from_secs(elapsed + 1), &mut fut).await {
+                Ok(r) => {
+                    // An error reply is a reply: it says nothing about how long bytes take, so only a success is learned from.
+                    if r.is_ok() {
+                        let mut state = self.0.lock();
+                        state.slow = Some(rb::after_success(state.slow.unwrap_or(rb::FAST), bytes, on.since.elapsed().as_secs()));
+                    }
+                    return Some(r);
                 }
-                Some(r)
-            }
-            Err(_) => {
-                let mut link = self.0.lock();
-                *link = Some(rb::after_expiry(link.unwrap_or(rb::FAST), level, bytes));
-                GIVEN_UP.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(op, key = %at, bytes, waited_secs = secs, "an object store request was not answered in its bound: given up");
-                None
+                Err(_) => {
+                    elapsed = on.since.elapsed().as_secs();
+                    let (load, quiet) = on.look();
+                    peak = load.max(peak);
+                    if elapsed < at_most && !rb::given_up(elapsed, peak, quiet, load, level) {
+                        continue;
+                    }
+                    let mut state = self.0.lock();
+                    state.slow = Some(rb::after_expiry(state.slow.unwrap_or(rb::FAST), level, peak));
+                    drop(state);
+                    GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(op, key = %at, bytes, link_bytes = peak, waited_secs = elapsed, "an object store request was not answered in its bound: given up");
+                    return None;
+                }
             }
         }
     }
 
     /// A request tried once.
-    async fn once<T>(&self, op: &'static str, at: &Path, bytes: u64, fut: impl Future<Output = Result<T>>) -> Result<T> {
+    async fn once<T>(self: &Arc<Self>, op: &'static str, at: &Path, bytes: u64, fut: impl Future<Output = Result<T>>) -> Result<T> {
         self.attempt(op, at, bytes, CAP_SECS, fut).await.unwrap_or_else(|| Err(unanswered(op, at)))
     }
 }
@@ -91,15 +165,19 @@ impl BoundedStore {
         Self { inner, link: Arc::default() }
     }
 
-    /// One try of a GET: the headers, then the body, each within the bound of what it carries. `None`: given up.
+    /// One try of a GET: the headers, then the body, each within its bound. `None`: given up.
     async fn get_once(&self, location: &Path, options: GetOptions, left: u64) -> (Option<Result<GetResult>>, u64) {
         let started = Instant::now();
-        let head = options.head;
+        let (head, as_it_arrives) = (options.head, options.extensions.get::<AsItArrives>().is_some());
         let reply = match self.link.attempt("get", location, 0, left, self.inner.get_opts(location, options)).await {
             Some(Ok(reply)) if !head => reply,
             other => return (other, started.elapsed().as_secs()),
         };
         let (meta, range, attributes) = (reply.meta.clone(), reply.range.clone(), reply.attributes.clone());
+        if as_it_arrives {
+            let payload = GetResultPayload::Stream(self.pieces(location, range.end - range.start, reply.into_stream()));
+            return (Some(Ok(GetResult { payload, meta, range, attributes })), started.elapsed().as_secs());
+        }
         let left = left.saturating_sub(started.elapsed().as_secs()).max(1);
         let body = self.link.attempt("get", location, range.end - range.start, left, reply.bytes()).await;
         let whole = body.map(|b| {
@@ -111,6 +189,18 @@ impl BoundedStore {
             })
         });
         (whole, started.elapsed().as_secs())
+    }
+
+    /// A body of `bytes`, passed on as it comes. What is still to come is part of the link's load.
+    fn pieces(&self, location: &Path, bytes: u64, body: BoxStream<'static, Result<Bytes>>) -> BoxStream<'static, Result<Bytes>> {
+        let mut on = self.link.enter(bytes);
+        bounded_pages(Arc::clone(&self.link), location.clone(), "get", body)
+            .inspect(move |piece| {
+                if let Ok(piece) = piece {
+                    on.arrived(piece.len() as u64);
+                }
+            })
+            .boxed()
     }
 }
 
@@ -240,7 +330,7 @@ mod tests {
     /// level where it is, so it lands, and keeps landing with no further try given up.
     #[tokio::test(start_paused = true)]
     async fn a_small_success_does_not_shorten_a_slow_upload() {
-        let link = Link::default();
+        let link = Arc::new(Link::default());
         let at = Path::from("p");
         let mut failed = 0;
         while link.once("put", &at, 5 << 20, takes(25)).await.is_err() {
@@ -253,5 +343,81 @@ mod tests {
         // The same size answered fast says the link is fast again.
         link.once("put", &at, 5 << 20, takes(0)).await.unwrap();
         assert_eq!(link.get(), rb::FAST);
+    }
+
+    /// A link that carries `rate` bytes a second in all, shared evenly by the transfers in flight.
+    struct Pipe {
+        rate: u64,
+        active: AtomicU64,
+    }
+
+    impl Pipe {
+        fn new(rate: u64) -> Self {
+            Self { rate, active: AtomicU64::new(0) }
+        }
+
+        async fn carry(&self, bytes: u64) -> Result<()> {
+            self.active.fetch_add(1, Ordering::Relaxed);
+            let _gone = OnDrop(|| {
+                self.active.fetch_sub(1, Ordering::Relaxed);
+            });
+            let mut left = bytes;
+            while left > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                left = left.saturating_sub(self.rate / 10 / self.active.load(Ordering::Relaxed));
+            }
+            Ok(())
+        }
+    }
+
+    struct OnDrop<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// `n` parts sent at once; how many were given up.
+    async fn parts_given_up(link: &Arc<Link>, pipe: &Pipe, n: usize) -> usize {
+        let at = Path::from("p");
+        let sent = (0..n).map(|_| link.once("put_part", &at, rb::PART_BYTES, pipe.carry(rb::PART_BYTES)));
+        futures::future::join_all(sent).await.iter().filter(|r| r.is_err()).count()
+    }
+
+    /// 16 parts at once on a 37 Mbit/s uplink: each takes 29 s because the others do, and none is given up, on the first try and on every one after
+    /// a smaller flush went through quickly.
+    #[tokio::test(start_paused = true)]
+    async fn parts_that_share_a_slow_link_are_all_waited_for() {
+        let (link, pipe) = (Arc::new(Link::default()), Pipe::new(37_000_000 / 8));
+        for _ in 0..3 {
+            assert_eq!(parts_given_up(&link, &pipe, 6).await, 0);
+            assert_eq!(parts_given_up(&link, &pipe, 16).await, 0);
+        }
+        assert_eq!(link.0.lock().load, 0, "a request that ended is no longer load");
+    }
+
+    /// A link at half the rate the bound assumes: the first 16 are given up, the next 16 are waited for, and a part that goes through alone in
+    /// between does not take that wait back.
+    #[tokio::test(start_paused = true)]
+    async fn a_lone_part_does_not_shorten_the_wait_of_sixteen() {
+        let (link, pipe) = (Arc::new(Link::default()), Pipe::new(rb::BYTES_PER_SEC / 2));
+        assert_eq!(parts_given_up(&link, &pipe, 16).await, 16);
+        assert_eq!(link.0.lock().load, 0, "a request that was given up is no longer load");
+        link.once("put", &Path::from("p"), rb::PART_BYTES, pipe.carry(rb::PART_BYTES)).await.expect("a part alone fits its bound");
+        assert_eq!(parts_given_up(&link, &pipe, 16).await, 0);
+    }
+
+    /// One reply of 16 is lost on a fast link: it is given up one part's bound after the others are done, inside the 30 s an attach's caller waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_reply_among_many_is_given_up_soon_after_the_others_are_done() {
+        let (link, pipe) = (Arc::new(Link::default()), Pipe::new(128 << 20));
+        let at = Path::from("p");
+        let started = Instant::now();
+        let lost = link.once("put_part", &at, rb::PART_BYTES, std::future::pending::<Result<()>>());
+        let (lost, others) = tokio::join!(lost, parts_given_up(&link, &pipe, 15));
+        assert!(lost.is_err());
+        assert_eq!(others, 0);
+        let waited = started.elapsed().as_secs();
+        assert!((18..=21).contains(&waited), "waited {waited} s");
     }
 }

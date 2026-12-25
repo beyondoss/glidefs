@@ -440,6 +440,7 @@ impl WriteCache<Initializing> {
             staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            attached: std::sync::atomic::AtomicBool::new(false),
             newer_owner: std::sync::atomic::AtomicBool::new(false),
             stranded_counted: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
@@ -451,6 +452,7 @@ impl WriteCache<Initializing> {
                 gate
             },
             page_crcs: dashmap::DashMap::new(),
+            kept_baselines: parking_lot::Mutex::new(None),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
@@ -749,6 +751,7 @@ impl WriteCache<Initializing> {
             staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            attached: std::sync::atomic::AtomicBool::new(false),
             newer_owner: std::sync::atomic::AtomicBool::new(false),
             stranded_counted: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
@@ -760,6 +763,7 @@ impl WriteCache<Initializing> {
                 gate
             },
             page_crcs: dashmap::DashMap::new(),
+            kept_baselines: parking_lot::Mutex::new(None),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),

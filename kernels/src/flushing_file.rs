@@ -1174,6 +1174,28 @@ pub fn skipped_block(p: Phase, ff: Presence, c: Copy) -> (r: Skip)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// The blocks a flush left claimed
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// What the next flush does with the blocks an earlier one left SYNCING in the flushing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Upload them from the flushing file, with no rotation and no copy.
+    Resume,
+    /// Copy them back to the active file: they go with the next rotation.
+    GiveBack,
+}
+
+/// `baselines`: the flush that claimed them stopped its uploads for an attach and left the CRC baselines of the bytes it rotated. Without them
+/// nothing can tell a rotted flushing file from what the guest wrote, so the blocks are not uploaded from it.
+pub fn held_claims(baselines: bool) -> (r: Held)
+    ensures
+        (r is Resume) <==> baselines,
+{
+    if baselines { Held::Resume } else { Held::GiveBack }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // A block given back
 // ---------------------------------------------------------------------------------------------------------------------------------
 

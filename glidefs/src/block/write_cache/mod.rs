@@ -121,6 +121,40 @@ pub struct FlushStats {
     pub rotation_blocked: bool,
 }
 
+impl FlushStats {
+    /// Count another pass of the same flush.
+    fn add(&mut self, other: FlushStats) {
+        let FlushStats {
+            blocks_claimed,
+            blocks_deduped,
+            blocks_cas_failed,
+            blocks_crc_mismatched,
+            blocks_crc_raced,
+            crc_entries_drained,
+            crc_unique_blocks,
+            blocks_cross_deduped,
+            packs_uploaded,
+            packs_skipped,
+            bytes_uploaded,
+            touched_chunks,
+            rotation_blocked,
+        } = other;
+        self.blocks_claimed += blocks_claimed;
+        self.blocks_deduped += blocks_deduped;
+        self.blocks_cas_failed += blocks_cas_failed;
+        self.blocks_crc_mismatched += blocks_crc_mismatched;
+        self.blocks_crc_raced += blocks_crc_raced;
+        self.crc_entries_drained += crc_entries_drained;
+        self.crc_unique_blocks += crc_unique_blocks;
+        self.blocks_cross_deduped += blocks_cross_deduped;
+        self.packs_uploaded += packs_uploaded;
+        self.packs_skipped += packs_skipped;
+        self.bytes_uploaded += bytes_uploaded;
+        self.touched_chunks.extend(touched_chunks);
+        self.rotation_blocked |= rotation_blocked;
+    }
+}
+
 /// The index entry a cut writes (`cut_plan::Next::PutIx`).
 #[derive(Debug, Clone)]
 pub struct CutIndex {

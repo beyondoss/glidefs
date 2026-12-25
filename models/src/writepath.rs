@@ -27,16 +27,17 @@
 //! **Not modelled on day one** (the PR body repeats this): a handoff (the WAL lock, freeze, successor passive mode) waits for #367; fencing and
 //! degraded exports; the SSD-full refusal; V1 WALs and their rewrite; CLEAN blocks (a block is NOT_PRESENT, DIRTY or SYNCING); sub-block
 //! writes (every write is a whole block); more than one volume, or more than one head incarnation; the head protocol's slots, DynamoDB
-//! spills, SlotLost (its own model is `v51.rs`); the checkpoint timer (a checkpoint runs only as a flush cycle's step); stranded blocks (a
+//! spills, SlotLost (its own model is `v51.rs`); the checkpoint timer, but for a checkpoint between a flush that stopped for an attach and the next (otherwise a
+//! checkpoint runs only as a flush cycle's step); stranded blocks (a
 //! failed copy-back); a WAL truncate that is lost by the crash (its records would all be at or below the `.meta`'s sequence); recovery's WAL
 //! rewrite is atomic and its rename durable.
 use crate::store::{Body, Cond, Key, Op, Reply, Store};
 use glidefs_kernels::durability::{
     self as dur, Admit, Ckpt, Group, GroupState, Mark, Recover, RecoverFacts, Record, Tally, Transport, WriteFacts, checkpoint_data_plan, checkpoint_verdict,
-    decode_io, flush_marker, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
+    FlushPlan, FlushStep, decode_io, flush_marker, flush_next, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
 };
 use glidefs_kernels::flush_kernel::{self, Event, Phase};
-use glidefs_kernels::flushing_file::{self, Presence, Recopy, Rotate, Unlink, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
+use glidefs_kernels::flushing_file::{self, Held, Presence, Recopy, Rotate, Unlink, held_claims, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
 use glidefs_kernels::manifest_cover;
 use glidefs_kernels::promote::{self, CopyV, ReadV};
 use glidefs_kernels::write_order::{self, ObEv};
@@ -137,11 +138,12 @@ struct Dir {
     meta: Option<Meta>,
 }
 
-/// A directory change: a rotation (the active file renamed to the flushing name, a new one created), the flushing file unlinked, the
-/// `.meta` renamed into place.
+/// A directory change: a rotation's two (the active file renamed to the flushing name, then a new one created under the active name; a crash
+/// may keep the first alone), the flushing file unlinked, the `.meta` renamed into place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DirOp {
-    Rotate(u8),
+    Rename,
+    Create(u8),
     Unlink,
     Meta(Meta),
 }
@@ -171,10 +173,11 @@ impl Disk {
 
 fn apply(d: &mut Dir, op: DirOp) {
     match op {
-        DirOp::Rotate(new) => {
+        DirOp::Rename => {
             d.flushing = Some(d.active);
-            d.active = new;
+            d.active = NOFILE;
         }
+        DirOp::Create(new) => d.active = new,
         DirOp::Unlink => d.flushing = None,
         DirOp::Meta(m) => d.meta = Some(m),
     }
@@ -275,11 +278,19 @@ struct Guest {
 // The daemon
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// A FLUSH's run (`flush_once`), one stage per step.
+impl Run {
+    fn next(&self) -> FlushStep {
+        let [sync_active, sync_rotated, sync_wal, sync_dir] = self.left;
+        flush_next(FlushPlan { sync_active, sync_rotated, sync_wal, sync_dir })
+    }
+}
+
+/// A FLUSH's run (`flush_once`). Stages: 0 the plan, 1 the next sync the kernel names, 2 and 3 the WAL sync begun and done, 4 the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Run {
     stage: u8,
-    plan: [bool; 4],
+    /// What is left of the plan: active, rotated, WAL, directory.
+    left: [bool; 4],
     next_seq: u8,
     cap_epoch: u8,
     covers: u8,
@@ -303,7 +314,10 @@ enum Bg {
     HeadPut,
     WaitHead,
     Evict(bool),
+    /// The flush failed: the next claimed block goes back to the active file (or none is left).
     Fail,
+    /// A block given back turned DIRTY: its record is appended next.
+    FailLog(u8),
     CkSnap,
     CkData,
     CkRename,
@@ -351,6 +365,16 @@ struct Dmn {
     copied_at_sync: u8,
     ck_done: bool,
     pack_id: u8,
+    paused: Paused,
+}
+
+/// The claims of a flush that stopped for an attach, kept with their CRC baselines for the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Paused {
+    No,
+    Kept,
+    /// A checkpoint ran since.
+    Checkpointed,
 }
 
 /// Recovery (`WriteCache::open`), one step per effect.
@@ -396,6 +420,7 @@ pub struct S {
     timeouts: u8,
     fails: u8,
     cycles: u8,
+    attaches: u8,
     sess: u8,
 }
 
@@ -411,6 +436,9 @@ pub struct Wp {
     pub timeouts: u8,
     pub fails: u8,
     pub cycles: u8,
+    /// How many attaches stop a flush's uploads (`CutLock::attach_waits`). Each leaves the claimed blocks where they are, and one checkpoint may run
+    /// before the next flush takes them up.
+    pub attaches: u8,
     /// Check D3 (the liveness hook).
     pub liveness: bool,
     /// The directory fsync after retiring the flushing file may fail (finding F1: the next rotation used to go on and rewrite the marker; it now
@@ -438,11 +466,15 @@ pub enum A {
     StoreTimeout,
     OrphanLand(u8),
     OrphanDrop(u8),
+    /// An attach waits for the flush lock: the flush stops uploading.
+    Attach,
+    /// The checkpoint timer, between a stopped flush and the one that takes it up.
+    Checkpoint,
 }
 
 impl Wp {
     pub fn new(script: Vec<GOp>, transport: Transport) -> Wp {
-        Wp { script, transport, crashes: 0, timeouts: 0, fails: 0, cycles: 0, liveness: true, unlink_sync_fails: true }
+        Wp { script, transport, crashes: 0, timeouts: 0, fails: 0, cycles: 0, attaches: 0, liveness: true, unlink_sync_fails: true }
     }
     pub fn crashes(mut self, n: u8) -> Wp {
         self.crashes = n;
@@ -458,6 +490,10 @@ impl Wp {
     }
     pub fn cycles(mut self, n: u8) -> Wp {
         self.cycles = n;
+        self
+    }
+    pub fn attaches(mut self, n: u8) -> Wp {
+        self.attaches = n;
         self
     }
     pub fn unlink_sync_fails(mut self, on: bool) -> Wp {
@@ -509,6 +545,7 @@ impl S {
             timeouts: m.timeouts,
             fails: m.fails,
             cycles: m.cycles,
+            attaches: m.attaches,
             sess: 1,
         }
     }
@@ -569,6 +606,7 @@ impl Dmn {
             copied_at_sync: 0,
             ck_done: false,
             pack_id: 0,
+            paused: Paused::No,
         }
     }
 
@@ -653,6 +691,19 @@ impl Model for Wp {
                 n.disk = img;
                 n.sess += 1;
                 n.start_recovery();
+            }
+            A::Attach => {
+                // Site::WpAttachStops: nothing names the pack yet; the claimed blocks stay SYNCING in the flushing file.
+                n.attaches = n.attaches.checked_sub(1)?;
+                n.orphans.extend(n.req.take());
+                let d = n.dmn()?;
+                d.paused = Paused::Kept;
+                d.bg = Bg::Idle;
+            }
+            A::Checkpoint => {
+                let d = n.dmn()?;
+                d.paused = Paused::Checkpointed;
+                d.bg = Bg::CkSnap;
             }
             A::Rc => n.recover_step(self)?,
             a => n.run_step(self, a)?,
@@ -739,7 +790,7 @@ impl Wp {
             return;
         }
         out.push(A::Fl { fail: false });
-        if s.fails > 0 && (r.stage == 5 || r.stage == 6) {
+        if s.fails > 0 && (r.stage == 3 || r.stage == 1 && r.next() == FlushStep::Dir) {
             out.push(A::Fl { fail: true });
         }
     }
@@ -753,6 +804,12 @@ impl Wp {
                 out.push(A::Bg { fail: true });
             }
         };
+        if s.attaches > 0 && matches!(d.bg, Bg::PackPut | Bg::WaitPack) {
+            out.push(A::Attach);
+        }
+        if d.bg == Bg::Idle && d.paused == Paused::Kept {
+            out.push(A::Checkpoint);
+        }
         match d.bg {
             Bg::Idle => {
                 if s.cycles > 0 && s.req.is_none() {
@@ -765,8 +822,8 @@ impl Wp {
                     go(out);
                 }
             }
-            Bg::Got | Bg::RotB | Bg::CkSnap | Bg::CkData | Bg::CkRename | Bg::CkTrunc | Bg::Retire | Bg::RetireSync => go(out),
-            Bg::RotA | Bg::Evict(_) | Bg::Fail => {
+            Bg::Got | Bg::RotB | Bg::CkSnap | Bg::CkData | Bg::CkRename | Bg::CkTrunc | Bg::Retire | Bg::RetireSync | Bg::Fail | Bg::FailLog(_) => go(out),
+            Bg::RotA | Bg::Evict(_) => {
                 if !readers {
                     go(out);
                 }
@@ -1133,7 +1190,7 @@ impl S {
         if v == Group::Lead {
             // Site::WpStart: `Lead` means none runs; the kernel starts one.
             d.group.0.start()?;
-            d.fl = Some(Run { stage: 0, plan: [false; 4], next_seq: 0, cap_epoch: 0, covers: 0, ok: true, rot: NOFILE });
+            d.fl = Some(Run { stage: 0, left: [false; 4], next_seq: 0, cap_epoch: 0, covers: 0, ok: true, rot: NOFILE });
         }
         Some(v)
     }
@@ -1204,61 +1261,61 @@ impl S {
             0 => {
                 // Site::WpFlushPlan: the plan, taken under the rotation gate.
                 let p = flush_plan(d.rot.is_some(), d.rot_synced, d.dir_epoch as u64, d.dir_synced as u64);
-                r.plan = [p.sync_active, p.sync_rotated, p.sync_wal, p.sync_dir];
+                r.left = [p.sync_active, p.sync_rotated, p.sync_wal, p.sync_dir];
                 r.next_seq = d.seq + 1;
                 r.cap_epoch = d.dir_epoch;
                 r.rot = d.rot.unwrap_or(NOFILE);
             }
-            1 => {
-                // Site::WpSyncActive
-                if r.plan[0] {
+            1 => match r.next() {
+                FlushStep::Active => {
+                    // Site::WpSyncActive
                     fsync(&mut disk.ino[d.act as usize]);
+                    r.left[0] = false;
+                    r.stage = 0;
                 }
-            }
-            2 => {
-                // Site::WpSyncRotated
-                if r.plan[1] && r.rot != NOFILE {
-                    fsync(&mut disk.ino[r.rot as usize]);
-                    d.rot_synced = true;
+                FlushStep::Rotated => {
+                    // Site::WpSyncRotated
+                    if r.rot != NOFILE {
+                        fsync(&mut disk.ino[r.rot as usize]);
+                        d.rot_synced = true;
+                    }
+                    r.left[1] = false;
+                    r.stage = 0;
                 }
-            }
-            3 => {
-                // Site::WpMarker: a marker over every record whose data the syncs above made durable.
-                if r.plan[2] {
+                FlushStep::Dir => {
+                    // Site::WpDirSync
+                    if fail {
+                        r.ok = false;
+                        r.stage = 3;
+                    } else {
+                        sync_dir(d, disk, r.cap_epoch);
+                        r.left[3] = false;
+                        r.stage = 0;
+                    }
+                }
+                FlushStep::Wal => {
+                    // Site::WpMarker: a marker over every record whose data the syncs above made durable.
                     if let Some(below) = flush_marker(r.next_seq as u64, d.marker_below as u64) {
                         disk.wal.push(Rec { blk: MARKER, seq: below as u8, started: d.w_started, done: d.w_done, sess: d.sess, hole: false });
                         d.marker_below = d.marker_below.max(below as u8);
                     }
+                    r.left[2] = false;
                 }
-            }
-            4 => {
+                FlushStep::Done => r.stage = 3,
+            },
+            2 => {
                 // Site::WpWalSync: counted as begun before the fdatasync.
-                if r.plan[2] {
-                    d.w_started += 1;
-                    r.covers = disk.wal.len() as u8;
-                }
+                d.w_started += 1;
+                r.covers = disk.wal.len() as u8;
             }
-            5 => {
-                if r.plan[2] {
-                    if fail {
-                        r.ok = false;
-                    } else {
-                        disk.wal_dur = disk.wal_dur.max(r.covers.min(disk.wal.len() as u8));
-                        d.w_done += 1;
-                    }
-                }
-                if !r.ok {
-                    r.stage = 6;
-                }
-            }
-            6 => {
-                // Site::WpDirSync
-                if r.plan[3] {
-                    if fail {
-                        r.ok = false;
-                    } else {
-                        sync_dir(d, disk, r.cap_epoch);
-                    }
+            3 => {
+                if fail {
+                    r.ok = false;
+                } else {
+                    disk.wal_dur = disk.wal_dur.max(r.covers.min(disk.wal.len() as u8));
+                    d.w_done += 1;
+                    // Back to stage 1 for what is left.
+                    r.stage = 0;
                 }
             }
             _ => {
@@ -1290,7 +1347,16 @@ impl S {
                 d.snap = 0;
             }
             Bg::Got => {
-                d.bg = if disk.vdir().flushing.is_some() { Bg::Retire } else { Bg::RotA };
+                // Site::WpHeldClaims: what a flush that stopped for an attach left claimed is uploaded from the flushing file, with no rotation.
+                let kept = std::mem::replace(&mut d.paused, Paused::No) != Paused::No;
+                d.bg = if held_claims(kept) == Held::Resume && d.syncing() > 0 {
+                    d.snap = (0..NB).filter(|&b| ph(d.ph[b]) == Phase::Syncing).fold(0, |s, b| s | 1 << b);
+                    Bg::PackPut
+                } else if disk.vdir().flushing.is_some() {
+                    Bg::Retire
+                } else {
+                    Bg::RotA
+                };
             }
             Bg::RotA => {
                 // Site::WpRotVerdict: under the write lock, the kernel's verdict over the flushing file and the directory epochs.
@@ -1331,7 +1397,8 @@ impl S {
                     }
                 }
                 d.dir_epoch += 1;
-                disk.pend.push((d.dir_epoch, DirOp::Rotate(new)));
+                disk.pend.push((d.dir_epoch, DirOp::Rename));
+                disk.pend.push((d.dir_epoch, DirOp::Create(new)));
                 d.rot = Some(d.act);
                 d.act = new;
                 d.rot_synced = false;
@@ -1385,29 +1452,30 @@ impl S {
                 d.bg = Bg::CkSnap;
             }
             Bg::Fail => {
-                // Site::WpRequeue: the blocks still SYNCING are copied back to the active file, the copies synced, and given back to the flush.
+                // Site::WpRequeue: the next block still SYNCING is copied back to the active file and made DIRTY, beside guest writes, under the
+                // block's claim: a write that has read the state but not promoted yet finds it changed (`recheck_verdict`), as beside another write.
                 let rot = d.rot?;
-                let back: Vec<usize> = (0..NB).filter(|&b| d.snap >> b & 1 == 1 && ph(d.ph[b]) == Phase::Syncing).collect();
-                for &b in &back {
-                    let v = disk.ino[rot as usize][b].vol;
-                    put(&mut disk.ino[d.act as usize][b], v);
-                    d.copied = d.copied.saturating_add(1);
-                }
-                if !back.is_empty() {
-                    fsync(&mut disk.ino[d.act as usize]);
-                    d.synced = d.copied;
-                }
-                for &b in &back {
-                    let records = flushing_file::handback_records(ph(d.ph[b]));
-                    d.ph[b] = pc(flush_kernel::step(Phase::Syncing, Event::Requeue));
-                    // Site::WpRequeueLog: a block given back is logged.
-                    if records {
-                        d.seq += 1;
-                        disk.wal.push(Rec { blk: b as u8, seq: d.seq, started: d.w_started, done: d.w_done, sess: d.sess, hole: false });
+                match (0..NB).find(|&b| d.snap >> b & 1 == 1 && ph(d.ph[b]) == Phase::Syncing) {
+                    Some(b) => {
+                        let v = disk.ino[rot as usize][b].vol;
+                        put(&mut disk.ino[d.act as usize][b], v);
+                        d.copied = d.copied.saturating_add(1);
+                        d.unlogged = write_order::obligation_after(d.unlogged as usize, ObEv::Enter) as u8;
+                        d.ph[b] = pc(flush_kernel::step(Phase::Syncing, Event::Write));
+                        d.bg = Bg::FailLog(b as u8);
+                    }
+                    None => {
+                        d.ck_done = true;
+                        d.bg = Bg::Retire;
                     }
                 }
-                d.ck_done = true;
-                d.bg = Bg::Retire;
+            }
+            Bg::FailLog(b) => {
+                // The block's record, appended after it turned DIRTY (Site::WpPromote's).
+                d.seq += 1;
+                disk.wal.push(Rec { blk: b, seq: d.seq, started: d.w_started, done: d.w_done, sess: d.sess, hole: false });
+                d.unlogged = write_order::obligation_after(d.unlogged as usize, ObEv::Settle { ok: true }) as u8;
+                d.bg = Bg::Fail;
             }
             Bg::CkSnap => {
                 // Site::WpCkSnapshot: the sequence and the evictions counted before the states are read.
@@ -1466,7 +1534,8 @@ impl S {
                         r.covers = 0;
                     }
                 }
-                d.bg = Bg::Retire;
+                // The timer's checkpoint retires nothing.
+                d.bg = if d.paused == Paused::No { Bg::Retire } else { Bg::Idle };
             }
             Bg::Retire => {
                 // Site::WpRetire: the kernel's verdict on the flushing file.
@@ -1546,6 +1615,12 @@ impl S {
                 r.unlink = plan.unlink();
                 r.rewrite = plan.rewrite_wal();
                 r.act = dir.active;
+                if r.act == NOFILE {
+                    // A crash kept a rotation's rename and lost the file it created: the open creates an empty one.
+                    r.act = disk.ino.len() as u8;
+                    disk.ino.push([Cell::default(); NB]);
+                    disk.pend.push((1, DirOp::Create(r.act)));
+                }
                 r.flushing = dir.flushing;
                 // The durable marker, else a `.meta` written during the rotation (its rotation sequence), else recovery refuses.
                 let boundary = match disk.rot_marker {

@@ -61,13 +61,15 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         },
         R::ExportNotFound(n) => With(StatusCode::NOT_FOUND, format!("Export '{n}' not found")),
         R::SnapshotNotFound(..) => With(StatusCode::NOT_FOUND, e.to_string()),
+        // A snapshot and a base never change, so a source refused after it was read is a source that is gone.
+        R::ForkSourceChanged { source_name, .. } => With(StatusCode::NOT_FOUND, format!("{SOURCE_NOT_FOUND_PREFIX} {source_name}: {e}")),
         R::SourceNotFound(s) => With(StatusCode::NOT_FOUND, format!("{SOURCE_NOT_FOUND_PREFIX} {s}")),
         R::ManifestMissing(_) => With(StatusCode::NOT_FOUND, format!("{MANIFEST_MISSING_PREFIX} {e}")),
         R::InvalidExportName(n) => With(StatusCode::BAD_REQUEST, format!("Invalid export name '{n}'")),
         R::BaseNotByImage(_) | R::InvalidFromRef(_) => With(StatusCode::BAD_REQUEST, e.to_string()),
         R::StaleRecord(_) => conflict(format!("stale_record: the record of '{name}' is not its current incarnation; re-read it")),
         R::ExpectMismatch(_) => conflict(format!("expect_mismatch: the head of '{name}' is not what the purge expected")),
-        R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::Fenced { .. }
+        R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::BaseHeld(_) | R::Fenced { .. }
         | R::CannotShrink { .. } => {
             conflict(e.to_string())
         }
@@ -81,7 +83,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::DeviceCapacity { .. } => With(StatusCode::INSUFFICIENT_STORAGE, format!("ublk_capacity: {e}")),
         // May pass: the request repeated can succeed. `Resizing` and `Detaching` are read by their text (instd `is_teardown_in_progress`); a
         // `PUT` answers `Resizing` 503 in its own arm. A `Superseded` resident export is closed and opened again by the next `PUT`.
-        R::Resizing(_) | R::Detaching(_) | R::Superseded(_) | R::ForkSourceChanged { .. } | R::DrainIncomplete { .. }
+        R::Resizing(_) | R::Detaching(_) | R::Superseded(_) | R::DrainIncomplete { .. }
         // Failures, not refusals.
         | R::Io(_) | R::ObjectStore(_) | R::Json(_) | R::Manifest(_) | R::ForkRollbackFailed { .. } | R::ShutdownIncomplete { .. }
         | R::OciPull(_) | R::Profile(_) | R::ExportLimitReached { .. } | R::ExportExists(_) | R::PoolRecordMissing(_) => failed(e),
@@ -94,7 +96,7 @@ fn cache_answer(e: &RouterError, c: &CacheError) -> Answer {
         // A writer latched with no newer owner seen refuses with the same variant: that may pass (a re-attach judges it).
         C::Fenced { newer_owner, .. } if says_superseded(Failure::Fenced, *newer_owner) => Superseded { gone: false, why: c.to_string() },
         C::ContentStore(s) => store_answer(c, s),
-        C::HeadMoved => RetryLater(c.to_string()),
+        C::HeadMoved | C::AttachWaits => RetryLater(c.to_string()),
         // The head was written under the cut: nothing is acknowledged, and the request repeated cuts again.
         C::CutRefused { .. } => RetryLater(format!("retry_later: {c}")),
         C::OwnerClosed(_) => conflict(c.to_string()),
@@ -155,6 +157,13 @@ mod tests {
         let resp = refusal("vol", RouterError::CreateNotWritten("vol".into()));
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(resp.headers().contains_key("Retry-After"));
+    }
+
+    /// No retry finds a deleted snapshot again: the caller is told so, as the retry would be.
+    #[test]
+    fn a_fork_whose_source_went_away_is_told_the_source_is_gone() {
+        let e = RouterError::ForkSourceChanged { name: "child".into(), source_name: "src".into() };
+        assert_eq!(refusal("child", e).status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

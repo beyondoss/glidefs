@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -65,6 +66,34 @@ class DM:
         buf = bytearray(hdr + msg)
         with self.lock:
             fcntl.ioctl(self.fd, 0xC138FD0E, buf)
+
+
+def rand_end(entries, p, epoch_end):
+    """Where the writes `rand` may persist at a crash at entry `p` end: the first FUA write after `p`, or the end of the flush epoch.
+
+    A FUA write is logged when it completes, and is durable then. A write logged behind it may have been issued because it was done (glidefs
+    empties its WAL only once the commit of the checkpoint's rename has answered), so it cannot be on the disk without it."""
+    after = (i for i in range(p + 1, epoch_end) if entries[i][2] & LOG_FUA and entries[i][4])
+    return max(p, next(after, epoch_end))
+
+
+WAL_MAGIC = b"GLWAL\0"
+
+
+def wal_cuts(entries, read):
+    """The entries that write the first page of a WAL just emptied: a page that starts with the WAL's magic and holds less than the one before it.
+    The disk has the page then, and the commit of the shorter length may still be ahead: a moment random points all but never land on."""
+    cuts, before = [], 0
+    for i, (_, _, flags, off, dlen, _) in enumerate(entries):
+        if flags & (LOG_MARK | LOG_DISCARD) or not dlen:
+            continue
+        page = read(off, min(dlen, 4096))
+        if page.startswith(WAL_MAGIC):
+            held = len(page.rstrip(b"\0"))
+            if held < before:
+                cuts.append(i)
+            before = held
+    return cuts
 
 
 def parse_log(path):
@@ -138,10 +167,26 @@ def decode_block(b):
 
 # ---------------------------------------------------------------- glidefs process
 
+def new_boot(path):
+    """Write a fresh boot id to `path`. Every crash state is what a power loss left, and the machine that reads it has booted since: under the
+    recording's boot id glidefs takes the state for a restarted daemon's, whose files nothing cut, and refuses the unsynced tail a power loss tears."""
+    with open(path, "w") as f:
+        f.write(f"{uuid.uuid4()}\n")
+    return path
+
+
+def in_boot(boot, cmd):
+    """`cmd`, run with the boot id in the file `boot` (a mount namespace of its own, so nothing else on the machine sees it)."""
+    if boot is None:
+        return cmd
+    return ["unshare", "-m", "sh", "-ec", 'mount --bind "$1" /proc/sys/kernel/random/boot_id; shift; exec "$@"', "sh", boot, *cmd]
+
+
 class Glidefs:
-    def __init__(self, a, name, cache_dir, s3port, port, logfile, zc, create=False):
+    def __init__(self, a, name, cache_dir, s3port, port, logfile, zc, create=False, boot=None):
         # `create`: the recording daemon has no static export (a v5.2 create must name its holder, which only the API's PUT carries,
         # `create_export` in the API); the replays recover the export the recording created, from the cache's pool record and the head.
+        # `boot`: a file holding the boot id this daemon sees (`new_boot`), `None` the machine's own.
         self.a, self.name, self.port, self.logfile, self.create = a, name, port, logfile, create
         cfg = f"""
 [cache]
@@ -185,7 +230,7 @@ nr_queues = 1
         if zc == "off":
             env["GLIDEFS_FORCE_USER_COPY"] = "1"
         self.logf = open(logfile, "ab")
-        self.p = subprocess.Popen([a.glidefs, "run", "-c", self.cfg], env=env, stdout=self.logf, stderr=self.logf,
+        self.p = subprocess.Popen(in_boot(boot, [a.glidefs, "run", "-c", self.cfg]), env=env, stdout=self.logf, stderr=self.logf,
                                   stdin=subprocess.DEVNULL)
         self.dev = None
 
@@ -548,11 +593,14 @@ def replay(a, zc):
     for p in pts:
         for pol in a.policies.split(","):
             jobs.append((p, pol))
+    lfd = os.open(f"{out}/log.img", os.O_RDONLY)
+    cuts = [i for i in wal_cuts(entries, lambda off, n: os.pread(lfd, n, off)) if base_i < i < end_i]
+    rng.shuffle(cuts)
+    jobs += [(p, "all") for p in cuts[:max(8, a.points // 4)]]
     jobs.append((synced_i, "min"))   # the control
     jobs.sort()
-    print(f"[{zc}] log: {len(entries)} entries, {nwin} rotation windows, {len(pts)} points, {len(jobs)} crash states", flush=True)
+    print(f"[{zc}] log: {len(entries)} entries, {nwin} rotation windows, {len(pts)} points, {len(cuts)} WAL cuts, {len(jobs)} crash states", flush=True)
 
-    lfd = os.open(f"{out}/log.img", os.O_RDONLY)
     bimg = f"{SHM}/B.img"
     shutil.rmtree(SHM, ignore_errors=True)
     os.makedirs(SHM)
@@ -606,7 +654,7 @@ def replay(a, zc):
             res["s3_ops"] = cut
             # no leftovers of an earlier run may change what this one sees
             logp = f"{a.out}/zc-{zc}/glidefs-replay-{jobno}.log"
-            g = Glidefs(a, "crash", f"{mnt}/cache", 19600 + k, 19100 + k, logp, zc)
+            g = Glidefs(a, "crash", f"{mnt}/cache", 19600 + k, 19100 + k, logp, zc, boot=new_boot(f"{SHM}/boot_id"))
             try:
                 g.wait_ready()
             except Exception as ex_:
@@ -681,15 +729,15 @@ def replay(a, zc):
         # prefix [0, p] is already the minimal state: what the device was guaranteed to hold at p. `min` is that
         # (before the last FLUSH entry everything; after it only the FUA writes). `rand` also persists a random half of
         # the rest of the epoch, including writes the log placed after p: a legal reordering within one flush epoch
-        # (the oracle asks no more of it than of `min`, so it can only find more).
+        # (the oracle asks no more of it than of `min`, so it can only find more), up to the first FUA write after p (`rand_end`).
         nxt = bisect.bisect_right(flush_pos, p)
         epoch_end = flush_pos[nxt] if nxt < len(flush_pos) else p
         r = random.Random(f"{a.seed}:{p}:{pol}")
-        for i in range(bar, max(p, epoch_end) + 1):
+        for i in range(bar, rand_end(entries, p, epoch_end) + 1):
             fl = entries[i][2]
             if fl & (LOG_MARK | LOG_DISCARD) or not entries[i][4]:
                 continue
-            if (fl & LOG_FUA and i <= p) or (pol == "rand" and r.random() < 0.5):
+            if (i <= p and (fl & LOG_FUA or pol == "all")) or (pol == "rand" and r.random() < 0.5):
                 apply(sfd, i)
         os.close(sfd)
         f = ex.submit(verify, k, p, pol, slot_img, jobno)
@@ -767,7 +815,7 @@ def main():
     ap.add_argument("--fs-mb", dest="fs_mb", type=int, default=2048)
     ap.add_argument("--points", type=int, default=100)
     ap.add_argument("--policies", default="min,rand",
-                    help="min: the log prefix (what the device was guaranteed to hold); rand: min plus a random half of the rest of its flush epoch")
+                    help="min: the log prefix (what the device was guaranteed to hold); rand: min plus a random half of the rest of its flush epoch (`all`, every write logged by the point, is run at the WAL's cuts)")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     a.out = os.path.abspath(a.out)

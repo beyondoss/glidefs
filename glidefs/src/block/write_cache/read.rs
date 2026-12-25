@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -265,7 +266,7 @@ impl WriteCache<Active> {
         &self,
         offset: u64,
         len: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -323,7 +324,7 @@ impl WriteCache<Active> {
         len: usize,
         start_chunk: u64,
         end_chunk: u64,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -458,7 +459,7 @@ impl WriteCache<Active> {
         &self,
         offset: u64,
         len: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -476,7 +477,7 @@ impl WriteCache<Active> {
         &self,
         offset: u64,
         len: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -643,7 +644,7 @@ impl WriteCache<Active> {
     async fn locate_block(
         &self,
         block_index: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -731,7 +732,7 @@ impl WriteCache<Active> {
         let named = resolved.is_some();
         let comp = resolved.map_or(0, |(_, _, _, c)| c);
         let cached_data = match resolved {
-            Some((_, hash, _, c)) if c != 0 => super::super::cache::verified_hit(clean_cache, &hash).await,
+            Some((_, hash, _, c)) if c != 0 => super::super::cache::verified_hit(clean_cache.as_ref(), &hash).await,
             _ => None,
         };
         match read_locate::cold_location(named, comp, cached_data.is_some()) {
@@ -777,7 +778,7 @@ impl WriteCache<Active> {
     pub async fn resolve_block_for_backfill(
         &self,
         claim: &super::flush::MaterializationClaim<'_>,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -792,7 +793,7 @@ impl WriteCache<Active> {
     pub async fn resolve_block_unclaimed(
         &self,
         block_index: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -804,7 +805,7 @@ impl WriteCache<Active> {
     async fn resolve_block(
         &self,
         block_index: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -830,7 +831,7 @@ impl WriteCache<Active> {
     async fn resolve_block_windowed(
         &self,
         block_index: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -848,7 +849,7 @@ impl WriteCache<Active> {
     async fn resolve_block_once(
         &self,
         block_index: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -900,119 +901,90 @@ impl WriteCache<Active> {
         }
     }
 
-    /// Cold-miss fetch with pack-window prefetch — the single implementation
-    /// shared by EVERY cold read path (single-block `resolve_block`, multi-block
-    /// `read()`, and the zero-copy `resolve_read_plan_cold`). This is the fix for
-    /// serial S3 round-trips on cold start: a boot faults hundreds of scattered
-    /// 128 KiB blocks one at a time, and at ~50 ms/GET that serializes into
-    /// seconds. But the S3 pack is dense and POSITIONAL (blocks sorted by
-    /// `chunk_offset`, stored back-to-back) and a boot's working set is clustered
-    /// within it. So for each pack a miss touches we pull a large CONTIGUOUS
-    /// WINDOW (anchored at the lowest requested offset) in ONE range GET and cache
-    /// every block in it; the following scattered faults then hit cache. Returns
-    /// the requested blocks keyed by caller index. Bounded over-fetch = the
-    /// window. Falls back to per-block coalesced fetch for packs with no cached
-    /// index, a ≤1-block window (nothing to amortize), a transient GET error, or
-    /// a request landing past the window.
+    /// Cold-miss fetch with pack-window read-ahead: the single implementation shared by EVERY cold read path (single-block `resolve_block`,
+    /// multi-block `read()`, and the zero-copy `resolve_read_plan_cold`).
+    ///
+    /// A boot faults hundreds of scattered 128 KiB blocks one at a time, and at ~50 ms a GET that serializes into seconds. But a pack is dense
+    /// and POSITIONAL (blocks sorted by `chunk_offset`, stored back-to-back) and a boot's working set is clustered within it. So a miss asks for
+    /// a large CONTIGUOUS WINDOW from its block on in ONE range GET, whose every block is cached as it arrives; the scattered faults that
+    /// follow hit the cache or join the download (`read_window`). A miss waits for its own blocks only, never for the window.
+    ///
+    /// Returns the requested blocks keyed by caller index. Each is fetched by itself for a pack with no cached index, a window of ≤1 block
+    /// (nothing to amortize), a request past the window, a download that failed or skipped a damaged block, and a link too slow to read ahead
+    /// on. `window == 0` never reads ahead (pure demand).
     ///
     /// `entries`: `(caller_index, pack_id, chunk_idx, expected_hash, pack_offset, comp_length)`.
     async fn fetch_with_window(
         entries: &[(usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32)],
         content_store: &ContentStore,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         metrics: Option<&super::super::metrics::ExportMetrics>,
         window: u32,
     ) -> Result<HashMap<usize, Bytes>, CacheError> {
-        use crate::block::block_map::{blake3_128, decompress_block, Blake3Hash};
-        // Pack bytes pulled per cold-miss GET. Production default is
-        // `DEFAULT_READAHEAD_WINDOW_BYTES` (32 MiB); the boot-set replay harness
-        // sweeps it via `WriteCache::set_readahead_window_bytes`. `window == 0`
-        // yields an empty in-window set → every request falls through to the
-        // per-block coalesced fetch (pure demand, no speculative over-fetch).
+        use crate::block::read_window::{PATIENCE, Source, download};
+        type Request = (usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32);
 
         let mut out: HashMap<usize, Bytes> = HashMap::new();
-        // (index, pack_id, chunk_idx, hash, offset, comp_len) for per-block fallback.
-        let mut leftover: Vec<(usize, PackRef, u32, Blake3Hash, u32, u32)> = Vec::new();
+        let mut coming = Vec::new();
+        // What is asked for by itself.
+        let mut leftover: Vec<Request> = Vec::new();
 
-        // Group misses by pack.
-        let mut by_pack: HashMap<(u32, PackRef), Vec<(usize, Blake3Hash, u32, u32)>> = HashMap::new();
-        for &(i, pack_id, chunk_idx, hash, pack_offset, comp_length) in entries {
-            by_pack
-                .entry((chunk_idx, pack_id))
-                .or_default()
-                .push((i, hash, pack_offset, comp_length));
+        let mut by_pack: HashMap<(u32, PackRef), Vec<Request>> = HashMap::new();
+        for &entry in entries {
+            by_pack.entry((entry.2, entry.1)).or_default().push(entry);
         }
 
         for ((chunk_idx, pack_id), reqs) in by_pack {
-            let idx_entries = match pack_index_cache.get_entries(pack_id).await {
-                Some(e) if !e.is_empty() => e,
+            let index = match pack_index_cache.get_entries(pack_id).await {
+                Some(index) if window > 0 => index,
                 _ => {
-                    for &(i, h, off, cl) in &reqs {
-                        leftover.push((i, pack_id, chunk_idx, h, off, cl));
-                    }
+                    leftover.extend(reqs);
                     continue;
                 }
             };
-            let win_start = reqs.iter().map(|t| t.2).min().unwrap_or(0);
-            let win_end = win_start.saturating_add(window);
-            let mut in_win: Vec<&crate::block::pack::PackIndexEntry> = idx_entries
-                .iter()
-                .filter(|e| e.offset >= win_start && e.offset < win_end)
-                .collect();
-            if in_win.len() <= 1 {
-                for &(i, h, off, cl) in &reqs {
-                    leftover.push((i, pack_id, chunk_idx, h, off, cl));
-                }
-                continue;
-            }
-            in_win.sort_by_key(|e| e.offset);
-            let range_start = in_win.first().unwrap().offset;
-            let last = in_win.last().unwrap();
-            let range_len = last.offset + last.comp_length - range_start;
-
-            let pack_bytes = match content_store
-                .get_chunk_block(chunk_idx, pack_id, range_start, range_len)
-                .await
+            let offsets: Vec<u32> = reqs.iter().map(|r| r.4).collect();
+            let (sources, opened) = content_store.windows.sources((chunk_idx, pack_id), &offsets, |from| {
+                let mut blocks: Vec<_> = index.iter().filter(|e| (from..from.saturating_add(window)).contains(&e.offset)).cloned().collect();
+                blocks.sort_by_key(|e| e.offset);
+                blocks
+            });
+            if let Some((entry, blocks)) = opened
+                && let [first, .., last] = &blocks[..]
             {
-                Ok(b) => b,
-                Err(_) => {
-                    for &(i, h, off, cl) in &reqs {
-                        leftover.push((i, pack_id, chunk_idx, h, off, cl));
+                let range = first.offset..last.offset + last.comp_length;
+                let len = u64::from(range.end - range.start);
+                // An open circuit drops the entry: whoever waits asks for itself, and is told.
+                if let Ok(bytes) = content_store.stream_chunk_range(chunk_idx, pack_id, range) {
+                    if let Some(m) = metrics {
+                        m.record_s3_read(len);
                     }
-                    continue;
+                    // A window is a request like any other: what has not arrived within the longest bound of one is given up.
+                    let most = std::time::Duration::from_secs(glidefs_kernels::request_bound::CAP_SECS);
+                    tokio::spawn(tokio::time::timeout(most, download(entry, blocks, bytes, Arc::clone(clean_cache))));
                 }
-            };
-            if let Some(m) = metrics {
-                m.record_s3_read(pack_bytes.len() as u64);
             }
+            for (req, source) in reqs.into_iter().zip(sources) {
+                match source {
+                    Source::Coming(id, block) => coming.push((req, id, block)),
+                    Source::Passed => match crate::block::cache::verified_hit(clean_cache.as_ref(), &req.3).await {
+                        Some(data) => drop(out.insert(req.0, data)),
+                        None => leftover.push(req),
+                    },
+                    Source::Nowhere | Source::Alone => leftover.push(req),
+                }
+            }
+        }
 
-            let want: HashMap<Blake3Hash, usize> = reqs.iter().map(|t| (t.1, t.0)).collect();
-            let mut satisfied: std::collections::HashSet<usize> = std::collections::HashSet::new();
-            for e in in_win {
-                let s = (e.offset - range_start) as usize;
-                let end = s + e.comp_length as usize;
-                if end > pack_bytes.len() {
-                    continue;
-                }
-                let decomp = match decompress_block(&pack_bytes.slice(s..end)) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-                if blake3_128(&decomp) != e.hash {
-                    continue;
-                }
-                let data = Bytes::from(decomp);
-                clean_cache.insert(e.hash, data.clone());
-                if let Some(&i) = want.get(&e.hash) {
-                    out.insert(i, data);
-                    satisfied.insert(i);
-                }
-            }
-            // Any requested block the window didn't cover → per-block fallback.
-            for &(i, h, off, cl) in &reqs {
-                if !satisfied.contains(&i) {
-                    leftover.push((i, pack_id, chunk_idx, h, off, cl));
+        // Mutation `mut_window_never_too_slow`: a read waits for its window however long that takes.
+        let patience = tokio::time::Instant::now() + if cfg!(feature = "mut_window_never_too_slow") { PATIENCE * 3600 } else { PATIENCE };
+        for (req, id, block) in coming {
+            match tokio::time::timeout_at(patience, block).await {
+                Ok(Ok((hash, data))) if hash == req.3 => drop(out.insert(req.0, data)),
+                Ok(_) => leftover.push(req),
+                Err(_) => {
+                    content_store.windows.too_slow(id);
+                    leftover.push(req);
                 }
             }
         }
@@ -1040,7 +1012,7 @@ impl WriteCache<Active> {
     #[allow(clippy::too_many_arguments)]
     async fn fetch_single_block(
         content_store: &ContentStore,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         metrics: Option<&super::super::metrics::ExportMetrics>,
         chunk_idx: u32,
         pack_id: PackRef,
@@ -1095,7 +1067,7 @@ impl WriteCache<Active> {
     async fn fetch_coalesced(
         entries: &[(usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32)],
         content_store: &ContentStore,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         metrics: Option<&super::super::metrics::ExportMetrics>,
     ) -> Result<HashMap<usize, Bytes>, CacheError> {
         use crate::block::block_map::{blake3_128, decompress_block};
@@ -1238,9 +1210,8 @@ impl WriteCache<Active> {
     ///
     /// Fetches all pack indices for the given chunk in parallel and inserts them
     /// into the PackIndexCache. This is a best-effort background operation —
-    /// errors are logged and the result ignored by callers.
+    /// errors are logged and the result ignored by callers. It takes no cache: a read-ahead outlives its read, and must not hold a detach up.
     pub async fn prefetch_chunk(
-        &self,
         chunk_idx: u32,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
@@ -1287,14 +1258,7 @@ impl WriteCache<Active> {
 
         stream::iter(chunk_indices.iter().copied())
             .for_each_concurrent(8, |chunk_idx| async move {
-                let _ = self
-                    .prefetch_chunk(
-                        chunk_idx as u32,
-                        pack_index_cache,
-                        volume_manifest,
-                        content_store,
-                    )
-                    .await;
+                let _ = Self::prefetch_chunk(chunk_idx as u32, pack_index_cache, volume_manifest, content_store).await;
             })
             .await;
     }
@@ -1312,7 +1276,7 @@ impl WriteCache<Active> {
     pub async fn prefetch_data_range(
         &self,
         len: u64,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -1364,7 +1328,7 @@ impl WriteCache<Active> {
     pub async fn prefetch_data_blocks(
         &self,
         blocks: &[u64],
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
@@ -1441,7 +1405,7 @@ impl WriteCache<Active> {
         &self,
         start: u64,
         count: usize,
-        clean_cache: &dyn BlockCache,
+        clean_cache: &Arc<dyn BlockCache>,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,

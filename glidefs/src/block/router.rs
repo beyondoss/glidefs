@@ -30,7 +30,7 @@ use object_store::path::Path;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
@@ -258,6 +258,11 @@ pub enum RouterError {
     #[error("base '{0}' already exists and holds a different manifest")]
     BaseConflict(String),
 
+    /// Another attempt's base, of the same manifest and not registered, is at the name: a promote still running, or one that died (`promote_plan`,
+    /// `Outcome::Held`). The same request sent twice at once is this, not a conflict of content.
+    #[error("base '{0}' is held by another promote or bless of the same content that has not registered it; ask again once that one has ended")]
+    BaseHeld(String),
+
     /// A fork failed after it PUT the child's manifest and the rollback could not remove it (or could not tell whether it is there): the manifest
     /// may remain, pinning every pack it names (`object_owner::child_rollback`). `cause` is why the fork failed, `rollback` why the removal did.
     #[error("fork '{name}' failed ({cause}) and its manifest may remain: {rollback}")]
@@ -313,7 +318,7 @@ pub enum RouterError {
     LineageLost { name: String, source_ref: String },
 
     #[error(
-        "Drain incomplete for '{name}': {remaining} dirty blocks after {iterations} iterations"
+        "Drain incomplete for '{name}': {remaining} left after {iterations} iterations (blocks not stored yet, or requests still using the volume)"
     )]
     DrainIncomplete {
         name: String,
@@ -382,11 +387,47 @@ pub enum RouterError {
     ManifestMissing(String),
 }
 
-/// Status of an in-flight OCI bless operation.
+/// Status of an OCI bless: `state` is `pulling` or `draining` while it runs, then `complete` or `failed`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlessStatus {
     pub state: String,
     pub oci_image: String,
+    /// Why it failed. Only with `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// How many failed blesses a node remembers. The oldest is forgotten first; one forgotten is a 404, as is one from before a restart.
+const FAILED_BLESSES_KEPT: usize = 256;
+
+/// The blesses a node knows of, by `"{s3_prefix}/{name}"`. A completed one is in neither: its base is in the store.
+#[derive(Default)]
+struct Blesses {
+    running: HashMap<String, BlessStatus>,
+    /// Oldest first, at most [`FAILED_BLESSES_KEPT`], none of them running.
+    failed: std::collections::VecDeque<(String, BlessStatus)>,
+}
+
+impl Blesses {
+    /// Start one, unless it runs already: then its status. A new try forgets the last one's failure.
+    fn start(&mut self, key: &str, status: &BlessStatus) -> Option<BlessStatus> {
+        if let Some(running) = self.running.get(key) {
+            return Some(running.clone());
+        }
+        self.failed.retain(|(k, _)| k != key);
+        self.running.insert(key.to_string(), status.clone());
+        None
+    }
+
+    fn end(&mut self, key: &str, failure: Option<String>) {
+        let Some(status) = self.running.remove(key) else { return };
+        if failure.is_some() {
+            if self.failed.len() == FAILED_BLESSES_KEPT {
+                self.failed.pop_front();
+            }
+            self.failed.push_back((key.to_string(), BlessStatus { state: "failed".to_string(), error: failure, ..status }));
+        }
+    }
 }
 
 /// Status of an in-flight boot-set profile operation.
@@ -508,7 +549,7 @@ pub struct AggregateStats {
 pub struct SnapshotResponse {
     pub manifest_etag: Option<String>,
     pub sequence: u64,
-    /// Stable logical snapshot id (`"{volume}@{sequence}"`). Callers fork from
+    /// Stable logical snapshot id (`"{volume}@{inc}@{sequence}"`). Callers fork from
     /// this via `from: "snapshot:<id>"` — they never handle the raw sequence or
     /// pool. Recorded in the durable snapshot index (when `snapshot_persisted`).
     pub snapshot_id: String,
@@ -618,6 +659,15 @@ pub struct Intake {
     pub grant: Option<Result<crate::head::Granted, crate::head::Error>>,
     /// The open takes up a volume already served (`reopen_export`): it opens the head that is there and never makes one.
     pub reopen: bool,
+    /// The token of the request that opens (a create or an attach over the API): a head it finds at a newer one refuses it.
+    pub token: Option<u128>,
+}
+
+/// The cut a fork of a live volume made of its source: what deletes it when the fork has ended.
+struct ForkCut {
+    store: Arc<ContentStore>,
+    inc: u128,
+    sequence: u64,
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
@@ -833,11 +883,27 @@ fn max_drain_iterations() -> usize {
 const CACHE_REF_WAIT_POLLS: u32 = 100;
 const CACHE_REF_WAIT_POLL: Duration = Duration::from_millis(50);
 
+/// Exports whose figures one list reads from the store at a time.
+const LIST_READS: usize = 16;
+
 /// Superblock offset in bytes (always 1024 for ext4).
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Superblock size in bytes.
 const EXT4_SUPERBLOCK_SIZE: u32 = 1024;
+
+/// [`read_fs_used_bytes`] for an answer about an export that may be detached meanwhile. The superblock can be a slow store read, and a handler
+/// held across it holds the cache its teardown waits for (`CACHE_REF_WAIT_POLLS`): the read ends when the handler closes, and an export already
+/// gone is not read.
+async fn fs_used_bytes_until_closed(handler: Weak<BlockHandler>) -> Option<u64> {
+    let handler = handler.upgrade()?;
+    let closed = handler.closed().clone();
+    tokio::select! {
+        biased;
+        () = closed.cancelled() => None,
+        used = read_fs_used_bytes(&handler) => used,
+    }
+}
 
 /// Read filesystem used bytes from ext4 superblock.
 ///
@@ -845,7 +911,7 @@ const EXT4_SUPERBLOCK_SIZE: u32 = 1024;
 /// This is a best-effort operation - failures are logged but don't propagate.
 async fn read_fs_used_bytes(handler: &BlockHandler) -> Option<u64> {
     // Read superblock (at offset 1024, size 1024 bytes).
-    let data = match handler.read(EXT4_SUPERBLOCK_OFFSET, EXT4_SUPERBLOCK_SIZE).await {
+    let data = match handler.read_without_waiting(EXT4_SUPERBLOCK_OFFSET, EXT4_SUPERBLOCK_SIZE).await {
         Ok(d) => d,
         Err(e) => {
             trace!(error = ?e, "failed to read superblock for fs_used_bytes");
@@ -1037,6 +1103,9 @@ pub struct ExportRouter {
     /// Test seam (`test-utils` and unit tests only): every kernel device removal and shutdown fails while set.
     #[cfg(any(test, feature = "test-utils"))]
     device_fault: std::sync::atomic::AtomicBool,
+    /// Test-only: a sync of the cache directory fails.
+    #[cfg(test)]
+    dir_sync_fault: std::sync::atomic::AtomicBool,
     /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
     local_file_remove_failures: AtomicU64,
 
@@ -1091,12 +1160,11 @@ pub struct ExportRouter {
     /// The per-node cache of base manifests and boot-sets, revalidated by the read that uses it (DESIGN-v5.2 T5; `block::base_cache`).
     base_cache: Arc<crate::block::base_cache::BaseCache>,
 
-    /// In-flight OCI bless tasks: "{s3_prefix}/{name}" → status.
-    /// Entries exist only while in-flight. Removed on completion or failure.
-    bless_tasks: RwLock<HashMap<String, BlessStatus>>,
+    /// The OCI blesses that run on this node, and the last ones that failed.
+    blesses: parking_lot::Mutex<Blesses>,
 
     /// In-flight boot-set profile tasks: "{s3_prefix}/{name}" → status.
-    /// Same lifecycle as `bless_tasks`: entries exist only while in-flight;
+    /// Entries exist only while in-flight;
     /// completion is observable via the `.boot-set.meta` sidecar in S3.
     profile_tasks: RwLock<HashMap<String, ProfileStatus>>,
 
@@ -1455,7 +1523,9 @@ impl ExportRouter {
         let node_holder = read_node_holder(&config.cache_dir)?;
         let s3_circuit_breaker = Arc::new(CircuitBreaker::new(
             CircuitBreakerConfig::consecutive(5)
-                .reset_timeout(Duration::from_secs(30))
+                // Guest requests wait for the store to come back (`BlockHandler::ride_out`), so an open circuit asks again soon: at most
+                // three requests a second reach a store that is down.
+                .reset_timeout(Duration::from_secs(1))
                 .half_open_permits(3),
         ));
 
@@ -1565,6 +1635,8 @@ impl ExportRouter {
             ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            dir_sync_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
             node_holder: parking_lot::Mutex::new(node_holder),
@@ -1587,7 +1659,7 @@ impl ExportRouter {
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             ublk_settled: Arc::new(tokio::sync::Notify::new()),
             base_cache,
-            bless_tasks: RwLock::new(HashMap::new()),
+            blesses: parking_lot::Mutex::default(),
             profile_tasks: RwLock::new(HashMap::new()),
             profile_config: config.profile,
             #[cfg(test)]
@@ -2210,14 +2282,18 @@ impl ExportRouter {
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), s.inc)
         };
 
-        // A flush in flight finishes first: the new handle replaces V_own, and a commit under the old one must not interleave with the swap.
-        let _flush = cache.flush_lock().lock().await;
+        // A flush in flight ends first: the new handle replaces V_own, and a commit under the old one must not interleave with the swap. One that
+        // is uploading gives up and starts again after this attach (`CacheError::AttachWaits`), so a wake does not wait for a slow link.
+        let _flush = cache.flush_lock().lock_for_attach().await;
         let held = crate::block::fence::compose_token(my_gen, my_lease);
         // A cache that already holds the head at this very token (the create that just made it, a re-attach of the same writer) is granted by the
         // kernel's own verdict on the head it holds, with no read: an equal token writes nothing (`attach_seize`: `seize` false). A newer holder
         // shows at this writer's next commit, which is conditional on the version it holds (`head_kernel::step_owned`), exactly as after a read.
+        // Not the first attach of an export a restart recovered: the head it holds is as old as the boot, and a late repeat of an attach from
+        // before the crash would start a guest here whose writes, over a newer owner's head, are acknowledged and never published.
         let latched = cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire);
-        if let (Some(handle), false) = (cache.head_handle(), latched) {
+        let recovered = resident && !cache.inner.attached.load(std::sync::atomic::Ordering::Acquire);
+        if let (Some(handle), false) = (cache.head_handle(), latched || recovered) {
             let (head, _) = handle.current().await;
             let a = crate::block::fence::attach_seize((head.tok >> 64) as u64, head.tok as u64, head.holder, my_gen, my_lease, who.map_or(head.holder, |w| w.id), true);
             if a.fence == Fence::Grant && !a.write {
@@ -3105,19 +3181,36 @@ impl ExportRouter {
         for (name, message) in local.load_failed {
             self.withhold_unreadable(&name, message);
         }
-        for config in local.configs {
-            let name = config.name.clone();
-            if self.boot_recover(config).await != glidefs_kernels::export_lifecycle::Fate::Serve {
-                continue;
-            }
-            let device = match self.keep_device(&name).await {
-                Ok(true) => self.restore_device(&name).await,
-                other => other.map(|_| ()),
-            };
-            if let Err(e) = device {
-                error!(export = %name, error = %e, "the export is open and has no block device");
-            }
+        // As a cold boot recovers them: nothing is served until this is done, so one slow store read does not wait for the next.
+        use futures::stream::{self, StreamExt};
+        stream::iter(local.configs)
+            .for_each_concurrent(16, |config| async move {
+                let name = config.name.clone();
+                if self.boot_recover(config.clone()).await != glidefs_kernels::export_lifecycle::Fate::Serve {
+                    return;
+                }
+                let device = match self.keep_device(&name).await {
+                    Ok(true) => self.restore_device(&name).await,
+                    other => other.map(|_| ()),
+                };
+                // Open: the retry pass has only the device left to give it.
+                if let Err(e) = device {
+                    self.withhold_reopen(config, false, format!("the export is open and has no block device: {e}"));
+                }
+            })
+            .await;
+    }
+
+    /// The withheld volumes a handoff would lose. A successor finds one as a restart does, by the device maps and the attach ids
+    /// ([`Self::take_up_unlisted`]). It does not find one that left neither (a static export that never opened here), nor one that is open and
+    /// lacks only its device (the snapshot lists it as served).
+    pub(crate) fn withheld_no_successor_finds(&self) -> Result<Vec<String>, RouterError> {
+        if self.withheld.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut found = self.mapped_names()?;
+        found.extend(self.attach_id_names()?);
+        Ok(self.withheld.iter().map(|w| w.key().clone()).filter(|n| !found.contains(n) || self.exports.contains_key(n)).collect())
     }
 
     async fn discover(&self, skip_served: bool) -> Result<LocalExports, RouterError> {
@@ -3374,14 +3467,21 @@ impl ExportRouter {
         if !snap.snapshot_persisted {
             return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
         }
-        Ok(Some((self.export_inc(source)?, snap.sequence)))
+        // Both from the id the cut gave: the name may be another volume's by now.
+        let (_, inc, sequence) = crate::block::registry::parse_snapshot_id(&snap.snapshot_id)
+            .ok_or_else(|| RouterError::Manifest(format!("fork of '{source}': '{}' is not a snapshot's id", snap.snapshot_id)))?;
+        Ok(Some((inc, sequence)))
     }
 
     /// The cut a fork of a live volume made is the fork's own intermediate: deleted once the fork has ended, whether it was made or not (the child
     /// holds the packs it names; a failed fork leaves nothing). A delete that fails leaves the snapshot listed (visible, deletable by the caller)
     /// and counts `glidefs_fork_cuts_leaked`: never silent.
-    async fn drop_fork_cut(&self, source: &str, sequence: u64) {
-        if let Err(e) = self.delete_export_snapshot(source, sequence).await {
+    ///
+    /// It is deleted by what the cut returned, not through the export: a resize or a release of the source meanwhile closes the export, and the cut
+    /// would stay for ever.
+    async fn drop_fork_cut(&self, source: &str, cut: ForkCut) {
+        let ForkCut { store, inc, sequence } = cut;
+        if let Err(e) = self.delete_snapshot_of(&store, source, inc, sequence).await {
             self.fork_cuts_leaked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             error!(source = %source, sequence, error = %e, "the cut of a fork of a live volume could not be deleted; it stays listed as a snapshot of the source");
         }
@@ -3488,19 +3588,19 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        let (mut cut, mut wrote) = (None, None);
+        let (mut cut, mut wrote): (Option<ForkCut>, _) = (None, None);
         let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, intake, stamp, defer_live, who, &mut cut, &mut wrote).await;
         if let (Some(a), Some(wrote)) = (attempt, wrote) {
             let _ = a.wrote.set(wrote);
         }
         // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
-        if let (Some(sequence), Some(source)) = (cut, manifest_name) {
-            self.drop_fork_cut(source, sequence).await;
+        if let (Some(cut), Some(source)) = (cut, manifest_name) {
+            self.drop_fork_cut(source, cut).await;
         }
         made
     }
 
-    /// `create_export_once`'s body. `cut` is set to the sequence of the cut a fork of a live volume made of its source, as soon as it exists;
+    /// `create_export_once`'s body. `cut` is set to the cut a fork of a live volume made of its source, as soon as it exists;
     /// `wrote` as soon as this call's own create-only head write lands.
     async fn create_export_cutting(
         &self,
@@ -3512,7 +3612,7 @@ impl ExportRouter {
         stamp: Option<(u64, u64, u128)>,
         defer_live: Option<&AttachHold>,
         who: Option<crate::head::Holder>,
-        cut: &mut Option<u64>,
+        cut: &mut Option<ForkCut>,
         wrote: &mut Option<crate::head::Wrote>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
@@ -3641,7 +3741,7 @@ impl ExportRouter {
         let snapshot_sequence = match manifest_name {
             Some(source) if snapshot_sequence.is_none() && source != name.as_str() && !source.starts_with("bases/") => {
                 let made = self.cut_for_fork(&content_store, source).await?;
-                *cut = made.map(|(_, sequence)| sequence);
+                *cut = made.map(|(inc, sequence)| ForkCut { store: Arc::clone(&content_store), inc, sequence });
                 made
             }
             _ => snapshot_sequence,
@@ -3947,6 +4047,15 @@ impl ExportRouter {
                             create_kernel::Retry::Other => return Err(RouterError::NameExists(name.clone())),
                         }
                     }
+                    // The fence, on the head already read and before anything opens. This open attaches at the token the directory holds, and
+                    // marks the head as written here: a late, out-of-date request refused only after that had a valid attach elsewhere told
+                    // `cache_lost` for as long as the mark stood.
+                    if let Some(token) = intake.token
+                        && glidefs_kernels::fence_kernel::attach_fence(read.head().tok, token) == glidefs_kernels::fence_kernel::Fence::Reject
+                        && !cfg!(feature = "mut_open_before_the_fence")
+                    {
+                        return Err(RouterError::Fenced { name: name.clone(), op: "attach", generation: (token >> 64) as u64, lease_revision: token as u64 });
+                    }
                     match read.head().life {
                         HeadLife::Live => {}
                         // A create that never went live is completed by the create that made it, never served (`create_kernel::creating_on_attach`).
@@ -4149,7 +4258,7 @@ impl ExportRouter {
                             cache_clone
                                 .prefetch_data_blocks(
                                     &blocks,
-                                    clean_cache_clone.as_ref(),
+                                    &clean_cache_clone,
                                     &cmc,
                                     &vm,
                                     &cs,
@@ -4164,7 +4273,7 @@ impl ExportRouter {
                     cache_clone
                         .prefetch_data_range(
                             plen,
-                            clean_cache_clone.as_ref(),
+                            &clean_cache_clone,
                             &cmc,
                             &vm,
                             &cs,
@@ -4364,10 +4473,10 @@ impl ExportRouter {
         pool: &str,
         tag: Option<&str>,
         owner: Option<&str>,
+        inc: u128,
         sequence: u64,
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, sequence);
         let parent = self.recorded_source(name, pool).await?;
         let entry = SnapshotEntry {
@@ -4464,7 +4573,8 @@ impl ExportRouter {
 
         // Clone Arc'd components from the per-shard guard, then drop the
         // guard so we don't hold it across .await on the snapshot below.
-        let (cache, content_store, pack_index_cache, volume_manifest, pool) = {
+        // `inc` is read here and not after the cut: by then the export may be closed (a resize), or the name another volume's.
+        let (cache, content_store, pack_index_cache, volume_manifest, pool, inc) = {
             let entry = self
                 .exports
                 .get(name)
@@ -4478,6 +4588,7 @@ impl ExportRouter {
                 Arc::clone(&s.pack_index_cache),
                 Arc::clone(&s.volume_manifest),
                 pool,
+                s.inc,
             )
         };
 
@@ -4489,7 +4600,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), inc, sequence).await;
         }
 
         if let Some(tag) = tag.filter(|t| *t != name) {
@@ -4517,7 +4628,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, inc, result.sequence).await;
         }
 
         info!(
@@ -4525,7 +4636,6 @@ impl ExportRouter {
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
 
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, result.sequence);
         // The cut wrote the snapshot's index entry itself (`cut_plan::Next::PutIx`, after its recheck): a snapshot that was reported persisted is
         // indexed, and one that was not is neither.
@@ -4624,7 +4734,8 @@ impl ExportRouter {
     /// it can be forked by name and profiled (`.boot-set` warm on fork).
     ///
     /// Idempotent for the same content: `Ok(false)` without writing when `bases/{base_name}` already holds this snapshot's manifest.
-    /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict` (the API answers 409).
+    /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict`, and one another attempt wrote and has not
+    /// registered is `RouterError::BaseHeld` (the API answers both 409).
     /// `request_id` makes the attempt's nonce: a caller that retries after a crash passes the same id and finds its own base.
     pub async fn promote_snapshot_to_base(
         &self,
@@ -4772,7 +4883,8 @@ impl ExportRouter {
                 debug!(export = %name, base = %base_name, "promote: base already holds this snapshot and is indexed, skipping");
                 Ok(false)
             }
-            Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
+            Outcome::Held => Err(RouterError::BaseHeld(base_name.to_string())),
+            Outcome::Conflict | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
             Outcome::Exhausted => {
                 // The store kept answering ambiguously or with nothing: fail visibly. A base this attempt wrote stays, unindexed and counted; a retry
                 // with the same request id resumes at the recheck.
@@ -4836,9 +4948,17 @@ impl ExportRouter {
             .map_err(RouterError::ContentStore)
     }
 
-    /// Get the status of an in-flight bless task.
-    pub async fn get_bless_status(&self, key: &str) -> Option<BlessStatus> {
-        self.bless_tasks.read().await.get(key).cloned()
+    /// The status of a bless of `bases/{name}`: running here, complete (the base is in the store, whoever put it there), or failed here.
+    /// `None`: this node knows of none.
+    pub async fn bless_status(&self, s3_prefix: &str, name: &str) -> Result<Option<BlessStatus>, RouterError> {
+        let key = format!("{s3_prefix}/{name}");
+        if let Some(running) = self.blesses.lock().running.get(&key) {
+            return Ok(Some(running.clone()));
+        }
+        if self.head_manifest(s3_prefix, &format!("bases/{name}")).await? {
+            return Ok(Some(BlessStatus { state: "complete".to_string(), oci_image: String::new(), error: None }));
+        }
+        Ok(self.blesses.lock().failed.iter().find(|(k, _)| *k == key).map(|(_, status)| status.clone()))
     }
 
     /// Get the status of an in-flight profile task.
@@ -5072,7 +5192,7 @@ impl ExportRouter {
     /// Returns immediately with the current status:
     /// - If the manifest already exists in S3, returns `{ state: "complete" }`.
     /// - If a bless is already in-flight for this key, returns the current status.
-    /// - Otherwise, spawns a background task and returns `{ state: "pulling" }`.
+    /// - Otherwise, also after a failure, spawns a background task and returns `{ state: "pulling" }`.
     ///
     /// The spawned task adapts the CLI bless flow (`cli/bless.rs:run_bless_oci`)
     /// to reuse the running router's shared S3/cache infrastructure.
@@ -5088,11 +5208,8 @@ impl ExportRouter {
         let key = format!("{s3_prefix}/{name}");
 
         // Check if already in-flight.
-        {
-            let tasks = self.bless_tasks.read().await;
-            if let Some(status) = tasks.get(&key) {
-                return Ok(status.clone());
-            }
+        if let Some(status) = self.blesses.lock().running.get(&key) {
+            return Ok(status.clone());
         }
 
         // Check if manifest already exists in S3.
@@ -5101,72 +5218,41 @@ impl ExportRouter {
             return Ok(BlessStatus {
                 state: "complete".to_string(),
                 oci_image: oci_image.to_string(),
+                error: None,
             });
         }
 
-        // Double-check under write lock and insert.
-        let status = BlessStatus {
-            state: "pulling".to_string(),
-            oci_image: oci_image.to_string(),
-        };
-        {
-            let mut tasks = self.bless_tasks.write().await;
-            if let Some(existing) = tasks.get(&key) {
-                return Ok(existing.clone());
-            }
-            tasks.insert(key.clone(), status.clone());
+        let status = BlessStatus { state: "pulling".to_string(), oci_image: oci_image.to_string(), error: None };
+        if let Some(running) = self.blesses.lock().start(&key, &status) {
+            return Ok(running);
         }
 
-        // Spawn the background ingest task. Supervised + RAII guard:
-        // a panic in `run_bless_oci_task` previously left the
-        // `bless_tasks` map entry orphaned forever (the cleanup at the
-        // end of the closure never ran). The guard removes the entry
-        // on Drop so cleanup fires on happy path, error, AND panic.
+        /// Ends the bless however its task ends. A task that panics or is dropped never says how it went: that is a failure.
+        struct BlessGuard {
+            router: Arc<ExportRouter>,
+            key: String,
+            failure: Option<String>,
+        }
+        impl Drop for BlessGuard {
+            fn drop(&mut self) {
+                if self.failure.is_some() {
+                    self.router.fail_bless();
+                }
+                self.router.blesses.lock().end(&self.key, self.failure.take());
+            }
+        }
+        let mut guard = BlessGuard { router: Arc::clone(self), key, failure: Some("the bless task ended without a result".to_string()) };
+
         let router = Arc::clone(self);
         let s3_prefix = s3_prefix.to_string();
-        let name_owned = name.to_string();
-        let oci_image_owned = oci_image.to_string();
-        let cleanup_key = key.clone();
+        let name = name.to_string();
+        let oci_image = oci_image.to_string();
         let _handle = spawn_supervised("bless-bg", async move {
-            // Guard: removes the bless_tasks entry on any exit (return,
-            // error, panic). spawn_supervised's catch_unwind drops this
-            // future on unwind; the guard's Drop runs before the catcher
-            // observes the panic, so the map is always cleaned up.
-            struct BlessGuard {
-                router: Arc<ExportRouter>,
-                key: String,
+            let done = router.run_bless_oci_task(&s3_prefix, &name, &oci_image, credentials, insecure).await;
+            if let Err(e) = &done {
+                error!(s3_prefix = %s3_prefix, name = %name, oci_image = %oci_image, error = %e, "bless OCI task failed");
             }
-            impl Drop for BlessGuard {
-                fn drop(&mut self) {
-                    // Use try_write/blocking removal: Drop is sync. If the
-                    // lock is contended at panic time we tolerate skipping
-                    // the cleanup (logged below) rather than blocking the
-                    // unwind. In practice bless_tasks contention is rare
-                    // and the next bless attempt with the same key will
-                    // observe the stale entry and either retry or surface
-                    // it as "already in progress".
-                    let router = Arc::clone(&self.router);
-                    let key = std::mem::take(&mut self.key);
-                    tokio::spawn(async move {
-                        router.bless_tasks.write().await.remove(&key);
-                    });
-                }
-            }
-            let _guard = BlessGuard { router: Arc::clone(&router), key: cleanup_key };
-
-            if let Err(e) = router
-                .run_bless_oci_task(&s3_prefix, &name_owned, &oci_image_owned, credentials, insecure)
-                .await
-            {
-                error!(
-                    s3_prefix = %s3_prefix,
-                    name = %name_owned,
-                    oci_image = %oci_image_owned,
-                    error = %e,
-                    "bless OCI task failed"
-                );
-                router.fail_bless();
-            }
+            guard.failure = done.err().map(|e| e.to_string());
         });
 
         Ok(status)
@@ -5350,12 +5436,8 @@ impl ExportRouter {
         .map_err(|e| RouterError::OciPull(format!("pull failed: {e}")))?;
 
         // --- Update status to draining ---
-        {
-            let key = format!("{s3_prefix}/{name}");
-            let mut tasks = self.bless_tasks.write().await;
-            if let Some(status) = tasks.get_mut(&key) {
-                status.state = "draining".to_string();
-            }
+        if let Some(status) = self.blesses.lock().running.get_mut(&format!("{s3_prefix}/{name}")) {
+            status.state = "draining".to_string();
         }
 
         // --- Drain to S3 ---
@@ -5466,7 +5548,11 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
-        let inc = self.export_inc(name)?;
+        self.delete_snapshot_of(&cs, name, self.export_inc(name)?, sequence).await
+    }
+
+    /// [`Self::delete_export_snapshot`] of the snapshot `(name, inc, sequence)` of `cs`, whether or not the volume is served here.
+    async fn delete_snapshot_of(&self, cs: &ContentStore, name: &str, inc: u128, sequence: u64) -> Result<(), RouterError> {
         // The order and what a failure does are `snapshot_delete::step`'s; this loop performs the request it names and feeds the reply back.
         use glidefs_kernels::snapshot_delete::{Next, Obs, start_go, step_go};
         let mut failure: Option<RouterError> = None;
@@ -5480,7 +5566,7 @@ impl ExportRouter {
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its entry delete"))),
                 },
                 Next::DeleteMarkers => match go.take() {
-                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, go).await,
+                    Some(go) => Self::delete_snapshot_markers(cs, name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its marker delete"))),
                 },
                 Next::Done => return Ok(()),
@@ -5544,11 +5630,11 @@ impl ExportRouter {
                 generation,
                 lease_revision,
             };
-            (info, Arc::clone(&state.handler), StoredSource::of(state))
+            (info, Arc::downgrade(&state.handler), StoredSource::of(state))
         };
         info.stored_bytes = stored.exact(info.stored_bytes).await;
         info.device = self.get_device_path(name).await;
-        info.fs_used_bytes = read_fs_used_bytes(&handler).await;
+        info.fs_used_bytes = fs_used_bytes_until_closed(handler).await;
         Some(info)
     }
 
@@ -5566,8 +5652,8 @@ impl ExportRouter {
     /// List all exports.
     pub async fn list_exports(&self) -> Vec<ExportInfo> {
         // First pass: collect basic info and handlers, dropping each
-        // shard guard immediately as we walk.
-        let (mut result, handlers): (Vec<ExportInfo>, Vec<(Arc<BlockHandler>, StoredSource)>) = self
+        // shard guard immediately as we walk. The handlers are weak: a list waits for the store, and holds no export open meanwhile.
+        let (result, handlers): (Vec<ExportInfo>, Vec<(Weak<BlockHandler>, StoredSource)>) = self
             .exports
             .iter()
             .map(|entry| {
@@ -5591,7 +5677,7 @@ impl ExportRouter {
                     generation,
                     lease_revision,
                 };
-                (info, (Arc::clone(&state.handler), StoredSource::of(state)))
+                (info, (Arc::downgrade(&state.handler), StoredSource::of(state)))
             })
             .unzip();
 
@@ -5600,13 +5686,16 @@ impl ExportRouter {
         // The device paths come from one look at each device server: a lock per export made the list wait N times behind every create
         // holding the ublk server.
         let paths = self.get_device_paths(result.iter().map(|i| i.name.as_str())).await;
-        for ((info, (handler, stored)), path) in result.iter_mut().zip(handlers.iter()).zip(paths) {
-            info.stored_bytes = stored.exact(info.stored_bytes).await;
-            info.device = path;
-            info.fs_used_bytes = read_fs_used_bytes(handler).await;
-        }
-
-        result
+        futures::stream::iter(result.into_iter().zip(handlers).zip(paths))
+            .map(|((mut info, (handler, stored)), path)| async move {
+                info.stored_bytes = stored.exact(info.stored_bytes).await;
+                info.device = path;
+                info.fs_used_bytes = fs_used_bytes_until_closed(handler).await;
+                info
+            })
+            .buffered(LIST_READS)
+            .collect()
+            .await
     }
 
     /// Get export names.
@@ -5957,6 +6046,22 @@ impl ExportRouter {
     /// queuing one-by-one behind the mutex.
     #[cfg(target_os = "linux")]
     async fn remove_device(&self, name: &str, transport: &str) -> Result<(), RouterError> {
+        // The kernel removes a device once its requests are answered: one that waits for the store would hold the removal up.
+        let end_waits = |end| {
+            if let Some(e) = self.exports.get(name) {
+                e.value().handler.end_store_waits(end);
+            }
+        };
+        end_waits(true);
+        let removed = self.remove_kernel_device(name, transport).await;
+        if removed.is_err() {
+            end_waits(false); // The export may stay, served.
+        }
+        removed
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn remove_kernel_device(&self, name: &str, transport: &str) -> Result<(), RouterError> {
         #[cfg(any(test, feature = "test-utils"))]
         if self.device_fault.load(Ordering::Relaxed) {
             return Err(RouterError::Io(std::io::Error::other("injected device fault")));
@@ -6988,6 +7093,7 @@ impl ExportRouter {
 
         #[cfg(target_os = "linux")]
         {
+            state.handler.end_store_waits(true);
             if let Err(e) = self.remove_device(name, transport).await {
                 // The export is already out of the map and cannot be put back: a device that stays is counted and logged at ERROR (a ublk
                 // device that failed to unregister is retried by its background teardown until DEL_DEV).
@@ -7079,9 +7185,30 @@ impl ExportRouter {
             Some(a) => {
                 let settled = self.decide_unsaved(&a.intent, a.wrote.get().is_some()).await;
                 self.book(Self::unwind_cleanup(&a.intent), if settled.is_err() { Owed::Failed } else { Owed::Settled });
+                if settled.is_ok() && a.wrote.get().is_some() {
+                    self.drop_files_of_a_deleted_create(&a.intent).await;
+                }
                 settled
             }
             None => Ok(()),
+        }
+    }
+
+    /// The files a failed create left for a retry (`cleanup_failed_create` ran while its head still stood) go once the head is deleted: the caller may
+    /// never retry the name, and nothing else would remove them. Decided as a create of a name with no head decides (`cache_loss::may_make_head`):
+    /// only with the head read absent and nothing owed. Anything else keeps them. The caller holds the name.
+    async fn drop_files_of_a_deleted_create(&self, i: &UnsavedIntent) {
+        if !matches!(self.local_pool(&i.name), Ok(Some(p)) if p == i.pool) {
+            return;
+        }
+        let absent = match self.unsaved_store(&i.pool).heads() {
+            Ok(heads) => matches!(heads.read_raw(&i.name).await, Ok(None)),
+            Err(_) => false,
+        };
+        let owed = WriteCache::<crate::block::state::Initializing>::owed_blocks(&self.cache_dir, &i.name).ok();
+        if absent && glidefs_kernels::cache_loss::may_make_head(true, false, true, owed) {
+            self.remove_local_files_counted(&i.name);
+            info!(export = %i.name, "the failed create's head is deleted: its local files are removed");
         }
     }
 
@@ -7360,7 +7487,7 @@ impl ExportRouter {
         self.pressure_flush_timeouts.load(Ordering::Relaxed)
     }
 
-    /// A background bless failed: counted, and the client sees the bless start again on its next poll.
+    /// A background bless failed: counted, and the client reads `failed` and why on its next poll ([`Self::bless_status`]).
     fn fail_bless(&self) {
         self.bless_failures.fetch_add(1, Ordering::Relaxed);
     }
@@ -7518,9 +7645,26 @@ impl ExportRouter {
             }
         }
         if glidefs_kernels::export_lifecycle::local_files_done(failed) {
+            // On disk before the caller answers: a reset within seconds of an unsynced unlink brings the files back, and a purged volume has no
+            // head to say what they are and nobody who will delete it again (`head_absent`, withheld for ever). Not skipped when nothing was
+            // removed: the files may be gone by an earlier try whose sync failed.
+            self.sync_cache_dir()?;
             return Ok(guard);
         }
         Err(RouterError::Io(first.unwrap_or_else(|| std::io::Error::other("a local file could not be removed"))))
+    }
+
+    /// Make every removal in the cache directory so far survive a power loss. A directory that is not there holds nothing.
+    fn sync_cache_dir(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.dir_sync_fault.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected directory sync fault"));
+        }
+        match std::fs::File::open(&self.cache_dir) {
+            Ok(dir) => dir.sync_all(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// [`Self::remove_local_files`] for a path that returns nothing (the unwind of a failed create, a handoff forget): a file left behind is
@@ -8591,6 +8735,24 @@ mod tests {
         assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest was left in the pool");
     }
 
+    /// What the node remembers of failed blesses is bounded, holds each name once, and a new try forgets the old failure.
+    #[test]
+    fn failed_blesses_are_remembered_up_to_a_bound() {
+        let status = BlessStatus { state: "pulling".to_string(), oci_image: "i".to_string(), error: None };
+        let mut b = Blesses::default();
+        for i in 0..FAILED_BLESSES_KEPT + 10 {
+            assert!(b.start(&format!("p/{i}"), &status).is_none());
+            b.end(&format!("p/{i}"), Some("no".to_string()));
+        }
+        assert_eq!((b.running.len(), b.failed.len()), (0, FAILED_BLESSES_KEPT));
+        assert_eq!(b.failed.front().unwrap().0, "p/10", "the oldest go first");
+        assert!(b.start("p/20", &status).is_none());
+        assert!(b.start("p/20", &status).is_some(), "it runs already");
+        assert!(b.failed.iter().all(|(k, _)| k != "p/20"));
+        b.end("p/20", None);
+        assert!(b.running.is_empty() && b.failed.iter().all(|(k, _)| k != "p/20"), "a completed bless is in the store, not here");
+    }
+
     /// OCI-8 (`mut_oci8_today`): the HTTP bless checks the name is free when the request arrives and publishes minutes later. A base another
     /// node's bless (other content) or a promote published meanwhile is not replaced; the loser is a conflict. The same content under another
     /// fence stamp is already there.
@@ -8965,6 +9127,68 @@ mod tests {
         assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
     }
 
+    /// An attach stops an upload and copies nothing: the blocks stay claimed in the flushing file. The guest writes over one of them, a checkpoint
+    /// runs, and the next flush uploads what is left from that file and the rest from the active one. Another node reads all of it.
+    #[tokio::test]
+    async fn a_flush_an_attach_stopped_goes_on_from_the_flushing_file() {
+        const BLOCK: usize = 128 * 1024;
+        let (temp, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: 1, for_secs: None }).await;
+        let handler = router.get_handler("src").await.unwrap();
+        handler.write(BLOCK as u64, &[0xBB; BLOCK], false).await.unwrap();
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move { router.drain_export("src").await }
+        });
+        store.stalled.notified().await;
+        assert_eq!(router.enforce_attach_fence("src", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
+        let cache = Arc::clone(&router.exports.get("src").unwrap().cache);
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (0, 2), "a claimed block was copied back");
+
+        handler.write(BLOCK as u64 + 4096, &[0xCC; 4096], false).await.unwrap();
+        cache.checkpoint().await.unwrap();
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (1, 1));
+        let mut wrote = vec![0u8; 2 * BLOCK];
+        wrote[..4096].fill(0xAA);
+        wrote[BLOCK..].fill(0xBB);
+        wrote[BLOCK + 4096..BLOCK + 8192].fill(0xCC);
+        assert!(handler.read(0, 2 * BLOCK as u32).await.unwrap()[..] == wrote[..], "a read while the flush is stopped");
+
+        router.drain_export("src").await.expect("the next flush publishes every block");
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (0, 0));
+        assert!(!temp.path().join("src.flushing").exists(), "the flushing file goes once nothing needs it");
+        drop((handler, cache));
+        router.detach_export("src").await.unwrap();
+        let other = create_test_router_on(&elsewhere, store.clone()).await;
+        other.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        let read = other.get_handler("src").await.unwrap().read(0, 2 * BLOCK as u32).await.unwrap();
+        assert!(read[..] == wrote[..], "the store holds what the guest wrote");
+    }
+
+    /// A list, or a GET of one export, waits for a superblock the store never answers. It holds no export open: the detach is reported.
+    #[tokio::test]
+    async fn a_detach_does_not_wait_for_a_list_of_the_exports() {
+        for whole_list in [true, false] {
+            let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (writer, store) = stalling_setup(&first, Stall { verb: "get", needle: "/p/", times: 0, for_secs: None }).await;
+            writer.detach_export("src").await.expect("the writer's detach");
+            let router = Arc::new(create_test_router_on(&second, store.clone()).await);
+            router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+            *store.stall.lock() = Some(Stall { verb: "get", needle: "/p/", times: u32::MAX, for_secs: None });
+            let asked = tokio::spawn({
+                let router = Arc::clone(&router);
+                async move { if whole_list { router.list_exports().await } else { router.get_export_info("src").await.into_iter().collect() } }
+            });
+            store.stalled.notified().await;
+            tokio::time::pause();
+            router.detach_export("src").await.expect("a request that only reads holds no export open");
+            let rows = asked.await.unwrap();
+            assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.fs_used_bytes)).collect::<Vec<_>>(), [("src", None)]);
+            tokio::time::resume();
+        }
+    }
+
     /// A link on which a pack PUT takes 25 s, past the bound of its first try: the tries that follow wait longer, and one lands.
     #[tokio::test]
     async fn an_upload_slower_than_its_bound_lands_on_a_later_try() {
@@ -9059,8 +9283,9 @@ mod tests {
                             break;
                         }
                         acked.store(n, Ordering::SeqCst);
-                        // A gap between writes, so the detach's drain before the device goes can find the export clean.
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        // A gap longer than a drain pass, so the detach's drain before the device goes finds the export clean: under writes
+                        // that never pause it gives up (`DrainIncomplete`) and the mark stays, which is not the race this test is about.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             });
@@ -9082,11 +9307,12 @@ mod tests {
         }
     }
 
-    /// Liveness: a write that never ends (its backfill's GET is never answered) holds the stop for a bounded time, and the mark stays, so a
-    /// fresh cache is refused rather than served without what the stop could not account for.
+    /// Liveness: a write that never ends holds the stop for a bounded time, and the mark stays, so a fresh cache is refused rather than served
+    /// without what the stop could not account for. The write is one held at the gate: a write whose backfill hangs fails at its own deadline
+    /// (`ZC_SLOT_WAIT_DEADLINE_MS`), which is as long as [`END_WRITES_WAIT`], so it may end just before the stop gives up on it.
     #[tokio::test]
     async fn a_stop_with_a_write_that_never_ends_finishes_and_keeps_the_mark() {
-        let store = Arc::new(StallStore::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
         let a = create_test_router_on(&da, store.clone()).await;
         a.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap();
@@ -9096,15 +9322,12 @@ mod tests {
         b.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap();
         let marked = head_of(&b, "vol-hung").await.mark;
         assert_ne!(marked, 0);
-        let guest = b.get_handler("vol-hung").await.unwrap();
-        *store.stall.lock() = Some(Stall { verb: "get", needle: "/p/", times: u32::MAX, for_secs: None });
-        let hung = tokio::spawn(async move { guest.write(0, &[0xB1; 512], false).await });
-        store.stalled.notified().await;
+        let gate = b.get_handler("vol-hung").await.unwrap().write_gate();
+        let _running = gate.enter().unwrap();
 
         tokio::time::pause();
         let stopped = tokio::time::timeout(Duration::from_secs(25), b.shutdown()).await.expect("the stop is bounded");
         assert!(stopped.is_err(), "the stop says what it could not finish");
-        assert!(!hung.is_finished() || hung.await.unwrap().is_err(), "the write that never ended is not acknowledged");
         assert_eq!(head_of(&b, "vol-hung").await.mark, marked, "the mark stays");
         let c = create_test_router_on(&dc, store.clone()).await;
         let err = c.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap_err();
@@ -10568,8 +10791,7 @@ mod tests {
                     assert!(heads.delete_clean("v", inc, 0).await.unwrap());
                 }
                 if restarted {
-                    drop(router);
-                    router = create_test_router_on(&dir, Arc::clone(&s3)).await;
+                    router = crashed_and_restarted(router, &dir, &s3).await;
                 }
                 router.purge_export("v", 0, 0).await.unwrap_or_else(|e| panic!("claimed {claimed}, restarted {restarted}: {e}"));
                 assert!(router.get_handler("v").await.is_none());
@@ -10646,6 +10868,26 @@ mod tests {
         std::fs::remove_dir(&stuck).unwrap();
         router.purge_export("stuck-file", 0, 0).await.expect("the retry finds every file removable");
         assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_none());
+        assert_eq!(router.owed_cleanups(), 0);
+    }
+
+    /// A purge is answered only once the removal of the local files is on disk. Without the sync a hard reset seconds after the DELETE was
+    /// answered brought the files back over a head that was gone, and the node withheld the volume for ever (`head_absent`).
+    #[tokio::test]
+    async fn a_purge_is_not_done_until_the_removal_of_its_files_is_synced() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol"), false, None, None).await.unwrap();
+
+        router.dir_sync_fault.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            // The second try finds no file to remove, and still may not answer without the sync.
+            router.purge_export("vol", 0, 0).await.expect_err("the removal is not on disk");
+            assert!(!temp_dir.path().join("vol.cache").exists());
+            assert_eq!(router.owed_cleanups(), 1, "what is left of the purge is owed");
+        }
+        router.dir_sync_fault.store(false, Ordering::Relaxed);
+        router.purge_export("vol", 0, 0).await.expect("the retry finishes the purge");
         assert_eq!(router.owed_cleanups(), 0);
     }
 
@@ -11954,7 +12196,7 @@ mod tests {
         assert!(matches!(cs.create_base("bases/held", &crate::block::volume_manifest::VerifiedManifest::new(bytes).unwrap(), &theirs, &crate::block::base_trailer::Source { vol: "src".into(), inc: 1, seq: 1 }).await.unwrap(), BaseCreate::Landed(_)));
 
         let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;
-        assert!(matches!(held, Err(RouterError::BaseConflict(_))), "{held:?}");
+        assert!(matches!(held, Err(RouterError::BaseHeld(_))), "the content is the same: {held:?}");
         assert!(router.load_image_entry("held").await.unwrap().is_none(), "never indexed");
         let (_, nonce, _) = cs.get_base_object("bases/held").await.unwrap().expect("never deleted");
         assert_eq!(nonce, Some(theirs), "the other attempt's base is untouched");
@@ -14194,6 +14436,32 @@ mod tests {
         // The source's tomb says the cut is gone; its object stays for the collector, which is the only deleter.
         let keys = store.keys().await;
         assert!(keys.iter().any(|k| k.contains("/s/") && k.ends_with(".tomb")), "the cut is tombed: {keys:?}");
+    }
+
+    /// The cut goes with the fork even when the source was closed meanwhile (a resize closes and opens it, sim seed 980285): deleted through the
+    /// export, it was "not found" and stayed a snapshot of the source for ever.
+    #[tokio::test]
+    async fn a_forks_cut_is_deleted_though_its_source_was_closed() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let cs = Arc::clone(&router.exports.get("src").unwrap().value().content_store);
+        let (inc, sequence) = router.cut_for_fork(&cs, "src").await.unwrap().expect("a live source is cut");
+        router.detach_export("src").await.unwrap();
+        router.drop_fork_cut("src", ForkCut { store: cs, inc, sequence }).await;
+        assert_eq!(router.fork_cuts_leaked(), 0);
+        let left: Vec<String> = store.keys().await.difference(&before).filter(|k| k.ends_with(".tomb") || k.contains("/ix/")).cloned().collect();
+        assert!(matches!(&left[..], [tomb] if tomb.ends_with(".tomb")), "the cut is tombed and no longer listed: {left:?}");
+    }
+
+    /// A tag on a node that still serves a volume purged elsewhere is told the volume is gone, not a failure to retry for ever (sim seed 970229).
+    #[tokio::test]
+    async fn a_tag_of_a_volume_purged_elsewhere_says_it_is_gone() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let head = before.iter().find(|k| k.contains("/h/") && k.ends_with("/src")).expect("the source's head");
+        store.inner.delete(&Path::from(head.as_str())).await.unwrap();
+        let refused = router.tag_export("src", "rel").await;
+        assert!(matches!(refused, Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_)))), "{refused:?}");
     }
 
     /// A fork into a new name is a snapshot or a base: a name with no head is a tag (a pointer) or nothing, and is no source (CT 3.5).

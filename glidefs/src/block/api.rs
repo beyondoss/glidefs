@@ -839,7 +839,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false }, attempt.as_ref(), Some(who), &hold)
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant, reopen: false, token: Some(crate::block::fence::compose_token(my_gen, my_lease)) }, attempt.as_ref(), Some(who), &hold)
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -1216,7 +1216,11 @@ where
         match if conditional { Ok(()) } else { router.admit_record(name, &pool, Some(inc)).await } {
             Ok(()) => {}
             Err(RouterError::ExportNotFound(_) | RouterError::PurgeRunning(_)) if method == Method::DELETE && rest.is_empty() => {}
-            Err(e) => return Ok(refusal(name, e)),
+            // No head in the store, but this node holds files of the name and withholds it: not "gone".
+            Err(e) => {
+                let withheld = matches!(e, RouterError::ExportNotFound(_)).then(|| router.withheld_answer(name)).flatten();
+                return Ok(withheld.map_or_else(|| refusal(name, e), |(fate, message)| withheld_response(fate, &message)));
+            }
         }
         record = Some((pool, inc));
     }
@@ -1867,23 +1871,10 @@ where
                 return Ok(error_response(StatusCode::BAD_REQUEST, "Invalid path"));
             }
 
-            let key = format!("{s3_prefix}/{name}");
-            if let Some(status) = router.get_bless_status(&key).await {
-                json_response(StatusCode::OK, &status)
-            } else {
-                // No in-flight task — check S3 for completed manifest.
-                let manifest_name = format!("bases/{}", name);
-                match router.head_manifest(s3_prefix, &manifest_name).await {
-                    Ok(true) => json_response(
-                        StatusCode::OK,
-                        &crate::block::router::BlessStatus {
-                            state: "complete".to_string(),
-                            oci_image: String::new(),
-                        },
-                    ),
-                    Ok(false) => empty_response(StatusCode::NOT_FOUND),
-                    Err(e) => refusal(name, e),
-                }
+            match router.bless_status(s3_prefix, name).await {
+                Ok(Some(status)) => json_response(StatusCode::OK, &status),
+                Ok(None) => empty_response(StatusCode::NOT_FOUND),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -2882,6 +2873,12 @@ mod tests {
         ] {
             let resp = request_raw(&router, method.clone(), &path, None).await;
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+        // The store holds no head where the caller looks (a purged volume whose files came back): withheld here, so still not a 404.
+        let no_head = q.split('&').map(|kv| if kv.starts_with("pool=") { "pool=elsewhere" } else { kv }).collect::<Vec<_>>().join("&");
+        for path in ["", "/metrics"] {
+            let resp = request_raw(&router, Method::GET, &format!("/api/exports/vol1{path}?{no_head}"), None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
         }
         // A detach is not answered Ok: the retry would serve the volume again after it.
         let resp = request_raw(&router, Method::DELETE, &uri, None).await;
@@ -5172,6 +5169,31 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK, "the holder's own tag lands");
     }
 
+    /// A create or an attach that arrives late, after the volume was attached at a newer token and released, is refused on the head it reads
+    /// and leaves that head as it is. The directory holds the newer token, so an open under it was granted and marked the head as written here:
+    /// until the refusal undid that, a valid attach elsewhere was told `cache_lost` (`mut_open_before_the_fence`).
+    #[tokio::test]
+    async fn a_late_create_or_attach_leaves_the_head_alone() {
+        let temp = TempDir::new().unwrap();
+        let node = create_test_router(&temp).await;
+        let late = r#"{"size_gb": 0.01, "generation": 3, "lease_revision": 2}"#;
+        let newer = r#"{"size_gb": 0.01, "generation": 3, "lease_revision": 3}"#;
+        assert_eq!(request(&node, Method::PUT, "/api/exports/vol1", Some(late)).await.status(), StatusCode::CREATED);
+        let attach = format!("/api/exports/vol1?{}", attach_q(&node, "vol1", "vol1").await);
+        assert_eq!(request(&node, Method::PUT, &attach, Some(newer)).await.status(), StatusCode::OK);
+        assert!(request(&node, Method::DELETE, "/api/exports/vol1", None).await.status().is_success());
+        let head = || async { node.content_store_for_test("vol1").heads().unwrap().read("vol1").await.unwrap().unwrap() };
+        let before = head().await;
+        for uri in ["/api/exports/vol1", &attach] {
+            let resp = request(&node, Method::PUT, uri, Some(late)).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let why = body_json(resp).await["error"].as_str().unwrap().to_string();
+            assert!(why.contains("(fenced)"), "{why}");
+            assert_eq!(head().await.etag, before.etag, "a refused request wrote the head");
+        }
+        assert_eq!(request(&node, Method::PUT, &attach, Some(newer)).await.status(), StatusCode::CREATED, "the current token attaches");
+    }
+
     /// A purge carrying the overriding token `(u64::MAX, u64::MAX)` (instd's `datavolume:` delete) claims a volume a zombie still holds on
     /// another node at a fenced token: the purge goes through, and afterwards the zombie's drain (its manifest sync) and its release are
     /// refused or write nothing, so no key of the volume is re-created in the store (`manifest_publish::on_conflict`: a purged object is `Gone`).
@@ -6281,7 +6303,8 @@ mod tests {
         let mut before = keys(&store).await;
         before.sort();
 
-        store.fail_live_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        // Every try fails (`attempts::Site::ManifestRebase`).
+        store.fail_live_puts.store(3, std::sync::atomic::Ordering::SeqCst);
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a head that is not Live is never answered 201");
@@ -6292,10 +6315,31 @@ mod tests {
         let mut after = keys(&store).await;
         after.sort();
         assert_eq!(after, before, "the child head the create wrote was deleted: nothing stays in the store");
+        let left: Vec<_> = std::fs::read_dir(temp.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|f| f.starts_with("vol1.")).collect();
+        assert!(left.is_empty(), "nothing stays on the disk for a name nobody may create again: {left:?}");
 
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "the retry creates the volume");
         assert_eq!(router.unlive_creates(), 1);
+    }
+
+    /// One `Live` PUT the store does not answer is sent again: the create succeeds. Red before: 503 "the head moved under every rebase", for a head
+    /// nobody had touched, and the caller's volume unwound.
+    #[tokio::test]
+    async fn a_fork_whose_live_put_fails_once_is_created() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        store.fail_live_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
+        assert_eq!(store.fail_live_puts.load(std::sync::atomic::Ordering::SeqCst), 0, "the fault fired");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(router.unlive_creates(), 0);
     }
 
     /// A fork's `Live` PUT is unacknowledged: every request that names the export other than the create's own is answered 503 (the PUT, a DELETE,
@@ -6439,6 +6483,37 @@ mod tests {
         drop((pending, hold));
     }
 
+    /// A bless that failed in the background answers `failed` and why, not the 404 of a base nobody asked for; asking again starts it again.
+    #[tokio::test]
+    async fn a_failed_bless_says_so_until_it_is_asked_for_again() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let uri = "/api/bless/pfx/img";
+        assert_eq!(request(&router, Method::GET, uri, None).await.status(), StatusCode::NOT_FOUND, "nobody asked for it");
+        for _ in 0..2 {
+            let resp = request(&router, Method::POST, uri, Some(r#"{"oci_image": "127.0.0.1:1/never/there:tag", "insecure": true}"#)).await;
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+            let status = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let resp = request(&router, Method::GET, uri, None).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if status["state"] != "pulling" {
+                        return status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the bless ends");
+            assert_eq!(status["state"], "failed");
+            assert_eq!(status["oci_image"], "127.0.0.1:1/never/there:tag");
+            assert!(status["error"].as_str().unwrap().contains("OCI pull error"), "{status}");
+        }
+        assert_eq!(router.bless_failures(), 2);
+    }
+
     /// An attach dropped on a thread with no runtime (reached only while a runtime is torn down) unwinds synchronously on a private runtime,
     /// then releases the name: the export leaves the map, the head is purged, the hold is released, and it is counted.
     #[test]
@@ -6544,7 +6619,7 @@ mod tests {
         let intake = crate::block::router::Intake { base: src.base, ..Default::default() };
         let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
         router.stamp_writer("vol1", &a);
-        assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert_eq!(router.enforce_attach_fence_on("vol1", 1, 1, Some(who), None).await.unwrap(), crate::block::fence::Fence::Grant);
         if let Some(p) = pending {
             p.handle().live().await.unwrap();
         }
@@ -6702,7 +6777,7 @@ mod tests {
             let hold = router.hold_attach("vol1").unwrap();
             router.create_export_deferred(blank_config(), false, None, None, Default::default(), Some(&a), Some(who), &hold).await.unwrap();
             router.stamp_writer("vol1", &a);
-            assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+            assert_eq!(router.enforce_attach_fence_on("vol1", 1, 1, Some(who), None).await.unwrap(), crate::block::fence::Fence::Grant);
             router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
             assert_eq!(request(&router, Method::POST, "/api/exports/vol1/drain", None).await.status(), StatusCode::OK);
             store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);

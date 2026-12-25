@@ -2,8 +2,8 @@
 //! `WriteCache::flush_until_no_skips` (the flush that every cut, owned or not, runs before it serialises the manifest it publishes).
 //!
 //! A cut flushes the dirty blocks and then publishes the volume manifest as the snapshot. The flush runs in passes: a pass claims every
-//! dirty block, uploads it and names it in the manifest, except a block it skips (a write landed between the CRC drain and the rotation, so
-//! the drained baseline was stale); a skipped block goes back to DIRTY and the next pass takes it. A pass that ends with no skip has
+//! dirty block, uploads it and names it in the manifest, except a block it skips (its bytes in the flushing file do not match their baseline, and
+//! a later write re-dirtied it); a skipped block goes back to DIRTY and the next pass takes it. A pass that ends with no skip has
 //! flushed every block that was dirty at its rotation. A pass that never rotated (an orphaned flushing file the cache could not remove)
 //! flushed nothing and reports no skip.
 //!

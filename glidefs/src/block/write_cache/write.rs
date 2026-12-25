@@ -197,6 +197,7 @@ impl WriteCache<Active> {
 
     /// A granted attach: the writer holds the volume again.
     pub(crate) fn clear_fence(&self) {
+        self.inner.attached.store(true, std::sync::atomic::Ordering::Release);
         self.inner.newer_owner.store(false, std::sync::atomic::Ordering::Release);
         self.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
     }
@@ -412,6 +413,10 @@ impl WriteCache<Active> {
         let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
         Ok(())
         })();
+        if outcome.is_err() {
+            // Part of the range may be zeros now.
+            self.inner.invalidate_page_crcs(offset, len);
+        }
         if let Some(claims) = &claims {
             claims.settle_written(if outcome.is_ok() { len } else { 0 }, len);
         }

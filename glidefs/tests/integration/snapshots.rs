@@ -1061,7 +1061,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
     let fork_dir = TempDir::new().unwrap();
     let fork_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let fork_vm = Arc::new(parking_lot::RwLock::new(fork_manifest));
-    let fork_cc = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let fork_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let fork_config = glidefs::block::write_cache::WriteCacheConfig {
         cache_dir: fork_dir.path().to_path_buf(),
         device_name: "fork-reader".to_string(),
@@ -1080,7 +1080,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
             .read(
                 offset,
                 BLOCK_SIZE,
-                fork_cc.as_ref(),
+                &fork_cc,
                 &pack_index_cache,
                 &fork_vm,
                 &fork_cs,
@@ -1169,7 +1169,7 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
             .read(
                 offset,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -1234,7 +1234,7 @@ async fn test_zero_overwrite_cold_reader_sees_zeros() {
             .read(
                 offset as u64,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -1501,7 +1501,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
             .read(
                 offset as u64,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,
@@ -2301,7 +2301,7 @@ async fn test_snapshot_gc_race() {
             .read(
                 offset,
                 BLOCK_SIZE,
-                reader_cc.as_ref(),
+                &reader_cc,
                 &reader_pic,
                 &reader_vm,
                 &reader_cs,

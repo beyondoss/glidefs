@@ -58,7 +58,7 @@ async fn test_wake_from_different_node() {
         .read(
             0,
             128 * 1024,
-            clean_cache_b.as_ref(),
+            &clean_cache_b,
             &pack_index_cache_b,
             &volume_manifest_b,
             &content_store_b,
@@ -70,7 +70,7 @@ async fn test_wake_from_different_node() {
         .read(
             128 * 1024,
             128 * 1024,
-            clean_cache_b.as_ref(),
+            &clean_cache_b,
             &pack_index_cache_b,
             &volume_manifest_b,
             &content_store_b,
@@ -82,7 +82,7 @@ async fn test_wake_from_different_node() {
         .read(
             5 * 128 * 1024,
             128 * 1024,
-            clean_cache_b.as_ref(),
+            &clean_cache_b,
             &pack_index_cache_b,
             &volume_manifest_b,
             &content_store_b,
@@ -117,7 +117,7 @@ async fn test_unwritten_blocks_return_zeros() {
         .read(
             50 * 128 * 1024,
             128 * 1024,
-            clean_cache.as_ref(),
+            &clean_cache,
             &pack_index_cache,
             &volume_manifest,
             &content_store,
@@ -162,7 +162,7 @@ async fn test_cache_hit_on_second_read() {
         .read(
             0,
             128 * 1024,
-            clean_cache2.as_ref(),
+            &clean_cache2,
             &pack_index_cache2,
             &volume_manifest2,
             &content_store2,
@@ -177,7 +177,7 @@ async fn test_cache_hit_on_second_read() {
         .read(
             0,
             128 * 1024,
-            clean_cache2.as_ref(),
+            &clean_cache2,
             &pack_index_cache2,
             &volume_manifest2,
             &content_store2,
@@ -227,7 +227,7 @@ async fn test_batch_prefetch_optimization() {
             .read(
                 i * 128 * 1024,
                 128 * 1024,
-                reader_clean_cache.as_ref(),
+                &reader_clean_cache,
                 &reader_pack_index_cache,
                 &reader_volume_manifest,
                 &reader_content_store,
@@ -302,15 +302,15 @@ async fn test_recovery_after_pack_flush_without_drain() {
 
     // Read all 3 blocks — should succeed via S3 read-through
     let read_0 = cache_b
-        .read(0, BLOCK_SIZE, clean_cache_b.as_ref(), &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
+        .read(0, BLOCK_SIZE, &clean_cache_b, &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
         .await
         .unwrap();
     let read_1 = cache_b
-        .read(BLOCK_SIZE as u64, BLOCK_SIZE, clean_cache_b.as_ref(), &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
+        .read(BLOCK_SIZE as u64, BLOCK_SIZE, &clean_cache_b, &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
         .await
         .unwrap();
     let read_2 = cache_b
-        .read(2 * BLOCK_SIZE as u64, BLOCK_SIZE, clean_cache_b.as_ref(), &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
+        .read(2 * BLOCK_SIZE as u64, BLOCK_SIZE, &clean_cache_b, &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
         .await
         .unwrap();
 

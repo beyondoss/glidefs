@@ -593,6 +593,9 @@ pub struct HeadRegister {
 /// to write a create without asking again, so a create cannot skip the gate; it is not `Clone`, so one grant admits one create.
 pub struct Granted(());
 
+/// The wait before the `Live` write is sent again, doubled each time.
+const LIVE_RETRY_START_MS: u64 = 100;
+
 /// This call's own create-only head write landed (an ambiguous reply re-read as the head sent included). Only [`HeadRegister::create_granted`]
 /// makes one, so whatever asks for it (the unwind that deletes a failed create's head) cannot be had by a create that adopted a head.
 #[derive(Debug)]
@@ -1374,7 +1377,8 @@ impl HeadHandle {
         }
     }
 
-    /// `W-live`: `Creating -> Live` after the create's recheck.
+    /// `W-live`: `Creating -> Live` after the create's recheck. A PUT the store did not answer, and that did not land, is sent again (bounded): a head
+    /// that did not move is a store that failed once, not a lost race.
     pub async fn live(&self) -> Result<()> {
         let mut st = self.st.lock().await;
         let inc = st.v_own.head().inc;
@@ -1389,19 +1393,41 @@ impl HeadHandle {
             }
             return Ok(());
         }
-        let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], st.body.clone());
-        match hk::write(&io, &c).await? {
-            Written::Landed(o) => {
-                let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied live left no etag" })?;
-                let body = st.body.clone();
-                st.own(o, etag, body);
-                Ok(())
+        let body = st.body.clone();
+        let (mut unlanded, mut wait) = (0u32, LIVE_RETRY_START_MS);
+        loop {
+            let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], body.clone());
+            let stored = match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied live left no etag" })?;
+                    st.own(o, etag, body);
+                    return Ok(());
+                }
+                Written::Refused(stored) => stored,
+            };
+            match (hk::reread(&stored, inc), stored) {
+                // An earlier try that got no answer landed after its re-read, ahead of this one: the store holds what this call sent.
+                (hk::Reread::Proceed, Some(f)) if f.head() == c.head() => {
+                    let r = io.last_read(&f)?;
+                    let v = hk::on_conflict(&Some(f), true, inc, c.head().tok, &st.v_own, &st.v_a);
+                    let (Conflict::Adopt, Some(o)) = (v.conflict, v.adopted) else { return Err(Error::Raced) };
+                    st.own(o, r.etag, body);
+                    return Ok(());
+                }
+                // The head still stands at this writer's own version: nobody raced it, the PUT did not land. Every try is conditioned on that one
+                // version, so at most one of them ever lands.
+                (hk::Reread::Proceed, Some(f)) if f.head() == st.v_own.head() => {
+                    unlanded += 1;
+                    if next_try(Site::ManifestRebase, unlanded, true) == Next::GiveUp {
+                        return Err(Error::Store(Failure::Ambiguous("the Live write did not land and the head did not move".into())));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                    wait = glidefs_kernels::attempts::backoff_after(wait);
+                }
+                (hk::Reread::Proceed, _) => return Err(Error::Raced),
+                (hk::Reread::LineageLost, _) => return Err(Error::Gone),
+                (hk::Reread::NotFound, _) => return Err(Error::NotFound),
             }
-            Written::Refused(stored) => match hk::reread(&stored, inc) {
-                hk::Reread::Proceed => Err(Error::Raced),
-                hk::Reread::LineageLost => Err(Error::Gone),
-                hk::Reread::NotFound => Err(Error::NotFound),
-            },
         }
     }
 }

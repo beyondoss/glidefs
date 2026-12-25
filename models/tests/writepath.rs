@@ -51,6 +51,7 @@ fn two_fua_writes_survive_a_crash() {
 }
 
 /// A write, a FLUSH, a rotation and upload in between, a later write and FLUSH, one crash.
+/// Red under `mut_flush_marker_before_directory`: a crash keeps the marker and loses the active file the rotation created.
 #[test]
 fn a_write_survives_an_upload_and_a_crash() {
     holds(Wp::new(vec![W0, FLUSH, W0, FLUSH], Transport::UserCopy).crashes(1).cycles(1));
@@ -71,8 +72,8 @@ fn a_failed_flush_cycle_loses_no_write() {
     holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).fails(1));
 }
 
-/// A flush loses a store reply and gives its blocks back, then a FUA write lands on one and a crash follows with the flushing file still there.
-/// Red under `mut_handback_unlogged`: the write finds the block DIRTY and logs nothing, and recovery recopies the older bytes over it.
+/// A flush loses a store reply and gives its blocks back, one by one and beside guest writes, a FUA write lands on one (before, during or after)
+/// and a crash follows with the flushing file still there.
 #[test]
 fn a_write_after_a_give_back_survives_a_crash() {
     holds(Wp::new(vec![W0, FLUSH, F0], Transport::UserCopy).crashes(1).cycles(1).timeouts(1));
@@ -82,4 +83,17 @@ fn a_write_after_a_give_back_survives_a_crash() {
 #[test]
 fn a_lost_store_reply_loses_no_write() {
     holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).timeouts(1));
+}
+
+/// An attach stops a flush's uploads: its blocks stay claimed in the flushing file, a checkpoint may run, the guest writes on, and the next flush
+/// uploads them from there. A crash lands anywhere, the pack PUT given up may land late.
+#[test]
+fn a_flush_an_attach_stopped_loses_no_write() {
+    holds(Wp::new(vec![W0, FLUSH, F0], Transport::UserCopy).crashes(1).cycles(2).attaches(1).unlink_sync_fails(false));
+}
+
+/// The same, and the flush that took the blocks up loses a store reply: it gives them back.
+#[test]
+fn a_resumed_flush_that_fails_loses_no_write() {
+    holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(3).attaches(1).timeouts(1).unlink_sync_fails(false));
 }

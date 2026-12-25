@@ -109,6 +109,28 @@ async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() 
     );
 }
 
+/// Red under `mut_flush_marker_before_directory`: a rotation's directory fsync failed, so the new active file's name may be lost. A FLUSH that
+/// cannot sync the directory either writes no marker: a crash would keep it, recovery would trust the records of writes to a file that is gone,
+/// and serve its zeros in place of what an earlier FLUSH saved.
+#[tokio::test]
+async fn a_flush_that_cannot_sync_the_directory_writes_no_marker() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    let wal_len = || std::fs::metadata(dir.path().join("test.wal")).unwrap().len();
+    cache.write(0, b"acknowledged and flushed").unwrap();
+    cache.flush().unwrap();
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    cache.rotate_data_file().unwrap();
+    cache.write(262_144, b"after the rotation").unwrap();
+    let before = wal_len();
+    assert!(cache.flush().is_err(), "the directory cannot be synced");
+    assert_eq!(wal_len(), before, "no marker was written");
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.flush().unwrap();
+    assert!(wal_len() > before, "the marker follows the directory");
+}
+
 /// Red under `mut_d7_today`: a checkpoint whose directory fsync failed truncated the WAL anyway; now it keeps the WAL, reports the failure,
 /// and the next checkpoint (the directory fsync succeeding) truncates.
 #[tokio::test]
@@ -544,7 +566,7 @@ struct V2Harness {
     content_store: crate::block::content_store::ContentStore,
     pack_index_cache: Arc<PackIndexCache>,
     volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
-    clean_cache: crate::block::cache::SimpleBlockCache,
+    clean_cache: Arc<dyn crate::block::cache::BlockCache>,
     #[allow(dead_code)]
     dir: TempDir,
 }
@@ -576,7 +598,7 @@ impl V2Harness {
             device_size,
             block_size as u32,
         )));
-        let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+        let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
         // The volume's head, created blank and held at token 0 (a writer that has attached with no token): V_own and V_a.
@@ -669,6 +691,11 @@ impl V2Harness {
     /// Get the volume manifest (in-memory copy).
     fn manifest(&self) -> VolumeManifest {
         self.volume_manifest.read().clone()
+    }
+
+    /// One pass of the background flush, which starts over by itself for nothing.
+    async fn one_pass(&self) -> Result<FlushStats, CacheError> {
+        self.cache.flush_packs(&self.content_store, &self.pack_index_cache, &self.volume_manifest, None).await.map(|(stats, _)| stats)
     }
 
     /// Raw flush returning the Result (so a test can assert on the error).
@@ -1622,7 +1649,7 @@ async fn test_concurrent_flush_and_writes() {
         1024 * 1024,
         4096,
     )));
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
@@ -1786,7 +1813,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
         1024 * 1024,
         4096,
     )));
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
@@ -1850,7 +1877,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
     // Verify reads through S3 return the correct final data.
     // After flush, all blocks are NOT_PRESENT (evicted). Use a fresh
     // clean_cache to force resolution through S3 packs.
-    let verify_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let verify_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let metrics = crate::block::metrics::ExportMetrics::new();
 
     // Writer blocks (0,2,4,6,8) should have their final write value.
@@ -2041,7 +2068,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         1024 * 1024,
         4096,
     )));
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
@@ -2177,7 +2204,7 @@ struct BottomlessHarness {
     content_store: crate::block::content_store::ContentStore,
     pack_index_cache: Arc<PackIndexCache>,
     volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
-    clean_cache: crate::block::cache::SimpleBlockCache,
+    clean_cache: Arc<dyn crate::block::cache::BlockCache>,
     #[allow(dead_code)]
     dir: TempDir,
 }
@@ -2203,7 +2230,7 @@ impl BottomlessHarness {
             device_size,
             block_size as u32,
         )));
-        let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+        let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
         cache.hold_blank_head(&content_store, &volume_manifest).await;
@@ -2828,7 +2855,7 @@ async fn test_bottomless_clean_cache_warming() {
             .read(
                 i as u64 * 4096,
                 4096,
-                clean_cache.as_ref(),
+                &clean_cache,
                 &pack_index_cache,
                 &volume_manifest,
                 &content_store,
@@ -4140,6 +4167,65 @@ async fn a_write_after_a_block_is_given_back_survives_a_restart() {
     }
 }
 
+/// A flush that fails gives its blocks back beside guest I/O: a write in flight (it holds the rotation gate, as a zero-copy write does until the
+/// kernel has landed its data) does not hold the give-back up, and nothing waits for the give-back. It once took the data file's write lock on a
+/// runtime thread for the whole copy: a volume with gigabytes to give back served nothing for 25 s and a guest write failed.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_flush_gives_its_blocks_back_beside_a_write_in_flight() {
+    use super::inner::{FlushStep, FlushSyncPoints};
+    use std::sync::atomic::AtomicBool;
+    use toggle::ToggleStore;
+
+    let dir = TempDir::new().unwrap();
+    let config = bottomless_config(dir.path());
+    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
+    let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = Arc::new(WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap());
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    for i in 0u8..3 {
+        cache.write(u64::from(i) * 4096, &[i + 0xA0; 4096]).unwrap();
+    }
+
+    let (sp, mut events, proceed) = FlushSyncPoints::new();
+    *cache.inner.flush_sync.lock() = Some(Arc::new(sp));
+    toggle.fail.store(true, Ordering::Relaxed);
+    let flush = {
+        let (cache, vm) = (Arc::clone(&cache), Arc::clone(&volume_manifest));
+        tokio::spawn(async move { cache.flush_packs(&content_store, &pack_index_cache, &vm, None).await })
+    };
+    while events.recv().await.expect("the flush reached the gate").step != FlushStep::AfterRotation {
+        proceed.send(()).unwrap();
+    }
+    *cache.inner.flush_sync.lock() = None;
+    // A write in flight from after the rotation until the flush has ended. Let go by itself in the end, so a flush that waits for it fails the
+    // assertion below instead of hanging the test.
+    let (ended, wait) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let inner = cache.inner();
+    let writer = std::thread::spawn(move || {
+        let _gate = inner.data_file.read_arc();
+        held.send(()).unwrap();
+        wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+    });
+    is_held.await.unwrap();
+    proceed.send(()).unwrap();
+    flush.await.unwrap().unwrap_err();
+    let _ = ended.send(());
+    assert!(writer.join().unwrap(), "the failed flush ended while the write was still in flight");
+
+    let mut got = [0u8; 4096];
+    for i in 0u8..3 {
+        assert_eq!(cache.inner.state_map.get(usize::from(i)), SparseBlockState::DIRTY, "block {i} is given back");
+        cache.inner.data_file.read().read_exact_at(&mut got, u64::from(i) * 4096).unwrap();
+        assert!(got.iter().all(|&b| b == i + 0xA0), "block {i} is whole in the active file");
+    }
+    assert!(!config.flushing_path().exists(), "the copies are synced and nothing needs the flushing file");
+}
+
 /// A flush whose upload fails and whose SSD copy-back of one block also fails keeps that block, never drops it
 /// (`flush_kernel::Event::Stranded`; `mut_stranded_marked_absent` marks it NOT_PRESENT and this test goes red): the flush errors, the block stays
 /// SYNCING in the flushing file and reads back what the guest wrote, and once the fault clears the next flush stores it.
@@ -4155,7 +4241,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
-    let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let metrics = crate::block::metrics::ExportMetrics::new();
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
@@ -4468,7 +4554,7 @@ async fn a_short_block_fails_the_ublk_read() {
     entries[0].hash = crate::block::block_map::blake3_128(&short);
     h.pack_index_cache.insert_entries(pack, &entries);
     let V2Harness { cache, content_store, pack_index_cache, volume_manifest, dir: _dir, .. } = h;
-    let clean_cache = Arc::new(crate::block::cache::SimpleBlockCache::new(1024 * 1024));
+    let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(1024 * 1024));
     crate::block::cache::BlockCache::insert(clean_cache.as_ref(), entries[0].hash, short);
     let handler = crate::block::handler::BlockHandler::new(
         Arc::new(cache),
@@ -4741,48 +4827,87 @@ async fn publish_flush_fails_when_the_rotation_is_blocked() {
     assert_eq!(h.cache.dirty_block_count(), 0, "the retried cut flushed the write");
 }
 
-/// The benign race: a write lands between the CRC drain and rotation, so the
-/// drained baseline is stale for the flushing file. The first pass skips the
-/// block; snapshot() must re-flush internally and succeed with the block's
-/// latest data in S3.
+/// A write that lands just before the rotation is in the file the flush reads, with its baseline: the first pass flushes it and skips nothing.
+/// Both kinds of writer: one that records a new baseline, and the zero-copy one, which only clears the old. With the baselines taken before the
+/// rotation the second looked like corruption, and a snapshot of a disk under direct writes failed. Red under `mut_crcs_before_the_rotation`.
 #[cfg(feature = "test-utils")]
 #[tokio::test]
-async fn snapshot_survives_write_between_crc_drain_and_rotation() {
+async fn a_write_just_before_the_rotation_is_no_corruption() {
     use super::inner::{FlushStep, FlushSyncPoints};
-    let h = V2Harness::new().await;
-    h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
-
-    let (sp, mut events, proceed) = FlushSyncPoints::new();
-    *h.cache.inner().flush_sync.lock() = Some(std::sync::Arc::new(sp));
-
-    // Deterministic window: at the first AfterCrcPrepass gate (CRCs drained,
-    // not yet rotated) write new data, then release; every other gate just
-    // releases.
-    let inner = h.cache.inner();
-    let writer = tokio::spawn(async move {
-        let mut written = false;
-        while let Some(ev) = events.recv().await {
-            if ev.step == FlushStep::AfterCrcPrepass && !written {
-                // Same effect as WriteCache::write on an already-DIRTY block.
+    for zero_copy in [false, true] {
+        let h = V2Harness::new().await;
+        h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
+        let (sp, mut events, proceed) = FlushSyncPoints::new();
+        *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp.only(&[FlushStep::BeforeRotation])));
+        let inner = h.cache.inner();
+        let writer = tokio::spawn(async move {
+            while events.recv().await.is_some() {
+                // What a write of a block already DIRTY does to the file and the baselines.
                 let data = vec![0xCCu8; 4096];
                 inner.pwrite_data_file(&data, 0).unwrap();
-                inner.capture_page_crcs(0, &data);
-                written = true;
+                if zero_copy {
+                    inner.invalidate_page_crcs(0, 4096);
+                } else {
+                    inner.capture_page_crcs(0, &data);
+                }
+                let _ = proceed.send(());
             }
-            let _ = proceed.send(());
-        }
-    });
-    let res = h
-        .cache
-        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
-        .await;
-    writer.abort();
-    let res = res.expect("snapshot must retry the benign race, not fail");
-    assert_eq!(res.stats.blocks_crc_mismatched, 0, "final pass is clean");
-    assert_eq!(h.cache.dirty_block_count(), 0);
-    assert_eq!(h.read(0, 4096).await, vec![0xCCu8; 4096], "latest write is in the snapshot");
+        });
+        let res = h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await;
+        writer.abort();
+        let res = res.unwrap_or_else(|e| panic!("zero_copy={zero_copy}: {e}"));
+        assert_eq!((res.stats.blocks_crc_mismatched, res.stats.blocks_claimed), (0, 1), "zero_copy={zero_copy}: one pass took it");
+        assert_eq!(h.cache.dirty_block_count(), 0);
+        assert_eq!(h.read(0, 4096).await, vec![0xCCu8; 4096], "the write is in the snapshot");
+    }
 }
 
+/// A write that fails half way over a DIRTY block leaves the block holding part of it. The block's older baseline is of bytes that are gone:
+/// the next snapshot must not call it corrupt (a disk that was full for a moment). Red under `mut_failed_write_keeps_its_crc`.
+#[tokio::test]
+async fn a_write_that_failed_half_way_leaves_no_stale_baseline() {
+    let h = V2Harness::new().await;
+    h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
+    *h.cache.inner().write_fault.lock() = Some(1024);
+    h.cache.write(0, &vec![0xCCu8; 4096]).expect_err("the injected fault");
+    h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await.expect("nothing is corrupt");
+    let got = h.read(0, 4096).await;
+    assert!(got[..1024].iter().all(|b| *b == 0xCC) && got[1024..].iter().all(|b| *b == 0xAA), "what the disk held is what was cut");
+}
+
+/// The checkpoint that holds the WAL guard, met by a writer in flight and a rotation or materialization queued behind that writer: it waits
+/// its turn, and all three finish. It took the guard first and the data file second, so it stood behind the queued one, which waited for the
+/// writer, which waited for the guard; a 100 ms bound turned the deadlock into a failed snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_waits_its_turn_behind_a_writer_in_flight() {
+    let h = V2Harness::new().await;
+    h.cache.write(0, &vec![0xAAu8; 4096]).unwrap();
+    let inner = h.cache.inner();
+    inner.ckpt_skips.store(super::inner::CKPT_MAX_SKIPS, Ordering::Relaxed);
+    let (held, wait_held) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let inner = Arc::clone(&inner);
+        move || {
+            let df = inner.data_file.read();
+            held.send(()).unwrap();
+            // Long enough for the queued writer and the checkpoint to arrive, and past the bound that used to end the checkpoint.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mut rec = Vec::new();
+            crate::block::wal::serialize_entry(&mut rec, 0, inner.sequence.current());
+            inner.wal.append_batch(&mut rec).unwrap();
+            drop(df);
+        }
+    });
+    wait_held.recv().unwrap();
+    let queued = std::thread::spawn({
+        let inner = Arc::clone(&inner);
+        move || drop(inner.data_file.write())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    tokio::time::timeout(std::time::Duration::from_secs(20), h.cache.checkpoint()).await.expect("deadlock").expect("the checkpoint waits, it does not fail");
+    writer.join().unwrap();
+    queued.join().unwrap();
+}
 
 // ---------------------------------------------------------------------------
 // Checkpoint vs. acknowledged writes
@@ -6243,7 +6368,7 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys, ahead_of_disk: false }).await.unwrap();
     // This writer's flush: its pack is named at slot 1, which the head has passed.
     h.cache.write(4096, b"mine").unwrap();
-    match h.try_flush().await {
+    match h.one_pass().await {
         Err(CacheError::SlotLost { restage }) => assert_eq!(restage, vec![1], "the one block this pass claimed (block 1) is re-staged: its pack is unnamed by the stored head"),
         other => panic!("expected SlotLost, got {other:?}"),
     }
@@ -6270,6 +6395,45 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     assert_eq!(h.read(100 * 4096, 4096).await.as_ref(), their_data.as_slice(), "the predecessor's acknowledged write is kept");
 }
 
+/// A compaction names its pack at the head's next slot and swaps it in after a flush has taken that slot: no commit may carry the name any more.
+/// The next cut or drain starts over and succeeds, with every write (simulator story 700398: both answered 500, on a healthy volume alone).
+#[tokio::test]
+async fn a_cut_or_drain_starts_over_when_a_compaction_named_a_passed_slot() {
+    use crate::block::pack_ref::PackRef;
+    for (drain, dirty) in [(false, false), (false, true), (true, false), (true, true)] {
+        let h = V2Harness::new().await;
+        h.cache.write(4096, b"one").unwrap();
+        h.flush().await;
+        let old = h.manifest().chunks[&0].packs.clone();
+        // The compaction uploads the chunk's live block under slot 2, and a flush takes that slot.
+        let mut data = vec![0u8; 4096];
+        data[..3].copy_from_slice(b"one");
+        let blocks = vec![(crate::block::block_map::blake3_128(&data), 1u32, Bytes::from(crate::block::block_map::lz4_compress(&data)))];
+        let compacted = PackRef::vol("test", h.stored_head().await.head().inc, 0, 2, crate::block::pack::content_pack_id(&blocks));
+        h.content_store.put_volume_pack(compacted, &blocks, 4096).await.unwrap();
+        h.cache.write(2 * 4096, b"two").unwrap();
+        h.flush().await;
+        assert_eq!(h.stored_head().await.head().published, 2);
+        h.volume_manifest.write().replace_packs_cas_listing(0, &old, vec![compacted]).expect("the swap");
+        if dirty {
+            h.cache.write(3 * 4096, b"three").unwrap();
+        }
+        if drain {
+            h.cache.flush_to_s3(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await.expect("a drain");
+        } else {
+            let cut = h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await.expect("a cut");
+            assert!(cut.snapshot_persisted);
+        }
+        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&h.stored_head().await.body.manifest).unwrap();
+        assert!(!stored.chunks[&0].packs.contains(&compacted), "the passed name is in no head");
+        assert_eq!(stored.chunks[&0].packs, h.manifest().chunks[&0].packs);
+        assert_eq!(stored.chunks[&0].packs.len(), 2 + usize::from(dirty));
+        assert_eq!(h.cache.dirty_block_count(), 0);
+        assert_eq!(h.read(4096, 3).await.as_ref(), b"one");
+        assert_eq!(h.read(2 * 4096, 3).await.as_ref(), b"two");
+    }
+}
+
 /// A block the stored head already names (the predecessor flushed the same bytes at the same slot: one key) is durable: `restage_plan` does not
 /// re-stage it (`mut_restage_everything` does), the failed pass gives back nothing, and the next pass settles the block without losing it.
 #[tokio::test]
@@ -6290,7 +6454,7 @@ async fn a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names() {
     let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
     peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys, ahead_of_disk: false }).await.unwrap();
     h.cache.write(4096, b"mine").unwrap();
-    match h.try_flush().await {
+    match h.one_pass().await {
         Err(CacheError::SlotLost { restage }) => assert!(restage.is_empty(), "the stored head names this block's pack: {restage:?}"),
         other => panic!("expected SlotLost, got {other:?}"),
     }
@@ -6371,12 +6535,14 @@ async fn a_base_writing_cache_stores_chunks_packs() {
     assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
 }
 
-/// An object store that counts its PUTs and DELETEs by key, over an in-memory one: the requests of one flush, as the bill sees them.
+/// An object store that counts its PUTs and DELETEs by key, and its GETs with their bytes, over an in-memory one: the requests of one flush, as the bill sees them.
 #[derive(Debug, Default)]
 struct PutCounter {
     inner: InMemory,
     puts: parking_lot::Mutex<Vec<String>>,
     deletes: std::sync::atomic::AtomicU64,
+    gets: std::sync::atomic::AtomicU64,
+    get_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Display for PutCounter {
@@ -6396,7 +6562,10 @@ impl object_store::ObjectStore for PutCounter {
         self.inner.put_multipart_opts(l, o).await
     }
     async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
-        self.inner.get_opts(l, o).await
+        let reply = self.inner.get_opts(l, o).await?;
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.get_bytes.fetch_add(reply.range.end - reply.range.start, Ordering::Relaxed);
+        Ok(reply)
     }
     async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
         self.deletes.fetch_add(1, Ordering::Relaxed);
@@ -6435,6 +6604,51 @@ async fn a_flush_of_n_chunks_is_n_pack_puts_and_one_head_cas() {
     assert_eq!((packs, heads, puts.len()), (N, 1, N + 1), "N pack PUTs and one head CAS, nothing else: {puts:?}");
     assert_eq!(store.deletes.load(Ordering::Relaxed), deletes_before, "no marker or claim to delete: {puts:?}");
     assert_eq!(h.stored_head().await.head().published, 1);
+}
+
+/// A compaction asks S3 for runs of a pack, not for every live block (GlideNFS measured 26,000 GETs in 90 s on one volume of random writes): random
+/// overwrites of a 128 MiB chunk in 16 flushes, half of each block incompressible, and the chunk reads back the same.
+#[tokio::test]
+async fn a_compaction_reads_neighbouring_blocks_in_one_request() {
+    const BLOCK: usize = 128 * 1024;
+    let size = crate::block::volume_manifest::DEFAULT_CHUNK_SIZE;
+    let blocks = size / BLOCK as u64;
+    let store = Arc::new(PutCounter::default());
+    let h = V2Harness::with_store(size, BLOCK, store.clone()).await;
+    h.cache.set_compression_level(1);
+    let mut seed = 7u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut newest = std::collections::HashMap::new();
+    for _ in 0..16 {
+        for _ in 0..200 {
+            let mut data = vec![0u8; BLOCK];
+            for word in data[..BLOCK / 2].chunks_exact_mut(8) {
+                word.copy_from_slice(&random().to_le_bytes());
+            }
+            let b = random() % blocks;
+            h.cache.write(b * BLOCK as u64, &data).unwrap();
+            newest.insert(b, crate::block::block_map::blake3_128(&data));
+        }
+        h.flush().await;
+    }
+    let packs = h.manifest().chunks[&0].packs.clone();
+    let (gets, bytes) = (store.gets.load(Ordering::Relaxed), store.get_bytes.load(Ordering::Relaxed));
+    let per_chunk = h.volume_manifest.read().blocks_per_chunk();
+    let clean: Arc<dyn crate::block::cache::BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(1 << 20));
+    let done = super::compact::compact_chunk(0, &packs, per_chunk, &h.content_store, &h.pack_index_cache, &h.volume_manifest, &clean, &super::compact::test_namer("test")).await.unwrap();
+    let (gets, bytes) = (store.gets.load(Ordering::Relaxed) - gets, store.get_bytes.load(Ordering::Relaxed) - bytes);
+    println!("compaction: {} packs, {} live blocks, {gets} GETs, {} MiB read for {} MiB kept", packs.len(), done.live_blocks, bytes >> 20, done.new_pack_size >> 20);
+    assert_eq!(done.live_blocks, newest.len());
+    assert!(gets * 4 <= done.live_blocks as u64, "{gets} GETs for {} blocks", done.live_blocks);
+    assert!(bytes <= done.new_pack_size * 3, "{bytes} bytes read for {}", done.new_pack_size);
+    for (b, hash) in newest {
+        assert_eq!(crate::block::block_map::blake3_128(&h.read(b * BLOCK as u64, BLOCK).await), hash, "block {b}");
+    }
 }
 
 /// A slot-lost failure is never retried in place by the publish loop, whichever arm would otherwise catch it.
