@@ -173,6 +173,8 @@ pub enum Site {
     WpWalSync,
     WpDirSync,
     WpOwedAck,
+    WpHeldClaims,
+    WpAttachStops,
     WpGetHead,
     WpRotVerdict,
     WpRotSync,
@@ -353,6 +355,8 @@ pub fn info(s: Site) -> SiteInfo {
         WpWalSync => s!("FLUSH: fsync the WAL (counted as begun before the fdatasync, as done after)", "glidefs/src/block/write_cache/flush.rs", "self.inner.wal.sync(&self.inner.local_sync)?;"),
         WpDirSync => s!("FLUSH: fsync the directory when a change of it is unsynced", "glidefs/src/block/write_cache/flush.rs", "self.inner.sync_cache_dir(dir_epoch)?;"),
         WpOwedAck => s!("write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack)", "glidefs/ublk-core/src/zc.rs", "glidefs_kernels::durability::owed_ack(res, ok)"),
+        WpHeldClaims => s!("flush cycle: the blocks a flush that stopped for an attach left claimed are uploaded from the flushing file, with no rotation (flushing_file::held_claims)", "glidefs/src/block/write_cache/flush.rs", "= (held_claims(kept.is_some()), kept) else"),
+        WpAttachStops => s!("flush cycle: an attach stops the uploads; the claimed blocks stay SYNCING in the flushing file and their baselines are kept", "glidefs/src/block/write_cache/flush.rs", "*self.inner.kept_baselines.lock() = Some(crcs);"),
         WpGetHead => s!("flush cycle: the head is read and any commit that may have landed unanswered is settled before a pack is named", "glidefs/src/block/write_cache/flush.rs", "self.resolve_head().await?;"),
         WpRotVerdict => s!("rotation: under the write lock, the kernel's verdict over the flushing file and the directory epochs (flushing_file::rotate_verdict): refuse, sync the directory first, or rotate", "glidefs/src/block/write_cache/flush.rs", "match rotate_verdict("),
         WpRotSync => s!("rotation: the directory fsync before the marker is rewritten, when a directory change is unsynced; a failure ends the flush (counted, returned)", "glidefs/src/block/write_cache/flush.rs", "if let Err(e) = self.inner.sync_cache_dir(dir_epoch) {"),
@@ -409,7 +413,7 @@ pub const ALL: &[Site] = &{
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
         HoWriteEnter, HoWalAppend, HoGuestFlush, HoPackEnter, HoPackCommit, HoProcessDies, HoPowerLoss, HoDiskLoss, HoDrain, HoColdOpen, HoWakeRead, HoAttRead, HoAttDecide, HoAttCas, HoForeign, HoSpawn, HoRecvHello, HoRecvReady, HoEarlyAbort, HoCut, HoCutTimeout, HoFlushSync, HoFreezeVerdict, HoSendCutover, HoCutoverStep, HoSendPd, HoRecvAlive, HoAliveFail, HoSendCommit, HoReap, HoRevive, HoFinishReap, HoEnd, HoExit, HoSendHello, HoWalClaim, HoSendReady, HoRecvCutover, HoRecvPd, HoReplayTail, HoTakeoverVerdict, HoRecoverDevices, HoSendAlive, HoRecvCommit, HoNoCommit, HoSuccessorErr,
-        WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
+        WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpHeldClaims, WpAttachStops, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
     ]
 };
 
