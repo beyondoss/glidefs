@@ -861,6 +861,10 @@ pub(crate) struct CacheInner {
     /// handler/router.
     pub(crate) fenced: AtomicBool,
 
+    /// An attach was granted in this process. Until then the head this cache holds is the one its open read (a boot's recovery), and only a
+    /// fresh read may grant the token it names: another node may have attached since.
+    pub(crate) attached: AtomicBool,
+
     /// Set with `fenced` when what latched it was another owner seen (`latch_fenced_by_newer_owner`); read only into the refusal's
     /// `CacheError::Fenced { newer_owner }`.
     pub(crate) newer_owner: AtomicBool,

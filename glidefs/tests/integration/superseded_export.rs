@@ -545,6 +545,29 @@ async fn a_restart_does_not_reopen_a_superseded_directory() {
     assert_eq!((n2.read(2).await, n2.read(5).await), (0, 0xB5));
 }
 
+/// node0 crashes, restarts and recovers its export; node1 takes the volume over; then a late repeat of node0's attach arrives, with the token
+/// it had before the crash. It is refused: granted from the head the boot read, a guest would run on node0 and lose every write it is told is
+/// safe (simulator seeds 931763 and 931918).
+#[tokio::test]
+async fn a_late_attach_after_a_restart_does_not_get_past_a_newer_owner() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+    let config = n0.config(&vol).await;
+    let n0 = n0.restart(&s3).await;
+    n0.router.boot_recover(config).await;
+    assert_eq!(n0.read(1).await, 0xA1, "recovered and served");
+
+    n1.take_over(&s3, &vol, 2).await;
+    let (status, body) = n0.put("attach", Some(&vol), 1).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // By the attach itself: `SIZE_GB` is a little more than the volume's whole blocks, so a granted attach goes on to a resize, which is refused too.
+    assert!(body["error"].as_str().unwrap().starts_with("cache_lost:"), "{body}");
+    n1.write(5, 0xB5).await;
+    n1.detach(&vol).await;
+}
+
 #[tokio::test]
 async fn a_restart_keeps_the_writes_of_a_directory_nobody_superseded() {
     let s3 = bucket();
