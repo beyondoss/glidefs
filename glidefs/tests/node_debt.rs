@@ -137,6 +137,33 @@ async fn a_handoff_successor_takes_up_what_the_snapshot_does_not_list() {
     assert_eq!(reads_elsewhere(&s3, "pa").await, 0xA7);
 }
 
+/// A volume the predecessor withheld does not keep the node from being upgraded: the successor finds it on the disk and withholds it itself,
+/// and serves it once its store answers for it.
+#[tokio::test]
+async fn a_handoff_successor_withholds_what_the_predecessor_withheld() {
+    let (s3, wrong, dir) = (bucket(), bucket(), TempDir::new().unwrap());
+    died_owing(&dir, &s3, "pa", 0xA8).await;
+    std::fs::write(dir.path().join("nbd_devices.json"), glidefs::block::local_record::seal(br#"{"vol":0}"#)).unwrap();
+    // The successor over a store with no head of it: the volume cannot be opened.
+    let new = router(&dir, &wrong).await;
+    let succ = HandoffCoordinator::new(Arc::clone(&new));
+    let _held = succ.hold_gates();
+    let go = succ.release_gates(true).expect("COMMIT arrived");
+    succ.reopen_caches_after_commit(&go).await;
+    assert!(new.list_exports().await.is_empty());
+    let (_, message) = new.withheld_answer("vol").expect("withheld, never forgotten");
+    assert!(message.starts_with("head_absent:"), "{message}");
+    dies(new).await;
+
+    // The next one finds the store that holds it, and the write is there.
+    let next = router(&dir, &s3).await;
+    let succ = HandoffCoordinator::new(Arc::clone(&next));
+    let _held = succ.hold_gates();
+    let go = succ.release_gates(true).expect("COMMIT arrived");
+    succ.reopen_caches_after_commit(&go).await;
+    assert_eq!(read(&next).await, 0xA8);
+}
+
 /// A detach that finished leaves nothing for a boot to take up, and nothing for a repeat to do.
 #[tokio::test]
 async fn a_finished_detach_is_not_taken_up_again() {

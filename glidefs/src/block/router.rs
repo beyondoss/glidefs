@@ -3131,19 +3131,36 @@ impl ExportRouter {
         for (name, message) in local.load_failed {
             self.withhold_unreadable(&name, message);
         }
-        for config in local.configs {
-            let name = config.name.clone();
-            if self.boot_recover(config).await != glidefs_kernels::export_lifecycle::Fate::Serve {
-                continue;
-            }
-            let device = match self.keep_device(&name).await {
-                Ok(true) => self.restore_device(&name).await,
-                other => other.map(|_| ()),
-            };
-            if let Err(e) = device {
-                error!(export = %name, error = %e, "the export is open and has no block device");
-            }
+        // As a cold boot recovers them: nothing is served until this is done, so one slow store read does not wait for the next.
+        use futures::stream::{self, StreamExt};
+        stream::iter(local.configs)
+            .for_each_concurrent(16, |config| async move {
+                let name = config.name.clone();
+                if self.boot_recover(config.clone()).await != glidefs_kernels::export_lifecycle::Fate::Serve {
+                    return;
+                }
+                let device = match self.keep_device(&name).await {
+                    Ok(true) => self.restore_device(&name).await,
+                    other => other.map(|_| ()),
+                };
+                // Open: the retry pass has only the device left to give it.
+                if let Err(e) = device {
+                    self.withhold_reopen(config, false, format!("the export is open and has no block device: {e}"));
+                }
+            })
+            .await;
+    }
+
+    /// The withheld volumes a handoff would lose. A successor finds one as a restart does, by the device maps and the attach ids
+    /// ([`Self::take_up_unlisted`]). It does not find one that left neither (a static export that never opened here), nor one that is open and
+    /// lacks only its device (the snapshot lists it as served).
+    pub(crate) fn withheld_no_successor_finds(&self) -> Result<Vec<String>, RouterError> {
+        if self.withheld.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut found = self.mapped_names()?;
+        found.extend(self.attach_id_names()?);
+        Ok(self.withheld.iter().map(|w| w.key().clone()).filter(|n| !found.contains(n) || self.exports.contains_key(n)).collect())
     }
 
     async fn discover(&self, skip_served: bool) -> Result<LocalExports, RouterError> {
