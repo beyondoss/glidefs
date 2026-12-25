@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) const PAGE: u64 = 4096;
 const SECTOR: u64 = 512;
@@ -106,7 +106,7 @@ impl Disk {
             let mut s = state();
             let id = s.volumes.len();
             let (nodes, journal, rng) = (Vec::new(), Vec::new(), Rng::new(seed));
-            s.volumes.push(Volume { root: dir.to_path_buf(), nodes, journal, full: false, syncs: 0, fail_syncs: 0, fail_reads: 0, rng });
+            s.volumes.push(Volume { root: dir.to_path_buf(), nodes, journal, full: false, syncs: 0, fail_syncs: 0, fail_reads: 0, sync_failed: None, rng });
             s.adopt(id, dir);
             Disk { id, path: dir.to_path_buf() }
         })
@@ -160,6 +160,11 @@ impl Disk {
     /// The next `n` `fsync`/`fdatasync` answer `EIO`.
     pub fn fail_syncs(&self, n: u32) {
         inside(|| state().volumes[self.id].fail_syncs = n);
+    }
+
+    /// `f` is told of each sync that fails, on the thread that asked for it.
+    pub fn on_sync_failed(&self, f: impl Fn(&Path) + Send + Sync + 'static) {
+        inside(|| state().volumes[self.id].sync_failed = Some(Arc::new(f)));
     }
 
     /// Of the reads of this disk's files that follow, the seed picks `n` to answer `EIO`.
@@ -242,8 +247,12 @@ struct Volume {
     syncs: u32,
     fail_syncs: u32,
     fail_reads: u32,
+    sync_failed: Option<SyncFailed>,
     rng: Rng,
 }
+
+/// Told the file or directory whose sync failed, as a path from the root, before the caller is.
+type SyncFailed = Arc<dyn Fn(&Path) + Send + Sync>;
 
 type Names = BTreeMap<OsString, usize>;
 
@@ -756,6 +765,13 @@ impl State {
         let fails = v.fail_syncs > 0;
         v.fail_syncs -= u32::from(fails);
         (self.seq, 100_000 + v.rng.next() % 9_900_000, fails)
+    }
+
+    /// Whom to tell that the sync of `path` failed, and its path from the root.
+    pub fn sync_failed(&self, disk: usize, path: &Path) -> Option<(SyncFailed, PathBuf)> {
+        let v = &self.volumes[disk];
+        let root = v.root.canonicalize().expect("the root is there");
+        Some((v.sync_failed.clone()?, path.strip_prefix(root).expect("a file of this disk").to_path_buf()))
     }
 
     /// The sync through `o` that began at `covers` is over; `fails` if writing back did. Whether it answers `EIO`.

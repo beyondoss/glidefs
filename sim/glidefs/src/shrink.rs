@@ -251,7 +251,7 @@ fn smaller(act: &Act) -> Vec<Act> {
                     let plain = (fill != Fill::Own).then_some(Io::Write { page, pages, fua, fill: Fill::Own });
                     [fewer, fua.then_some(Io::Write { page, pages, fua: false, fill }), plain].into_iter().flatten().collect()
                 }
-                Io::Zero { page, pages, trim } => one(pages).map(|pages| Io::Zero { page, pages, trim }).into_iter().collect(),
+                Io::Zero { page, pages, trim, fua } => one(pages).map(|pages| Io::Zero { page, pages, trim, fua }).into_iter().collect(),
                 Io::Read { page, pages } => one(pages).map(|pages| Io::Read { page, pages }).into_iter().collect(),
                 Io::Flush => Vec::new(),
             };

@@ -219,7 +219,7 @@ impl World {
         // Power loss may tear unsynced bytes at 512 (`E-powerloss`, `kernels/src/durability.rs`): a page with an uncovered write may be a mix.
         if torn && self.clusters.iter().any(|c| c.place == Place::Initial && !c.durable && c.step.is_some()) {
             // The background flush publishes what the disk holds, a torn page too.
-            self.clusters.push(Cluster { durable: false, ..Cluster::held(Page::Garbage, now) });
+            self.clusters.push(Cluster { durable: false, ..Cluster::held(Page::Torn, now) });
         }
     }
 
@@ -370,7 +370,7 @@ impl Content {
         let kind = if let Some(c) = lost {
             if c.durable { "lost_flushed_write" } else { "lost_acked_write" }
         } else if found.is_empty() {
-            if matches!(value, Page::Garbage | Page::Flipped(_)) { "garbage" } else { "future_or_foreign_write" }
+            if matches!(value, Page::Garbage | Page::Torn | Page::Flipped(_)) { "garbage" } else { "future_or_foreign_write" }
         } else if found.iter().any(|i| w.readable(&w.clusters[*i])) {
             "stale_read"
         } else if found.iter().all(|i| w.clusters[*i].place != Place::Shadowed)

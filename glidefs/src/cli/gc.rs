@@ -952,7 +952,6 @@ fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge
 const STOP_DRAIN: Duration = Duration::from_secs(20);
 
 /// One `glidefs gc` run against stores the caller opened, for the simulator: `run` past its opening of the stores (not a dry run, no quarantine),
-/// with no `index_delete`, which needs a real S3 endpoint: the orphaned snapshot index entries it finds are left, and are no failure of the run.
 /// Returns how many objects the run removed; an error wherever `run_gc` exits non-zero.
 #[cfg(feature = "test-utils")]
 #[allow(clippy::too_many_arguments)]
@@ -962,13 +961,13 @@ pub async fn gc_one_shot_for_test(
     grace_period: Duration,
     metastore: &Arc<dyn crate::metastore::MetaStore>,
     pool_drained: &[String],
-    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
+    s3_delete: &Arc<crate::parse_object_store::S3Delete>,
     collector_id: &str,
 ) -> Result<usize> {
     let collector = pass::Collector::new(collector_id, Vec::new())?;
     let stop = CancellationToken::new();
-    let mut s = gc_orchestrate(object_store, db_path, grace_period, 100_000, false, None, Some(metastore), pool_drained, cond_delete, &collector, &stop).await?;
-    s.index_deletes_failed = 0;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = s3_delete.clone();
+    let s = gc_orchestrate(object_store, db_path, grace_period, 100_000, false, Some(s3_delete), Some(metastore), pool_drained, &cond_delete, &collector, &stop).await?;
     exit_verdict(&s)?;
     Ok(s.packs_deleted + s.pass_packs_deleted + s.pass_snapshots_removed + s.pass_tombs_removed + s.layers_deleted + s.index_orphans_deleted + s.creating_heads_reaped + s.base_claims_reaped)
 }

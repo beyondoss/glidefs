@@ -443,16 +443,21 @@ fn a_restarted_daemon_flushes_without_being_told_anything() {
 }
 
 /// The daemon dies between the tomb and the index delete of the cut it forked from. The collector takes the snapshot and the tomb, which leaves an
-/// index entry naming nothing: the leftover `ARCHITECTURE.md` documents, not lost data. Red when `check/storage.rs` excuses no leftover.
+/// index entry naming nothing until its grace is over: the leftover `ARCHITECTURE.md` documents, not lost data. Red when `check/storage.rs` excuses no leftover.
 #[test]
 fn an_index_entry_left_by_a_delete_that_died_is_not_lost_data() {
     let fork = json!([12_000, {"Control": [1, {"Fork": {"on": 0, "from": {"Volume": 0}}}]}]);
     let kill = json!({"Kill": {"node": 0, "down_ms": 1000}});
-    let h = collects("gc-leftover", 1, &[create(), write(10_000), fork, chaos(12_570, kill)]);
-    // The first settle: the look purges every volume after it, and a purge takes the entry too.
-    let settled = h.iter().map(|e| &e["what"]["Stored"]).find(|s| s["settled"] == true).expect("a settle");
+    // A run of a long grace takes the snapshot and leaves the entry, which is younger; the settle's runs take that too.
+    let long = json!([60_000, {"Gc": {"grace_ms": 86_400_000}}]);
+    let h = collects("gc-leftover", 1, &[create(), write(10_000), fork, chaos(12_570, kill), long]);
     let dangling = |f: &Value| f["via"].as_str().is_some_and(|v| v.starts_with("snapshot-index:"));
-    assert!(settled["findings"].as_array().expect("findings").iter().any(dangling), "the kill no longer lands between the two: {settled}");
+    let left = |settled: bool| {
+        let stored = h.iter().map(|e| &e["what"]["Stored"]).find(|s| s["settled"] == settled).expect("a run");
+        stored["findings"].as_array().expect("findings").iter().any(dangling)
+    };
+    assert!(left(false), "the kill no longer lands between the two: {h:?}");
+    assert!(!left(true), "the collector leaves the entry");
 }
 
 /// 48 MiB in parts that share a narrow link: the snapshot is late, and is taken. v0.12.0 waited for each part as if it were alone and answered 500.

@@ -46,7 +46,9 @@
 //!
 //! | Excuse | Opened by | Closed by |
 //! |---|---|---|
-//! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
+//! | unhealthy: every deadline and 500/503 | a link, stall or full disk fault, a stop, a successor killed | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
+//! | the same, but no guest I/O error | a handoff | `RECOVERY`; `Settled` |
+//! | of these, a guest's flush is excused by none of the link's, wide or narrow: it is of the local disk | | |
 //! | a deadline, and no error; not an attach's, which sends next to nothing (a resize's is one: it waits for the upload under way) | a `Narrow` link: what shares it is late, and that is all | its end plus `RECOVERY`; `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | a power cut or a new disk on its node (a restart of the daemon keeps the latch); an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
@@ -57,7 +59,7 @@
 //! | damage: the same, `cache_lost` and `head_absent`, for a volume with a file hit (all sent there, before or after, if the node's) and its forks | `Rotted` | the disk replaced |
 //! | a small file is damaged: `local_file_damaged` for that volume on that node, and nothing else | `Rotted`, outside the data files (`.node-holder`: every volume sent there) | the disk replaced; an Ok create, attach, detach or purge there, sent since |
 //! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
-//! | a claim is left (`detaching`, guest EIO) | a claiming call that answered 500, or nothing in time | an Ok claiming call on that node; its `Down` |
+//! | a claim is left (`detaching`; guest EIO, but for an attach or a promote that was refused) | a claiming call that answered 500, or nothing in time | an Ok claiming call on that node; its `Down` |
 //! | a resize still runs (`resizing`, guest EIO) | a resize not answered in time | the same, or `Settled` |
 //! | head `Creating` | a create that may have happened | an Ok create, attach or purge; for the create's own retry also `Settled` |
 //! | head `Purging` | a purge that may have happened | an Ok create, attach or purge |
@@ -101,6 +103,11 @@ fn clear(spans: &Spans, node: NodeId, from: Duration, to: Duration) -> bool {
 pub struct Progress {
     /// When each node was unhealthy.
     sick: Spans,
+    /// When a node was handing over to a new daemon: its calls may be refused or late, and its guests may wait, but they see no error (the
+    /// repository's `README.md`, "What guests see during a planned handoff").
+    turning: Spans,
+    /// When a node's link to the store was faulty.
+    cut_off: Spans,
     /// When each node's link was narrow: answers may be late, and an error has no more excuse than on any other.
     narrow: Spans,
     /// When a node's disk may still have a sync to fail. An open span ends at `Duration::MAX` until an event closes it.
@@ -115,6 +122,8 @@ pub struct Progress {
     damaged: BTreeSet<(NodeId, Vol)>,
     /// The nodes with a flipped bit in a file of their own, until that disk is replaced: every volume sent there later depends on it too.
     hurt: BTreeSet<NodeId>,
+    /// Nodes with a flipped bit in their device map: the next start fails.
+    unstartable: BTreeSet<NodeId>,
     /// The volumes a small file of GlideFS's own was flipped for, on a node's disk, and when.
     small: BTreeMap<(NodeId, Vol), Duration>,
     calls: BTreeMap<(StepId, u32), Call>,
@@ -201,6 +210,8 @@ struct State {
     /// Nodes that may keep a claim on the name (`detach_handoff`: a teardown that runs or is stranded), or still run a resize.
     held: BTreeSet<NodeId>,
     resizing: BTreeSet<NodeId>,
+    /// The same as `held`, but for an attach or a promote that was refused: the node then serves its guest as before.
+    stranded: BTreeSet<NodeId>,
     /// Nodes that stopped with the volume's files still on their disk: their next start recovers it.
     kept: BTreeSet<NodeId>,
     snapshots: u32,
@@ -209,6 +220,8 @@ struct State {
     /// Counts the sends and answers of calls that move or resize the volume.
     moves: u32,
     grown: u32,
+    /// A grow failed and may have been recorded: the caller still knows the old size, and a smaller grow is a shrink.
+    half_grown: bool,
     refused_after_settle: bool,
     /// Purges sent, over every life of the name.
     purges: u32,
@@ -287,7 +300,7 @@ impl State {
 
 impl Progress {
     fn healthy(&self, node: NodeId, from: Duration, to: Duration) -> bool {
-        clear(&self.sick, node, from, to)
+        [&self.sick, &self.turning, &self.cut_off].into_iter().all(|spans| clear(spans, node, from, to))
     }
 
     /// Healthy, and on a link wide enough, so that a late answer has no excuse.
@@ -301,6 +314,15 @@ impl Progress {
             // A resize closes the export, and so waits for the upload under way.
             Request::Attach if !matches!(c.op, Control::Resize { .. }) => self.healthy(c.on.node, c.at, c.at + limit),
             _ => self.prompt(c.on.node, c.at, c.at + limit),
+        }
+    }
+
+    /// The same of a guest's request. A flush is of the local disk (`ARCHITECTURE.md`, "writes continue to local SSD"): the store excuses it nothing.
+    fn prompt_io(&self, g: &Guest) -> bool {
+        let (node, from, to) = (g.on.node, g.at, g.at + IO_WITHIN);
+        match g.io {
+            Io::Flush => clear(&self.sick, node, from, to) && clear(&self.turning, node, from, to),
+            _ => self.prompt(node, from, to),
         }
     }
 
@@ -321,7 +343,7 @@ impl Progress {
                     LinkFault::Slow { ms } if ms < 10_000 => Duration::from_millis(u64::from(ms)),
                     _ => RECOVERY,
                 };
-                (node, lasts + extra)
+                return self.cut_off.entry(node).or_default().push((at, at + lasts + extra));
             }
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
             Fault::Handoff { node } => {
@@ -330,7 +352,7 @@ impl Progress {
                 if !clear(&self.unreadable, node, at, at) {
                     self.latch_all(node);
                 }
-                (node, RECOVERY)
+                return self.turning.entry(node).or_default().push((at, at + RECOVERY));
             }
             Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => {
@@ -368,6 +390,9 @@ impl Progress {
             Some(vol) => {
                 self.damaged.insert((node, vol));
             }
+            // Read at a start only: what runs has no excuse.
+            None if file.ends_with("_devices.json") => drop(self.unstartable.insert(node)),
+            None if file != ".node-holder" => {}
             None => {
                 self.hurt.insert(node);
                 let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&node));
@@ -408,7 +433,13 @@ impl Progress {
         if disk == DiskLeft::Nothing {
             self.damaged.retain(|&(node, _)| node != boot.node);
             self.hurt.remove(&boot.node);
+            self.unstartable.remove(&boot.node);
             self.small.retain(|&(node, _), _| node != boot.node);
+        }
+        if self.unstartable.remove(&boot.node) {
+            self.hurt.insert(boot.node);
+            let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&boot.node));
+            self.damaged.extend(there.map(|(&vol, _)| (boot.node, vol)));
         }
         // A failed sync latches until the machine restarts, across restarts of the daemon (`ARCHITECTURE.md`, "A failed sync").
         if disk != DiskLeft::Whole {
@@ -427,6 +458,7 @@ impl Progress {
                 v.holder = None;
             }
             v.held.remove(&boot.node);
+            v.stranded.remove(&boot.node);
             v.resizing.remove(&boot.node);
             if disk == DiskLeft::Nothing {
                 v.lost |= v.mark.contains(&boot.node);
@@ -513,6 +545,10 @@ impl Progress {
         if !c.late && (done(answer) || matches!(answer, Answer::Refused { status: ..500, .. })) {
             self.forks.retain(|(fork, _)| *fork != (c.vol, c.op));
         }
+        if c.request == Request::Purge && done(answer) {
+            // Its files went with it.
+            self.damaged.remove(&(c.on.node, c.vol));
+        }
         let v = self.vols.entry(c.vol).or_default();
         v.moves += u32::from(moves(c.request));
         if c.request == Request::Purge && matches!(answer, Answer::Refused { code, .. } if code == "fenced") {
@@ -551,12 +587,16 @@ impl Progress {
             self.taken.insert(base);
         }
         if !ok {
+            v.half_grown |= matches!(c.op, Control::Resize { .. });
             // A resize that failed may have left the export closed.
             if matches!(c.op, Control::Resize { .. }) && v.holder == Some(c.on) {
                 v.holder = None;
             }
             if claims(c.request) {
                 v.held.insert(c.on.node);
+                if *answer == Answer::TimedOut || !matches!(c.request, Request::Attach | Request::Promote) {
+                    v.stranded.insert(c.on.node);
+                }
             }
             if *answer == Answer::TimedOut && matches!(c.op, Control::Resize { .. }) {
                 v.resizing.insert(c.on.node);
@@ -576,6 +616,7 @@ impl Progress {
         if claims(c.request) {
             v.kept.remove(&c.on.node);
             v.held.remove(&c.on.node);
+            v.stranded.remove(&c.on.node);
             v.resizing.remove(&c.on.node);
         }
         if attaches(c.request) || c.request == Request::Purge {
@@ -713,6 +754,7 @@ impl Progress {
             409 if code == "owner_closed" => v.closed || self.pending(c.vol, |o| o.request == Request::CloseOwner),
             409 if code == "unnamed" => {
                 matches!(source, Some(Source::Snapshot(s, _)) if s == c.vol)
+                    || v.half_grown && matches!(c.op, Control::Resize { .. })
                     || matches!(c.op, Control::Promote { base, .. } if self.taken.contains(&base))
             }
             404 if code == "not_found" => {
@@ -782,7 +824,7 @@ impl Progress {
     fn judge_io(&self, at: Duration, step: StepId, g: &Guest, answer: &Answer) -> Result<(), Violation> {
         let what = format!("step {step}, {:?} of volume {} on node {}", g.io, g.vol, g.on.node);
         if *answer == Answer::TimedOut || at - g.at > IO_WITHIN {
-            if self.prompt(g.on.node, g.at, g.at + IO_WITHIN) {
+            if self.prompt_io(g) {
                 return broken("no_answer", format!("{what}: no answer within {IO_WITHIN:?} on a healthy node"));
             }
             return Ok(());
@@ -791,15 +833,15 @@ impl Progress {
         let Some(v) = self.vols.get(&g.vol) else { return broken("unexplained_error", format!("{what}: {e}")) };
         let node = g.on.node;
         let superseded = v.superseded(node);
-        let moved = v.moves != g.moves || self.pending(g.vol, |c| moves(c.request)) || v.held.contains(&node) || v.resizing.contains(&node) || v.purging;
+        let moved = v.moves != g.moves || self.pending(g.vol, |c| moves(c.request)) || v.stranded.contains(&node) || v.resizing.contains(&node) || v.purging;
         let past_end = match g.io {
             Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } | Io::Read { page, pages } => page + pages > VOLUME_PAGES + v.grown,
             Io::Flush => false,
         };
-        let synced = matches!(g.io, Io::Flush | Io::Write { fua: true, .. });
+        let synced = g.io.syncs();
         let latched = synced && self.latched.contains(&(node, g.vol));
         let withheld = e.starts_with("no export serves") && !clear(&self.withheld, node, g.at, at);
-        if superseded || moved || past_end || latched || withheld || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
+        if superseded || moved || past_end || latched || withheld || self.rotten(node, g.at, at, [g.vol].into_iter()) || !clear(&self.sick, node, g.at, at) || g.io != Io::Flush && !clear(&self.cut_off, node, g.at, at) || synced && !clear(&self.failing, node, g.at, at) {
             return Ok(());
         }
         broken("unexplained_error", format!("{what}: {e} on a healthy node"))
@@ -807,7 +849,7 @@ impl Progress {
 
     /// A guest answer that was Ok: what it shows of the disk and, after settle, of the volume.
     fn works(&mut self, at: Duration, g: Guest) {
-        if matches!(g.io, Io::Flush | Io::Write { fua: true, .. }) {
+        if g.io.syncs() {
             self.synced(g.on.node, g.at, at);
             // A latched cache answers no flush Ok, and with no sync left to fail none latches it.
             if !self.may_fail(g.on.node) {
@@ -849,6 +891,8 @@ impl Rule for Progress {
             What::Settled => {
                 self.settled = true;
                 self.sick.clear();
+                self.turning.clear();
+                self.cut_off.clear();
                 self.narrow.clear();
                 self.failing.clear();
                 self.withheld.clear();
@@ -902,7 +946,7 @@ impl Rule for Progress {
                 self.taken.insert(*base);
             }
             What::Abandon { .. } => {}
-            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::Withheld { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::Withheld { .. } | What::Files { .. } | What::Standing { .. } | What::SyncFailed { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
             What::Rotted { node, file, vol, page } => self.rotted(at, *node, file, *vol, page.is_none()),
             What::Reissued { step, on } => {
                 if let Some(io) = self.ios.get_mut(step) {
@@ -925,7 +969,7 @@ impl Rule for Progress {
             }
         }
         for (&step, g) in &self.ios {
-            if self.prompt(g.on.node, g.at, g.at + IO_WITHIN) {
+            if self.prompt_io(g) {
                 return broken("no_answer", format!("step {step}, {:?} of volume {} on node {}: never answered", g.io, g.vol, g.on.node));
             }
         }

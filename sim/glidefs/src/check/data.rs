@@ -94,11 +94,18 @@ struct Hit {
 /// `ARCHITECTURE.md` ("A restart is not a power loss") does not promise against; a power loss or a new disk ends them all.
 #[derive(Default)]
 struct Excuses {
-    /// Syncs a fault made fail. With two, the failed one's record may have failed too: "if that write or sync fails the file is removed, so the
-    /// next open is the second row".
-    failed_syncs: u32,
+    /// The syncs that failed since the cache was last opened by a new process, by whose file it was (`None`: the node's own, the directory
+    /// included, which counts for every volume). With two, the failed one's record may have failed too: "if that write or sync fails the file is
+    /// removed, so the next open is the second row".
+    failed_syncs: BTreeMap<Option<Vol>, u32>,
     /// When reads last began to fail: the record may be "unreadable".
     reads_failed: Option<Duration>,
+}
+
+impl Excuses {
+    fn syncs_failed(&self, vol: Vol) -> u32 {
+        [None, Some(vol)].iter().filter_map(|of| self.failed_syncs.get(of)).sum()
+    }
 }
 
 /// `reign`: [`Owner::reign`] when it was sent.
@@ -143,9 +150,9 @@ pub struct Data {
     /// A disk has had a bit flipped, so bytes that are no write's are told apart from a torn write's.
     flipped: bool,
     excuses: BTreeMap<NodeId, Excuses>,
-    /// Processes that answered a flush with an error after a sync failed: they returned the failure, so they had recorded it ("written and synced
+    /// Processes that answered a volume's flush with an error after a sync of it failed: they returned the failure, so they had recorded it ("written and synced
     /// by `LocalSync` before the failure is returned"). Of the others, the one killed in between is not covered (#451, failure modes).
-    latched: BTreeSet<Boot>,
+    latched: BTreeSet<(Boot, Vol)>,
     at: Duration,
     /// Nodes whose link to the heads was ever faulted: a re-opened writer may still owe its new name there.
     heads_faulted: BTreeSet<NodeId>,
@@ -219,8 +226,8 @@ impl Rule for Data {
                 let serving = self.up.get(node).copied().unwrap_or(1);
                 self.handing.insert(*node, serving);
             }
-            What::Fault { fault: Fault::FailSyncs { node, n }, .. } => {
-                self.excuses.entry(*node).or_default().failed_syncs += u32::from(*n);
+            What::SyncFailed { node, vol, .. } => {
+                *self.excuses.entry(*node).or_default().failed_syncs.entry(*vol).or_default() += 1;
                 self.reopens_loose(*node);
             }
             What::Fault { fault: Fault::FailReads { node, .. }, .. } => {
@@ -317,8 +324,8 @@ impl Data {
         }
         // What served it then serves the volume now: only then does the answer say anything of what the volume holds.
         let here = v.owner.holds(on.node) && v.owner.reign == reign;
-        if matches!(io, Io::Flush | Io::Write { fua: true, .. }) && matches!(answer, Answer::IoError(_)) && self.excuses.get(&on.node).is_some_and(|e| e.failed_syncs > 0) {
-            self.latched.insert(on);
+        if io.syncs() && matches!(answer, Answer::IoError(_)) && self.excuses.get(&on.node).is_some_and(|e| e.syncs_failed(vol) > 0) {
+            self.latched.insert((on, vol));
         }
         if ok && matches!(io, Io::Write { .. }) && v.named == Some((on.node, true)) && !self.heads_faulted.contains(&on.node) {
             v.returned = true;
@@ -339,9 +346,13 @@ impl Data {
                     }
                 }
             }
-            (Io::Zero { page, pages, .. }, _) if *answer != Answer::TimedOut => {
-                let ok = ok && v.owner.reign == reign;
-                (page..page + pages).for_each(|p| v.page(p).answered(step, ok, now));
+            (Io::Zero { page, pages, fua, .. }, _) if *answer != Answer::TimedOut => {
+                let performed = ok && v.owner.reign == reign;
+                (page..page + pages).for_each(|p| v.page(p).answered(step, performed, now));
+                if ok && fua && here {
+                    v.cover(at, false);
+                    (page..page + pages).for_each(|p| v.page(p).fua(step, at));
+                }
             }
             (Io::Flush, Answer::Ok) if here => v.cover(at, false),
             (Io::Read { page, .. }, Answer::Pages(got)) if here => {
@@ -359,6 +370,8 @@ impl Data {
         // A legal flip is judged as the value it is a flip of, so an older or a foreign one is still refused.
         let got = match found {
             Page::Flipped(of) => Some(of.map_or(Page::Zero, Page::Written)).filter(|&v| self.may_be_flipped(node, vol, page, v)).unwrap_or(found),
+            // A flip in a torn page: judged as the torn page.
+            Page::Garbage if self.may_be_flipped(node, vol, page, Page::Torn) => Page::Torn,
             _ => found,
         };
         let v = self.volumes.get_mut(&vol).expect("the caller holds it");
@@ -401,7 +414,7 @@ impl Data {
                     }
                 }
                 // Never an excuse: damage is answered with the true value or an error.
-                let kind = if self.flipped && matches!(got, Page::Flipped(_) | Page::Garbage) { "damaged_bytes" } else { bad.kind };
+                let kind = if self.flipped && matches!(got, Page::Flipped(_) | Page::Torn | Page::Garbage) { "damaged_bytes" } else { bad.kind };
                 Err(broken("data", kind, text()))
             }
         }
@@ -733,7 +746,7 @@ impl Data {
     /// Whether the next open of `vol` on `node` may be one after a power loss though the machine ran on.
     fn loose(&self, node: NodeId, vol: Vol) -> bool {
         self.excuses.get(&node).is_some_and(|e| {
-            e.failed_syncs >= 2 || e.reads_failed.is_some_and(|since| self.at < since + READS_FAIL)
+            e.syncs_failed(vol) >= 2 || e.reads_failed.is_some_and(|since| self.at < since + READS_FAIL)
         })
     }
 
@@ -764,6 +777,8 @@ impl Data {
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {
+        // The other process of a handoff has the files open already: what failed under this one is still its to know.
+        let shared = left == DiskLeft::Whole && (self.handing.get(&boot.node) == Some(&boot.boot) || self.up.get(&boot.node).is_some_and(|&up| up > boot.boot));
         if self.handing.get(&boot.node) == Some(&boot.boot) && left == DiskLeft::Whole {
             self.handing.remove(&boot.node);
             let next = Boot { boot: boot.boot + 1, ..boot };
@@ -783,13 +798,13 @@ impl Data {
             .filter(|(_, c)| matches!(c, Call::Io { on, .. } if on.node == boot.node && on.boot > boot.boot))
             .map(|((step, _), _)| *step)
             .collect();
-        let unrecorded = self.excuses.get(&boot.node).is_some_and(|e| e.failed_syncs > 0) && !self.latched.contains(&boot);
         self.volumes.values_mut().for_each(|v| v.owner.mark.ended(boot.node));
         for vol in held {
             let loose = left == DiskLeft::SyncedAtLeast || (left == DiskLeft::Whole && self.loose(boot.node, vol));
             if loose {
                 self.keep(vol);
             }
+            let unrecorded = self.excuses.get(&boot.node).is_some_and(|e| e.syncs_failed(vol) > 0) && !self.latched.contains(&(boot, vol));
             let v = self.volumes.get_mut(&vol).expect("just listed");
             v.story.push(format!("{boot:?} died, leaving {left:?}"));
             match left {
@@ -800,6 +815,9 @@ impl Data {
         }
         if left != DiskLeft::Whole {
             self.excuses.remove(&boot.node);
+        } else if !shared && let Some(e) = self.excuses.get_mut(&boot.node) {
+            // The next open is judged by what was just said of it, and starts clean or latched.
+            e.failed_syncs.clear();
         }
         if left == DiskLeft::Nothing {
             self.epochs.insert(boot.node, disk.epoch + 1);

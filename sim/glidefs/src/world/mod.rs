@@ -151,13 +151,17 @@ impl World {
         self.look(plan, step);
     }
 
-    /// What each node still owes and cannot serve, all its retries since the world healed included (`RECOVERY`).
+    /// What each node still owes and cannot serve, all its retries since the world healed included (`RECOVERY`), and the files it has of each volume.
     fn withheld(&self, plan: &Plan) {
         let vols: std::collections::BTreeSet<_> = plan.steps.iter().filter_map(|s| if let crate::plan::Act::Control(vol, _) = s.act { Some(vol) } else { None }).collect();
         for n in &self.nodes {
             for &vol in &vols {
                 if let (Some(on), Some(why)) = (n.boot(), n.withholds(vol, DEADLINE)) {
                     self.history.push(What::Withheld { on, vol, why });
+                }
+                let files = n.files_of(vol);
+                if let Some(on) = n.boot().filter(|_| !files.is_empty()) {
+                    self.history.push(What::Files { on, vol, files });
                 }
             }
         }

@@ -229,7 +229,7 @@ fn a_reissued_write_is_not_a_survivor_of_the_disk() {
     let after = |reissued| {
         let mut h = H::default();
         done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
-        h.push(What::Fault { step: 0, fault: Fault::FailSyncs { node: 0, n: 1 } });
+        h.push(What::SyncFailed { node: 0, file: "vol-0.cache".into(), vol: Some(0) });
         let write = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: false, fill: Default::default() });
         let beside = h.send(0, 0, Io::Read { page: 0, pages: 1 });
         for step in [write, beside].into_iter().filter(|_| reissued) {

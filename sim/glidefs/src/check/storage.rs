@@ -8,7 +8,7 @@
 //! The same holds of a node's own disk: a node that answered a purge Ok removed its files durably, so whatever crashes follow, it owes the volume
 //! nothing at settle unless it was asked to open it again.
 use super::{Rule, Violation};
-use crate::history::{Answer, Event, Request, What};
+use crate::history::{Answer, DiskLeft, Event, Request, What};
 use crate::plan::{Control, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +38,10 @@ pub struct Storage {
     opens: BTreeMap<(StepId, u32), (NodeId, Vol)>,
     /// The nodes that answered a purge of the volume Ok and were not asked to open it since.
     rid: BTreeSet<(NodeId, Vol)>,
+    /// The volumes a purge of which was answered Ok, with no request since or beside it that may make one of the name.
+    gone: BTreeSet<Vol>,
+    /// The nodes whose power was cut: an export's lock files are removed last and that is not synced, so they may be back, empty.
+    cut: BTreeSet<NodeId>,
 }
 
 impl Storage {
@@ -88,11 +92,12 @@ impl Storage {
         }
     }
 
-    /// Which nodes have no files of which volume.
+    /// Which nodes have no files of which volume, and which volumes are gone.
     fn saw_files(&mut self, what: &What) {
         match what {
             What::Control { step, call, vol, on, request: Request::Create | Request::Attach, .. } => {
                 self.rid.remove(&(on.node, *vol));
+                self.gone.remove(vol);
                 self.opens.insert((*step, *call), (on.node, *vol));
             }
             What::Control { step, call, vol, on, request: Request::Purge, .. } => drop(self.purges.insert((*step, *call), (on.node, *vol))),
@@ -104,11 +109,16 @@ impl Storage {
                 }
                 if let Some(of) = self.purges.remove(&key)
                     && *answer == Answer::Ok
-                    && !self.opens.values().any(|o| *o == of)
                 {
-                    self.rid.insert(of);
+                    if !self.opens.values().any(|o| *o == of) {
+                        self.rid.insert(of);
+                    }
+                    if !self.opens.values().any(|o| o.1 == of.1) {
+                        self.gone.insert(of.1);
+                    }
                 }
             }
+            What::Down { boot, disk: DiskLeft::SyncedAtLeast } => drop(self.cut.insert(boot.node)),
             _ => {}
         }
     }
@@ -141,6 +151,23 @@ impl Rule for Storage {
             let text = format!("node {} answered a purge of volume {vol} Ok and still withholds it at settle: {why}", on.node);
             return Err(violation("withholds_a_purged_volume".into(), text));
         }
+        if let What::Files { on, vol, files } = &event.what
+            && self.rid.contains(&(on.node, *vol))
+            && files.iter().any(|f| !(f.ends_with(".lock") && self.cut.contains(&on.node)))
+        {
+            let text = format!("node {} answered a purge of volume {vol} Ok and still has {} at settle", on.node, files.join(", "));
+            return Err(violation("files_of_a_purged_volume".into(), text));
+        }
+        if let What::Standing { heads, indexed } = &event.what {
+            if let Some(vol) = heads.intersection(&self.gone).next() {
+                return Err(violation("head_of_a_purged_volume".into(), format!("a purge of volume {vol} was answered Ok and its head is in the store at settle")));
+            }
+            let deleted = |vol: &Vol, seq: &u64| self.gone.contains(vol) || self.vols.get(vol).is_some_and(|v| v.deleted.contains(seq));
+            if let Some((vol, seq)) = indexed.iter().find(|(vol, seq)| deleted(vol, seq)) {
+                let text = format!("snapshot {seq} of volume {vol} is still listed at settle, though the delete of it or of the volume was answered Ok");
+                return Err(violation("lists_a_deleted_snapshot".into(), text));
+            }
+        }
         let What::Stored { settled, findings, gc_error } = &event.what else {
             self.saw(&event.what);
             return Ok(());
@@ -169,8 +196,7 @@ fn broken(f: &Finding, settled: bool) -> bool {
         // Not garbage yet: GlideFS keeps a pack its writer may still name until a seize, the second commit after it or a purge (the repository's `ARCHITECTURE.md`,
         // the slot rule; `kernels/src/pack_window.rs`), and a volume that is idle at settle reaches none of them.
         Severity::Unreachable if f.family.starts_with("pending-") => false,
-        // The simulated collector has no `index_delete` (it needs a real S3 endpoint), so it cannot sweep orphaned snapshot index entries.
-        Severity::Unreachable => settled && f.family != "snapshot-index",
+        Severity::Unreachable => settled,
     }
 }
 
@@ -201,12 +227,12 @@ mod tests {
     fn garbage_is_a_leak_only_after_settle() {
         assert_eq!(judge(Severity::Unreachable, "pack", false), None);
         assert_eq!(judge(Severity::Unreachable, "pack", true).as_deref(), Some("leak_pack"));
-        assert_eq!(judge(Severity::Unreachable, "snapshot-index", true), None);
+        assert_eq!(judge(Severity::Unreachable, "snapshot-index", true).as_deref(), Some("leak_snapshot-index"));
         assert_eq!(judge(Severity::Unreachable, "pending-pack", true), None);
         assert_eq!(judge(Severity::Unreachable, "creating-head", true).as_deref(), Some("leak_creating-head"));
     }
 
-    /// Node 0 is asked to purge volume 0 with an attach of it `beside` or `after`, then withholds it at settle.
+    /// Node 0 is asked to purge volume 0 with an attach of it `beside` or `after`; at settle it withholds it, or has a file of it, which is judged alike.
     fn withheld(answer: Answer, beside: bool, after: bool, on: NodeId) -> Option<String> {
         use crate::history::{Boot, Token};
         let mut s = Storage::default();
@@ -220,7 +246,11 @@ mod tests {
             story.push(ask(3, Request::Attach));
         }
         assert!(story.into_iter().all(|what| see(what).is_none()));
-        see(What::Withheld { on: Boot { node: on, boot: 2 }, vol: 0, why: "x".into() })
+        let on = Boot { node: on, boot: 2 };
+        let withheld = see(What::Withheld { on, vol: 0, why: "x".into() });
+        assert_eq!(withheld.is_some(), see(What::Files { on, vol: 0, files: vec!["vol-0.wal".into()] }).is_some_and(|k| k == "files_of_a_purged_volume"));
+        assert_eq!(see(What::Files { on, vol: 0, files: vec!["vol-0.wal.lock".into()] }), None, "its power was cut");
+        withheld
     }
 
     #[test]
@@ -230,6 +260,25 @@ mod tests {
         assert_eq!(withheld(Answer::TimedOut, false, false, 0), None, "a purge never answered promises nothing");
         assert_eq!(withheld(Answer::Ok, true, false, 0), None, "an attach beside it may have opened it after");
         assert_eq!(withheld(Answer::Ok, false, true, 0), None, "asked to open it again");
+    }
+
+    /// Node 0 answers a purge of volume 0 Ok, then `next` happens, and the store still lists its head or its snapshot.
+    fn standing(next: Option<Request>, head: bool) -> Option<String> {
+        use crate::history::{Boot, Token};
+        let mut s = Storage::default();
+        let mut see = |what| s.see(&Event { at: Default::default(), what }).err().map(|v| v.kind);
+        let ask = |step, request| What::Control { step, call: 0, vol: 0, on: Boot { node: 1, boot: 1 }, op: Control::Purge, request, token: Token::default() };
+        let story = [Some(ask(1, Request::Purge)), Some(What::Answer { step: 1, call: 0, answer: Answer::Ok }), next.map(|r| ask(2, r))];
+        assert!(story.into_iter().flatten().all(|what| see(what).is_none()));
+        see(What::Standing { heads: head.then_some(0).into_iter().collect(), indexed: (!head).then_some((0, 3)).into_iter().collect() })
+    }
+
+    #[test]
+    fn what_was_purged_is_not_in_the_store() {
+        assert_eq!(standing(None, true).as_deref(), Some("head_of_a_purged_volume"));
+        assert_eq!(standing(None, false).as_deref(), Some("lists_a_deleted_snapshot"));
+        assert_eq!(standing(Some(Request::Create), true), None, "asked to make it again");
+        assert_eq!(standing(Some(Request::Drain), true).as_deref(), Some("head_of_a_purged_volume"), "a drain makes none");
     }
 
     #[test]

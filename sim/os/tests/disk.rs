@@ -480,7 +480,7 @@ fn names_and_links() -> String {
     t.as_file().sync_all().expect("syncs");
     t.persist(at("one")).expect("persists");
     let mut t = tempfile::NamedTempFile::new_in(dir.path()).expect("a temporary");
-    t.write_vectored(&[IoSlice::new(b"tw"), IoSlice::new(b"o")]).expect("writes");
+    assert_eq!(t.write_vectored(&[IoSlice::new(b"tw"), IoSlice::new(b"o")]).expect("writes"), 3);
     t.as_file().sync_all().expect("syncs");
     t.persist_noclobber(at("two")).expect("persists");
     std::fs::hard_link(at("two"), at("three")).expect("links");

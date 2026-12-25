@@ -44,7 +44,7 @@ use glidefs_kernels::handoff_phase::WritesEnded;
 
 /// See [`ExportRouter::on_device_removal`].
 #[cfg(any(test, feature = "test-utils"))]
-pub type DeviceRemoval = Arc<dyn Fn(&str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+pub type DeviceRemoval = Arc<dyn Fn(&str) -> futures::future::BoxFuture<'static, std::io::Result<()>> + Send + Sync>;
 
 /// How long a teardown waits for the writes admitted before it closed the gate. Past it the teardown still drains, and keeps the writer mark.
 /// Under the 30 s default shutdown timeout, so a stop with a write that never ends still drains what it can.
@@ -6036,7 +6036,7 @@ impl ExportRouter {
         {
             let removal = self.device_removal.lock().clone();
             if let Some(gone) = removal {
-                gone(name).await;
+                gone(name).await?;
             }
         }
         match transport {

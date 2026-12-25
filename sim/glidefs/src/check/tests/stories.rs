@@ -44,7 +44,7 @@ impl H {
         self.write_at(node, 0)
     }
     fn zero(&mut self) {
-        let s = self.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true });
+        let s = self.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true, fua: false });
         self.answer(s, Answer::Ok);
     }
     fn flush(&mut self, node: NodeId) {
@@ -354,7 +354,7 @@ fn after_a_failed_sync_a_kill_still_keeps_what_was_answered() {
     let failed = |n: u8, told: bool| {
         let mut h = H::new();
         h.write(0);
-        h.push(What::Fault { step: 0, fault: Fault::FailSyncs { node: 0, n } });
+        (0..n).for_each(|_| h.push(What::SyncFailed { node: 0, file: "vol-0.cache".into(), vol: Some(0) }));
         if told {
             let f = h.send(0, 0, Io::Flush);
             h.answer(f, Answer::IoError("EIO".into()));
@@ -385,6 +385,29 @@ fn after_a_failed_sync_a_kill_still_keeps_what_was_answered() {
         h.read(0, ZERO);
         if told { h.illegal("lost_flushed_write") } else { h.legal() }
     }
+}
+
+/// What failed is an excuse for the open that follows, of that volume, and not for the ones after it.
+#[test]
+fn a_failed_sync_excuses_one_open_of_its_own_volume() {
+    let two = |vol: Option<Vol>| {
+        let mut h = H::new();
+        h.write(0);
+        (0..2).for_each(|_| h.push(What::SyncFailed { node: 0, file: "a file".into(), vol }));
+        h
+    };
+    for (vol, legal) in [(Some(0), true), (None, true), (Some(1), false)] {
+        let mut h = two(vol);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+        if legal { h.legal() } else { h.illegal("lost_acked_write") }
+    }
+    let mut h = two(Some(0));
+    h.down(0, DiskLeft::Whole);
+    h.write(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, ZERO);
+    h.illegal("lost_acked_write");
 }
 
 /// A damaged `.wal` or `.boot` is refused by GlideFS, never read as fewer records: a flip excuses no lost write.
@@ -542,7 +565,7 @@ fn a_torn_page_may_be_published_by_the_background_flush() {
     h.write(0);
     h.down(0, DiskLeft::SyncedAtLeast);
     h.takeover();
-    h.read(1, Page::Garbage);
+    h.read(1, Page::Torn);
     h.legal();
 }
 
@@ -551,20 +574,26 @@ fn only_power_loss_over_an_unflushed_write_may_tear() {
     story(|h| {
         h.write(0);
         h.down(0, DiskLeft::SyncedAtLeast);
-        h.read(0, Page::Garbage);
+        h.read(0, Page::Torn);
     })
     .legal();
     story(|h| {
         h.write(0);
-        h.flush(0);
         h.down(0, DiskLeft::SyncedAtLeast);
         h.read(0, Page::Garbage);
     })
     .illegal("garbage");
     story(|h| {
         h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, Page::Torn);
+    })
+    .illegal("garbage");
+    story(|h| {
+        h.write(0);
         h.down(0, DiskLeft::Whole);
-        h.read(0, Page::Garbage);
+        h.read(0, Page::Torn);
     })
     .illegal("garbage");
 }
@@ -626,7 +655,7 @@ fn a_replaced_disk_may_serve_while_its_attach_is_in_flight() {
 #[test]
 fn an_answer_of_the_machine_that_was_replaced_is_not_its_successors() {
     let mut h = H::new();
-    let s = h.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true });
+    let s = h.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true, fua: false });
     h.down(0, DiskLeft::Nothing);
     h.answer(s, Answer::Ok);
     h.legal();
@@ -1707,7 +1736,16 @@ fn a_read_tells_a_flipped_page_from_the_rest() {
     assert_eq!(read_stamp(&fill(7, 4, Fill::Own), 3), Page::Garbage, "another place");
     let mut torn = fill(7, 3, Fill::Own);
     torn[..512].copy_from_slice(&fill(8, 3, Fill::Own)[..512]);
-    assert_eq!(read_stamp(&torn, 3), Page::Garbage);
+    assert_eq!(read_stamp(&torn, 3), Page::Torn);
+    torn[512..1024].copy_from_slice(&fill(8, 3, Fill::Noise)[512..1024]);
+    torn[1024..1536].fill(0);
+    assert_eq!(read_stamp(&torn, 3), Page::Torn);
+    let mut moved = torn;
+    moved[2048..2560].copy_from_slice(&fill(7, 4, Fill::Own)[2048..2560]);
+    assert_eq!(read_stamp(&moved, 3), Page::Garbage, "a sector of another page");
+    torn[2048..2304].copy_from_slice(&fill(8, 3, Fill::Own)[2048..2304]);
+    torn[2304..2560].fill(0);
+    assert_eq!(read_stamp(&torn, 3), Page::Garbage, "half a sector");
 }
 
 impl H {

@@ -310,7 +310,7 @@ impl Store {
             kind @ 0..5 => {
                 let fua = kind == 0;
                 let zero = kind == 4;
-                let io = if zero { Io::Zero { page, pages: 1, trim: true } } else { Io::Write { page, pages: 1, fua, fill: Fill::Own } };
+                let io = if zero { Io::Zero { page, pages: 1, trim: true, fua: false } } else { Io::Write { page, pages: 1, fua, fill: Fill::Own } };
                 let step = self.h.send(node, vol, io);
                 let value = if zero { Page::Zero } else { Page::Written(step) };
                 self.open.push(Open::Write { step, vol, page, value, fua, applied: false });
@@ -392,7 +392,7 @@ impl Store {
                 }
                 if c.disk.len() > 1 && self.rng.below(8) == 0 {
                     // The newest write, which no flush covered, reached the disk in part.
-                    c.disk.last_mut().expect("never empty").1 = Page::Garbage;
+                    c.disk.last_mut().expect("never empty").1 = Page::Torn;
                 }
             }
         }

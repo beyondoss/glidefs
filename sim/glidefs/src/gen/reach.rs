@@ -299,7 +299,7 @@ impl Seen {
                     }
                     self.wrote(boot, vol, page, pages, fua);
                 }
-                Io::Zero { page, pages, .. } => self.wrote(boot, vol, page, pages, false),
+                Io::Zero { page, pages, fua, .. } => self.wrote(boot, vol, page, pages, fua),
                 Io::Flush => {
                     if self.failed_flush.remove(&vol) {
                         self.hit("flush answered after a failed one");
@@ -379,7 +379,8 @@ impl Seen {
                 }
             }
             Fault::DiskFull { .. } => self.hit("disk full"),
-            Fault::FailSyncs { .. } => self.hit("syncs failed"),
+            // Counted when one fails.
+            Fault::FailSyncs { .. } => {}
             Fault::ClockSkew { .. } => self.hit("clock skewed"),
             Fault::FlipBits { .. } => self.hit("bits flipped on a disk"),
             Fault::FailReads { .. } => self.hit("disk reads failed"),
@@ -528,6 +529,8 @@ impl Seen {
             }
             What::NotSimulated { .. } | What::Held { .. } | What::Said { .. } | What::Stale { .. } | What::Owner { .. } | What::Stored { .. } | What::LostTail { .. } => {}
             What::Withheld { .. } => self.hit("volume withheld at settle"),
+            What::Files { .. } | What::Standing { .. } => {}
+            What::SyncFailed { .. } => self.hit("syncs failed"),
         }
     }
 }

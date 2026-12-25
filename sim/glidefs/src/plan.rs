@@ -129,9 +129,16 @@ impl Act {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Io {
     Write { page: u32, pages: u32, fua: bool, #[serde(default)] fill: Fill },
-    Zero { page: u32, pages: u32, trim: bool },
+    Zero { page: u32, pages: u32, trim: bool, #[serde(default)] fua: bool },
     Read { page: u32, pages: u32 },
     Flush,
+}
+
+impl Io {
+    /// Whether an Ok says that what was written is on the disk.
+    pub fn syncs(self) -> bool {
+        matches!(self, Io::Flush | Io::Write { fua: true, .. } | Io::Zero { fua: true, .. })
+    }
 }
 
 /// What a write's pages hold ([`crate::history::fill`]).

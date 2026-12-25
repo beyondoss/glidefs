@@ -307,7 +307,7 @@ fn io_text(step: StepId, io: Io) -> String {
             };
             format!("write {} [{what}]{}", pages(page, n), if fua { " fua" } else { "" })
         }
-        Io::Zero { page, pages: n, trim } => format!("{} {}", if trim { "trim" } else { "write zeroes" }, pages(page, n)),
+        Io::Zero { page, pages: n, trim, fua } => format!("{} {}{}", if trim { "trim" } else { "write zeroes" }, pages(page, n), if fua { " fua" } else { "" }),
         Io::Read { page, pages: n } => format!("read {}", pages(page, n)),
         Io::Flush => "flush".into(),
     }
@@ -390,6 +390,7 @@ fn read_text(first: u32, got: &[Page]) -> String {
         Page::Zero => "zero".into(),
         Page::Written(step) => format!("w{step}"),
         Page::Flipped(of) => format!("{}+flip", of.map_or("0".into(), |step| format!("w{step}"))),
+        Page::Torn => "TORN".into(),
         Page::Garbage => "GARBAGE".into(),
     };
     let mut at = first;
@@ -524,6 +525,9 @@ pub fn tell(plan: &Plan, outcome: &Outcome, logs: bool) -> String {
             What::Multipart { uploads } => line("", None, None, format!("{uploads} uploads in parts")),
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),
             What::Stored { findings, gc_error, .. } => line("gc", None, None, format!("fsck: {} findings {findings:?}, collector error {gc_error:?}", findings.len())),
+            What::Standing { heads, indexed } => line("store", None, None, format!("holds heads of {heads:?} and index entries of {indexed:?}")),
+            What::SyncFailed { node, file, .. } => line("", None, None, format!("a sync of {} on node{node} failed", if file.is_empty() { "its cache directory" } else { file })),
+            What::Files { on, vol, files } => line(boot(*on), None, None, format!("has of vol-{vol}: {}", files.join(", "))),
             What::Withheld { on, vol, why } => line(boot(*on), None, None, format!("withholds vol-{vol}: {why}")),
             What::Settled => line("", None, None, "---- settled: faults healed, nodes up, writers quiet ----".into()),
         };

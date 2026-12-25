@@ -60,8 +60,8 @@ fn pages_of(bytes: &[u8], page: u32) -> Answer {
 async fn handler(h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {
     let r = match io {
         Io::Write { page, pages, fua, fill: with } => h.write(at(page), &data(step, page, pages, with), fua).await,
-        Io::Zero { page, pages, trim: true } => h.trim(at(page), pages * PAGE as u32, false).await,
-        Io::Zero { page, pages, trim: false } => h.write_zeroes(at(page), pages * PAGE as u32, false).await,
+        Io::Zero { page, pages, trim: true, fua } => h.trim(at(page), pages * PAGE as u32, fua).await,
+        Io::Zero { page, pages, trim: false, fua } => h.write_zeroes(at(page), pages * PAGE as u32, fua).await,
         Io::Flush => tokio::task::spawn_blocking(move || h.flush()).await.expect("a flush does not panic"),
         Io::Read { page, pages } => match h.read(at(page), pages * PAGE as u32).await {
             Ok(b) => return pages_of(&b, page),
@@ -91,7 +91,7 @@ async fn zero_copy(device: Device, step: StepId, io: Io) -> Answer {
             }))
             .await,
         ),
-        Io::Zero { page, pages, trim: false } => done(vec![device.request(move |d| d.write_zeroes(at(page), pages * PAGE as u32)).await]),
+        Io::Zero { page, pages, trim: false, fua } => done(vec![device.request(move |d| d.write_zeroes(at(page), pages * PAGE as u32, fua)).await]),
         Io::Zero { trim: true, .. } => unreachable!("the device offers no discard"),
         Io::Flush => done(vec![device.request(Device::flush).await]),
         Io::Read { page, pages } => {
@@ -239,10 +239,10 @@ impl Device {
     }
 
     /// `dispatch`'s `WRITE_ZEROES` arm (`device.rs:1567`).
-    fn write_zeroes(&self, offset: u64, length: u32) -> i32 {
+    fn write_zeroes(&self, offset: u64, length: u32, fua: bool) -> i32 {
         let h = Arc::clone(&self.handler);
         let zeroed = self.deferred(async move {
-            Ok(run_mutating("ublk-zc-write-zeroes", || h.write_zeroes(offset, length, false)).await)
+            Ok(run_mutating("ublk-zc-write-zeroes", || h.write_zeroes(offset, length, fua)).await)
         });
         zeroed.unwrap_or_else(|errno| errno)
     }

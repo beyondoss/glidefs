@@ -141,7 +141,7 @@ impl Cloud {
             runtime: ready.recv().expect("the cloud came up"),
             bucket: Mutex::default(),
             table: MemDdb::clean(seed),
-            net: Mutex::new(Net { rng: Rng::new(seed ^ 0x636c_6f75_64), lines: BTreeMap::new() }),
+            net: Mutex::new(Net { rng: Rng::new(seed ^ 0x63_6c6f_7564), lines: BTreeMap::new() }),
         });
         if heads == Heads::S3 {
             return cloud;
@@ -358,6 +358,11 @@ impl Link {
     }
 
     pub fn cond_delete(&self) -> Arc<dyn CondDelete> {
+        self.s3_delete()
+    }
+
+    /// The same as the collector's index deletes take it.
+    pub fn s3_delete(&self) -> Arc<S3Delete> {
         self.delete(request_timeout())
     }
 

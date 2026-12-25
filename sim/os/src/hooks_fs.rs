@@ -683,6 +683,7 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
 
 fn sync(n: i64, fd: c_int) -> c_int {
     let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
+    let mut failed = None;
     let r = on_fd(fd, |c, at| {
         c.preempt(Event::Sync, n as u64);
         let (o, (covers, takes, fails)) = {
@@ -691,8 +692,15 @@ fn sync(n: i64, fd: c_int) -> c_int {
         };
         let until = c.now() + takes;
         c.block(Wait::Sleep, Some(until));
+        if fails {
+            let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).expect("an open descriptor");
+            failed = state().sync_failed(at.disk, &path);
+        }
         if state().sync_ends(o, covers, fails) { i64::from(-libc::EIO) } else { 0 }
     });
+    if let Some((tell, path)) = failed {
+        tell(&path);
+    }
     errno_result(r.unwrap_or_else(call)) as c_int
 }
 

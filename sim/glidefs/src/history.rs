@@ -1,6 +1,7 @@
 //! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
 use crate::plan::{Control, Fault, Fill, Io, NodeId, Setup, StepId, Vol};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +21,8 @@ pub enum Page {
     Written(StepId),
     /// A few bits from one whole page of that write at its own place, or (`None`) from zeros.
     Flipped(Option<StepId>),
+    /// No whole write, but each 512-byte sector is one of a write's page at its own place, or zeros: what a power cut leaves of an unsynced page.
+    Torn,
     /// Anything else.
     Garbage,
 }
@@ -63,6 +66,8 @@ pub enum What {
     /// A power cut read back a flipped record of `vol`'s WAL that no later record shows a completed sync to cover: GlideFS cannot tell it from
     /// an unfinished write, so it drops it, and what it marked, if flushed and not published, may be gone.
     LostTail { node: NodeId, vol: Vol },
+    /// A sync of `file`, a name in the node's cache directory (empty: the directory), failed, and its caller is told next. `vol`: whose file it is.
+    SyncFailed { node: NodeId, file: String, vol: Option<Vol> },
     Up(Boot),
     /// The process is gone. `disk` says what it left.
     Down { boot: Boot, disk: DiskLeft },
@@ -79,8 +84,12 @@ pub enum What {
     Multipart { uploads: u64 },
     /// What `glidefs::fsck` says of the store, after a collector run and at settle (`settled`: what stays). `gc_error`: a settle's run failed.
     Stored { settled: bool, findings: Vec<glidefs::fsck::Finding>, gc_error: Option<String> },
+    /// At settle, what the store itself lists: the volumes that have a head, and the snapshots that have an index entry.
+    Standing { heads: BTreeSet<Vol>, indexed: BTreeSet<(Vol, u64)> },
     /// At settle, node `on` still owes `vol` and cannot serve it (its recovery at a start failed, and every retry since), and why.
     Withheld { on: Boot, vol: Vol, why: String },
+    /// At settle, the files of `vol` in node `on`'s cache directory, if any.
+    Files { on: Boot, vol: Vol, files: Vec<String> },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
 }
@@ -194,10 +203,14 @@ pub fn fill(step: StepId, page: u32, fill: Fill) -> [u8; PAGE] {
     }
 }
 
+/// What a disk writes whole or not at all.
+const SECTOR: usize = 512;
+
 fn noise(step: StepId, page: u32) -> [u8; PAGE] {
     let mut b = stamp(step, page);
     let mut rng = simos::Rng::new(u64::from(step) << 32 | u64::from(page));
-    for c in b[16..].chunks_exact_mut(8) {
+    // Each sector says whose it is.
+    for c in b.chunks_exact_mut(SECTOR).flat_map(|s| s[16..].chunks_exact_mut(8)) {
         c.copy_from_slice(&rng.next().to_le_bytes());
     }
     b
@@ -228,7 +241,14 @@ pub fn read_stamp(bytes: &[u8], page: u32) -> Page {
     if near([0; PAGE]) {
         return Page::Flipped(None);
     }
-    // The flip may be in the step itself: a stamp says it again, and a page of noise says it once, so every value one bit from that is tried.
+    let whole = |at: usize| {
+        let (here, step) = (at..at + SECTOR, word(at + 4));
+        bytes[here.clone()].iter().all(|b| *b == 0) || bytes[here.clone()] == stamp(step, page)[here.clone()] || bytes[here.clone()] == noise(step, page)[here]
+    };
+    if (0..PAGE).step_by(SECTOR).all(whole) {
+        return Page::Torn;
+    }
+    // The flip may be in the step itself: a stamp says it again, and a page of noise says it once in a sector, so every value one bit from that is tried.
     let mut steps = [step, word(20)].into_iter().chain((0..StepId::BITS).map(|bit| step ^ 1 << bit));
     steps.find(|&s| near(stamp(s, page)) || near(noise(s, page))).map_or(Page::Garbage, |s| Page::Flipped(Some(s)))
 }

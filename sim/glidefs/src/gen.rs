@@ -335,8 +335,8 @@ impl Gen {
         let (page, pages) = self.range(vol);
         match self.below(100) {
             0..12 if self.on(0) => Io::Flush,
-            12..20 if self.on(1) => Io::Zero { page, pages, trim: true },
-            20..25 if self.on(2) => Io::Zero { page, pages, trim: false },
+            12..20 if self.on(1) => Io::Zero { page, pages, trim: true, fua: self.on(3) && self.chance(10) },
+            20..25 if self.on(2) => Io::Zero { page, pages, trim: false, fua: self.on(3) && self.chance(10) },
             25..55 => Io::Read { page, pages },
             _ => {
                 let fua = self.on(3) && self.chance(10);

@@ -342,17 +342,17 @@ impl Devices {
         if !held.contains_key(name) {
             let free = (0..).find(|i| !held.values().any(|h| h == i)).expect("an index");
             held.insert(name.to_string(), free);
-            self.write(&held).await;
+            drop(self.write(&held).await);
         }
     }
 
     /// The device is about to go. The map forgets it first, and before any file of the export is removed (`router.rs`, `remove_kernel_device`): its
     /// directory sync, made after a removal instead, would put on disk what production may lose.
-    async fn forget(&self, name: &str) {
+    /// Written on every removal, whatever it held, and a failure is the removal's (`block/nbd/mod.rs`, `remove_device`).
+    async fn forget(&self, name: &str) -> std::io::Result<()> {
         let mut held = self.held.lock().await;
-        if held.remove(name).is_some() {
-            self.write(&held).await;
-        }
+        held.remove(name);
+        self.write(&held).await
     }
 
     /// Register what is served and has no device, one at a time, and forget what is served no more, writing the map after each change as the
@@ -375,20 +375,20 @@ impl Devices {
         let gone: Vec<String> = held.keys().filter(|n| !served.contains(n) && !router.owes_export(n)).cloned().collect();
         for name in gone {
             held.remove(&name);
-            self.write(&held).await;
+            drop(self.write(&held).await);
         }
         for name in served {
             if !held.contains_key(&name) {
                 let free = (0..).find(|i| !held.values().any(|h| h == i)).expect("an index");
                 held.insert(name, free);
-                self.write(&held).await;
+                drop(self.write(&held).await);
             }
         }
     }
 
-    /// Temporary file, fsync, rename, directory fsync, as `block::device_map::write_file`. A failure is the daemon's log line: the next change
-    /// writes the whole map again.
-    async fn write(&self, held: &BTreeMap<String, i32>) {
+    /// Temporary file, fsync, rename, directory fsync, as `block::device_map::write_file`. Of an added device a failure is the daemon's log line: the
+    /// next change writes the whole map again.
+    async fn write(&self, held: &BTreeMap<String, i32>) -> std::io::Result<()> {
         let (map, json) = (self.map.clone(), glidefs::block::local_record::seal(&serde_json::to_vec(held).expect("a map is json")));
         let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let tmp = map.with_extension("tmp");
@@ -398,14 +398,24 @@ impl Devices {
             std::fs::rename(&tmp, &map)?;
             std::fs::File::open(map.parent().expect("in the cache directory"))?.sync_all()
         });
-        drop(wrote.await);
+        wrote.await.map_err(std::io::Error::other)?
     }
+}
+
+/// The volume whose file `file` of the cache directory is, by GlideFS's own naming: `{name}.{kind}`.
+fn owner_of(file: &str) -> Option<Vol> {
+    file.split_once('.').and_then(|(stem, _)| stem.strip_prefix("vol-")?.parse().ok())
 }
 
 impl Node {
     pub fn new(id: NodeId, dir: PathBuf, setup: Setup, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
         let disk = Disk::mount(&dir);
+        let told = Arc::clone(&history);
+        disk.on_sync_failed(move |path| {
+            let file = path.to_string_lossy().into_owned();
+            told.push(What::SyncFailed { node: id, vol: owner_of(&file), file });
+        });
         Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk, flips: Mutex::default(), holder: AtomicU32::new(1) })
     }
 
@@ -693,7 +703,7 @@ impl Node {
     /// [`WriteCacheConfig`] says, at the volume's own offsets (`write_cache/read.rs`).
     fn rotted(&self, path: &Path, at: u64) -> What {
         let file = path.strip_prefix(&self.dir).expect("a file of this disk").to_string_lossy().into_owned();
-        let vol: Option<Vol> = file.split_once('.').and_then(|(stem, _)| stem.strip_prefix("vol-")?.parse().ok());
+        let vol = owner_of(&file);
         let data = vol.is_some_and(|v| {
             let config = WriteCacheConfig { cache_dir: self.dir.clone(), device_name: name(v), device_size: 0, block_size: 0 };
             path == config.data_path() || path == config.flushing_path()
@@ -848,7 +858,7 @@ impl Node {
         router.on_device_removal(Arc::new(move |name: &str| {
             let (router, map, requests, name) = (of.upgrade(), Arc::clone(&map), requests.clone(), name.to_string());
             Box::pin(async move {
-                map.forget(&name).await;
+                map.forget(&name).await?;
                 if let Some(requests) = requests {
                     let handler = match router {
                         Some(r) => r.get_handler(&name).await,
@@ -856,6 +866,7 @@ impl Node {
                     };
                     requests.remove(&name, handler).await;
                 }
+                Ok(())
             })
         }));
         Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default(), in_flight })
@@ -1004,6 +1015,15 @@ impl Node {
     }
 
     /// Why the volume is withheld here, if it is.
+    /// The files of `vol` in the node's cache directory.
+    pub fn files_of(&self, vol: Vol) -> Vec<String> {
+        let mine = format!("{}.", name(vol));
+        let there = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned());
+        let mut files: Vec<_> = there.filter(|f| f.starts_with(&mine)).collect();
+        files.sort();
+        files
+    }
+
     pub fn withholds(&self, vol: Vol, within: Duration) -> Option<String> {
         self.call(within, move |d| async move { Some(d.router.withheld_answer(&name(vol)).map(|(_, why)| why)) }).ok().flatten()
     }

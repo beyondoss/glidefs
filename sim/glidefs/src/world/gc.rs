@@ -12,7 +12,7 @@
 use super::World;
 use super::cloud::{Cloud, Link};
 use crate::history::{Answer, What};
-use crate::plan::StepId;
+use crate::plan::{StepId, Vol};
 use glidefs::fsck::{Depth, Finding};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -114,8 +114,8 @@ impl Collector {
         simos::spawn_in(simos::Proc(proc), move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
             let run = rt.block_on(async move {
-                let (objects, heads, cond_delete) = (link.objects(), link.metastore().await, link.cond_delete());
-                glidefs::cli::gc::gc_one_shot_for_test(&objects, super::DB, grace, &heads, &drained, &cond_delete, IDS[slot]).await
+                let (objects, heads, s3_delete) = (link.objects(), link.metastore().await, link.s3_delete());
+                glidefs::cli::gc::gc_one_shot_for_test(&objects, super::DB, grace, &heads, &drained, &s3_delete, IDS[slot]).await
             });
             drop(end.send(Some(run.map_err(|e| Answer::Refused { status: 500, code: format!("{e:#}") }))));
         });
@@ -177,6 +177,24 @@ pub fn until_quiet(world: &World, round: u32) {
         }
     }
     world.history.push(What::Stored { settled: true, findings: fsck(&world.cloud), gc_error });
+    world.history.push(standing(&world.cloud));
+}
+
+/// The names the store holds, whoever still counts on them: `fsck` takes each for wanted.
+fn standing(cloud: &Arc<Cloud>) -> What {
+    let vol = |name: &str| name.strip_prefix("vol-").and_then(|v| v.parse::<Vol>().ok());
+    let (objects, heads) = cloud.truth();
+    let heads = truth(heads.list("")).expect("the true store answers");
+    let heads = heads.iter().filter(|k| k.contains("/h/")).filter_map(|k| vol(k.rsplit('/').next()?)).collect();
+    let index = object_store::path::Path::from(format!("{}/ix", super::DB));
+    let entries: Vec<_> = truth(futures::TryStreamExt::try_collect(objects.list(Some(&index)))).expect("the true store answers");
+    let indexed = entries.iter().filter_map(|e| {
+        // `ix/{vol}/{inc}/{seq}` (`block/registry.rs`).
+        let mut parts = e.location.as_ref().trim_end_matches(".json").rsplit('/');
+        let (seq, volume) = (parts.next()?.parse().ok()?, parts.nth(1)?);
+        Some((vol(volume)?, seq))
+    });
+    What::Standing { heads, indexed: indexed.collect() }
 }
 
 fn pools(cloud: &Arc<Cloud>) -> Vec<String> {
