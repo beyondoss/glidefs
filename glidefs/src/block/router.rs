@@ -549,7 +549,7 @@ pub struct AggregateStats {
 pub struct SnapshotResponse {
     pub manifest_etag: Option<String>,
     pub sequence: u64,
-    /// Stable logical snapshot id (`"{volume}@{sequence}"`). Callers fork from
+    /// Stable logical snapshot id (`"{volume}@{inc}@{sequence}"`). Callers fork from
     /// this via `from: "snapshot:<id>"` — they never handle the raw sequence or
     /// pool. Recorded in the durable snapshot index (when `snapshot_persisted`).
     pub snapshot_id: String,
@@ -3424,7 +3424,10 @@ impl ExportRouter {
         if !snap.snapshot_persisted {
             return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
         }
-        Ok(Some((self.export_inc(source)?, snap.sequence)))
+        // Both from the id the cut gave: the name may be another volume's by now.
+        let (_, inc, sequence) = crate::block::registry::parse_snapshot_id(&snap.snapshot_id)
+            .ok_or_else(|| RouterError::Manifest(format!("fork of '{source}': '{}' is not a snapshot's id", snap.snapshot_id)))?;
+        Ok(Some((inc, sequence)))
     }
 
     /// The cut a fork of a live volume made is the fork's own intermediate: deleted once the fork has ended, whether it was made or not (the child
@@ -4427,10 +4430,10 @@ impl ExportRouter {
         pool: &str,
         tag: Option<&str>,
         owner: Option<&str>,
+        inc: u128,
         sequence: u64,
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, sequence);
         let parent = self.recorded_source(name, pool).await?;
         let entry = SnapshotEntry {
@@ -4527,7 +4530,8 @@ impl ExportRouter {
 
         // Clone Arc'd components from the per-shard guard, then drop the
         // guard so we don't hold it across .await on the snapshot below.
-        let (cache, content_store, pack_index_cache, volume_manifest, pool) = {
+        // `inc` is read here and not after the cut: by then the export may be closed (a resize), or the name another volume's.
+        let (cache, content_store, pack_index_cache, volume_manifest, pool, inc) = {
             let entry = self
                 .exports
                 .get(name)
@@ -4541,6 +4545,7 @@ impl ExportRouter {
                 Arc::clone(&s.pack_index_cache),
                 Arc::clone(&s.volume_manifest),
                 pool,
+                s.inc,
             )
         };
 
@@ -4552,7 +4557,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), inc, sequence).await;
         }
 
         if let Some(tag) = tag.filter(|t| *t != name) {
@@ -4580,7 +4585,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, inc, result.sequence).await;
         }
 
         info!(
@@ -4588,7 +4593,6 @@ impl ExportRouter {
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
 
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, result.sequence);
         // The cut wrote the snapshot's index entry itself (`cut_plan::Next::PutIx`, after its recheck): a snapshot that was reported persisted is
         // indexed, and one that was not is neither.
