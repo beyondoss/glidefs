@@ -145,7 +145,7 @@ fn command(what: Sub) -> Result<ExitCode, String> {
         Sub::Run { seeds, for_time, twice_one_in, how } => {
             runner::catch_interrupts();
             let seeds = seeds.unwrap_or(0..if for_time.is_some() { u64::MAX } else { 100 });
-            let run = runner::Run { seeds, jobs: how.jobs(), twice_one_in, for_time, failures: "failures".into() };
+            let run = runner::Run { seeds, jobs: how.jobs(), twice_one_in, for_time, failures: "failures".into(), said: "said.tsv".into() };
             Ok(ExitCode::from(u8::from(!runner::run(&how.runner()?, &run))))
         }
         Sub::Replay { target, events, logs, how } => {

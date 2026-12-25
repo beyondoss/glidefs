@@ -7,10 +7,14 @@
   sim/lab.py repeat <seed|file>                  one story some times (--times 12), and where two plays of it part
   sim/lab.py exam [bug ...] [--vms 3]            puts old bugs back, one at a time, and says which of them random stories find (EXAM.md)
   sim/lab.py build [--features f]                only build
+  sim/lab.py gaps [run ...] [--log FILE]         the log statements of GlideFS no story reached in those runs (the newest one by default), those a
+                                                 real daemon's log has first (`journalctl -u glidefs -o cat`, `-` for stdin)
+
+`run` and `replay` take --calm: the same stories with nothing going wrong. A run of those ends with every warning and error GlideFS gave.
 
 The program is built once for each state of the tree and kept, so a second look costs seconds. Needs the python package e2b and E2B_API_KEY.
 """
-import argparse, atexit, concurrent.futures as cf, datetime, hashlib, io, os, pathlib, queue, re, shlex, signal, subprocess, sys, tarfile, time
+import argparse, atexit, collections, concurrent.futures as cf, datetime, hashlib, io, os, pathlib, queue, re, shlex, signal, subprocess, sys, tarfile, time
 from e2b import Sandbox
 from e2b.sandbox.commands.command_handle import CommandExitException
 
@@ -153,14 +157,14 @@ def run(a):
     def part(i):
         with Machine() as m:
             m.put_program(program)
-            status, out = m.sh(f"cd /tmp/lab && mkdir failures && GLIDEFS_SIM_AIM={a.aim} ./glidefs-sim run --seeds {edges[i]}..{edges[i + 1]} --twice-one-in {a.twice_one_in}")
+            status, out = m.sh(f"cd /tmp/lab && mkdir failures && GLIDEFS_SIM_CALM={int(a.calm)} GLIDEFS_SIM_AIM={a.aim} ./glidefs-sim run --seeds {edges[i]}..{edges[i + 1]} --twice-one-in {a.twice_one_in}; s=$?; mv said.tsv said{i}.tsv; exit $s")
             (where / f"part{i}.log").write_text(out)
-            m.bring("failures", where)
+            m.bring(f"failures said{i}.tsv", where)
         return status, out
 
     with cf.ThreadPoolExecutor(a.vms) as pool:
         parts = list(pool.map(part, [i for i in range(a.vms)]))
-    said = summary([out for _, out in parts], where)
+    said = summary([out for _, out in parts], where) + (complaints(where) if a.calm else reached([where]))
     (where / "summary.txt").write_text(said)
     print(said + f"\neverything: {where}")
     # 0 and 1 are answers; anything else means stories were not judged.
@@ -205,6 +209,97 @@ def summary(outs, where):
     return "\n".join(text) + "\n"
 
 
+def said(runs):
+    """What GlideFS said in those runs: by log statement, the stories and lines it was in, the first story's seed and its words there."""
+    all = {}
+    for f in (f for r in runs for f in sorted(r.glob("said*.tsv"))):
+        for l in f.read_text().splitlines():
+            place, stories, lines, seed, text = l.split("\t", 4)
+            s, n, first, words = all.get(place, (0, 0, int(seed), text))
+            all[place] = (s + int(stories), n + int(lines), *min((first, words), (int(seed), text)))
+    return all
+
+
+def message(text):
+    """The message of a log macro whose arguments begin at `text`: the first string that is an argument of its own, not a field's value."""
+    depth, before, i = 0, "(", 0
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            end = re.compile(r'(?:[^"\\]|\\.)*"', re.S).match(text, i + 1).end()
+            if depth == 0 and before in "(,":
+                return re.sub(r"\\\n\s*", "", text[i + 1:end - 1]).replace('\\"', '"')
+            i, before = end, '"'
+            continue
+        if c in ")]}" and depth == 0:
+            return None
+        depth += (c in "([{") - (c in ")]}")
+        if not c.isspace():
+            before = c
+        i += 1
+
+
+def statements():
+    """Every log statement of GlideFS that is not a test's: its place, level, module and message."""
+    root = TREE / "glidefs/src"
+    for f in sorted(root.rglob("*.rs")):
+        parts = f.relative_to(root).with_suffix("").parts
+        if any(p in ("tests", "testing", "bin") or p.endswith(("_tests", "_test")) for p in parts):
+            continue
+        code = re.split(r"#\[cfg\(test\)\]\nmod \w+ \{", f.read_text())[0]
+        module = "::".join(("glidefs", *(p for p in parts if p not in ("mod", "lib", "main"))))
+        for m in re.finditer(r"^(?!\s*//).*?(?<!\w)((?:tracing::)?(error|warn|info|debug)!\()", code, re.M):
+            line = code.count("\n", 0, m.start(1)) + 1
+            yield f"{f.relative_to(TREE)}:{line}", m[2], module, message(code[m.end():]) or ""
+
+
+def reached(runs):
+    places, spoke = [p for p, *_ in statements()], said(runs)
+    return f"  log statements reached: {sum(p in spoke for p in places)} of {len(places)} (`lab.py gaps` names the others)\n"
+
+
+def complaints(where):
+    """Nothing went wrong in these stories, so each warning is a stand-in's fault, GlideFS's, or a warning that should not be one."""
+    loud = [(s, n, p, seed, t) for p, (s, n, seed, t) in said([where]).items() if t.startswith(("WARN", "ERROR"))]
+    return "\nWarnings and errors though nothing went wrong (stories, lines)\n" + "".join(
+        f"  {s:>5} {n:>6} {p}  seed {seed}\n               {t[:260]}\n" for s, n, p, seed, t in sorted(loud, reverse=True))
+
+
+def gaps(a):
+    runs = [pathlib.Path(r) for r in a.runs] or [max((HOME / "runs").glob("*/said0.tsv"), key=lambda f: f.stat().st_mtime).parent]
+    spoke, places = said(runs), list(statements())
+    if not spoke:
+        sys.exit("those runs kept nothing of what GlideFS said")
+    real = collections.Counter()
+    if a.log:
+        by_module = collections.defaultdict(list)
+        for place, _, module, text in places:
+            if re.search(r"[A-Za-z]", re.sub(r"\{[^}]*\}", "", text)):
+                by_module[module].append((place, re.compile(".*?".join(re.escape(t) for t in re.split(r"\{[^{}]*\}", text)), re.S)))
+        line = re.compile(r" (?:ERROR|WARN|INFO|DEBUG) .*?(glidefs(?:::\w+)*): (.*)")
+        for l in sys.stdin if a.log == "-" else open(a.log, errors="replace"):
+            if m := line.search(re.sub(r"\x1b\[\d*m", "", l)):
+                module = m[1]
+                # A module inside its file's has no file of its own.
+                while module not in by_module and "::" in module:
+                    module = module.rsplit("::", 1)[0]
+                real.update([next((p for p, t in by_module.get(module, []) if t.match(m[2])), "?")])
+    never = [(real[p], level, p, text) for p, level, _, text in places if p not in spoke]
+    print(f"{len(places) - len(never)} of {len(places)} log statements reached by stories, in {', '.join(r.name for r in runs)}")
+    if a.log:
+        print(f"{sum(real.values())} lines of the real log, {real['?']} not recognised")
+    files = collections.defaultdict(lambda: [0, 0])
+    for p, *_ in places:
+        files[p.rsplit(":", 1)[0]][0] += p in spoke
+        files[p.rsplit(":", 1)[0]][1] += 1
+    print("\nby file (reached of all)")
+    for f, (r, n) in sorted(files.items(), key=lambda x: x[1][0] - x[1][1]):
+        print(f"  {r:>4} of {n:<4} {f}")
+    print("\nnever reached" + (" (times in the real log)" if a.log else ""))
+    for n, level, p, text in sorted(never, key=lambda x: (-x[0], x[2])):
+        print(f"  {n:>7} {level:<5} {p}  {text[:160]}")
+
+
 def one(a, command, back=None):
     program = build(a.features)
     target = pathlib.Path(a.target)
@@ -214,7 +309,7 @@ def one(a, command, back=None):
         if target.is_file():
             name = target.name
             m.box.files.write(f"/tmp/lab/{name}", target.read_bytes())
-        status, _ = m.sh(f"cd /tmp/lab && ./glidefs-sim {command.format(name)}", lambda s: (sys.stdout.write(s), sys.stdout.flush()))
+        status, _ = m.sh(f"cd /tmp/lab && GLIDEFS_SIM_CALM={int(a.calm)} ./glidefs-sim {command.format(name)}", lambda s: (sys.stdout.write(s), sys.stdout.flush()))
         if back and status == 0:
             m.bring(shlex.quote(target.with_suffix(".min.json").name), target.parent)
     return status
@@ -307,6 +402,7 @@ s.add_argument("--aim", default="", help="begin every story with this shape (gen
 for what in ("run", "replay", "shrink", "repeat", "build"):
     s = sub.add_parser(what)
     s.add_argument("--features", default="", help="old bugs to put back (cargo features)")
+    s.add_argument("--calm", action="store_true", help="nothing goes wrong: no fault, no second holder, no late or repeated request")
     if what == "run":
         s.add_argument("seeds")
         s.add_argument("--vms", type=int, default=4)
@@ -316,12 +412,17 @@ for what in ("run", "replay", "shrink", "repeat", "build"):
         s.add_argument("target")
         if what == "repeat":
             s.add_argument("--times", type=int, default=12)
+s = sub.add_parser("gaps")
+s.add_argument("runs", nargs="*")
+s.add_argument("--log", help="a real daemon's log")
 a = p.parse_args()
 atexit.register(lambda: SPENT and print(f"{sum(SPENT) / 3600:.1f} machine hours, about ${sum(SPENT) / 3600 * DOLLARS_AN_HOUR:.2f}", file=sys.stderr))
 # Stopped from outside, it still gives its machines back.
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 if a.what == "run":
     sys.exit(run(a))
+if a.what == "gaps":
+    sys.exit(gaps(a))
 if a.what == "exam":
     sys.exit(exam(a))
 if a.what == "build":

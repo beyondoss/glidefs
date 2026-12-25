@@ -441,6 +441,8 @@ pub struct Run {
     pub twice_one_in: u64,
     pub for_time: Option<Duration>,
     pub failures: PathBuf,
+    /// Where what GlideFS said is written, a log statement to a line.
+    pub said: PathBuf,
 }
 
 /// The stories that broke one promise one way.
@@ -451,8 +453,18 @@ struct Group {
     file: PathBuf,
 }
 
+/// How often one log statement of GlideFS spoke, and the first story it did in, with its words there.
+#[derive(Default)]
+struct Said {
+    stories: u64,
+    lines: u64,
+    seed: u64,
+    text: String,
+}
+
 #[derive(Default)]
 struct Tally {
+    said: BTreeMap<String, Said>,
     stories: u64,
     simulated: Duration,
     groups: BTreeMap<(String, String), Group>,
@@ -478,6 +490,18 @@ impl Tally {
                 }
             }
         }
+        let mut here: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
+        for l in &outcome.logs {
+            here.entry(&l.from).or_insert((0, &l.text)).0 += 1;
+        }
+        for (from, (lines, text)) in here {
+            let all = self.said.entry(from.into()).or_default();
+            if all.stories == 0 || plan.seed < all.seed {
+                (all.seed, all.text) = (plan.seed, text.replace('\t', " "));
+            }
+            all.stories += 1;
+            all.lines += lines;
+        }
         let Some(v) = &outcome.violation else { return };
         std::fs::create_dir_all(dir).expect("a directory for failures");
         let file = dir.join(format!("{}-{}-{}.json", v.rule, v.kind, plan.seed));
@@ -498,6 +522,11 @@ impl Tally {
         if (plan.steps.len(), plan.seed) < (group.steps, group.seed) {
             (group.steps, group.seed, group.file) = (plan.steps.len(), plan.seed, file);
         }
+    }
+
+    /// `file:line`, stories, lines, the first story's seed and its words. `sim/lab.py gaps` holds it against the source.
+    fn said(&self) -> String {
+        self.said.iter().map(|(from, s)| format!("{from}\t{}\t{}\t{}\t{}\n", s.stories, s.lines, s.seed, s.text)).collect()
     }
 
     /// What a long run did not try, however green it is.
@@ -569,6 +598,7 @@ pub fn run(runner: &Runner, run: &Run) -> bool {
             tally.add(&run.failures, &plan, outcome);
         }
     });
+    std::fs::write(&run.said, tally.said()).expect("what was said is saved");
     tally.print(began.elapsed());
     tally.groups.is_empty() && tally.too_little().is_empty()
 }

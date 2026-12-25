@@ -1114,7 +1114,32 @@ fn aimed() -> Option<Shape> {
     Some(SHAPES.into_iter().find(|s| format!("{s:?}") == name).unwrap_or_else(|| panic!("no shape is named {name}")))
 }
 
+/// The seed's story, or what is left of it when nothing goes wrong (`GLIDEFS_SIM_CALM=1`): what GlideFS complains of then, a stand-in or GlideFS does wrong.
 pub fn plan(seed: u64) -> Plan {
+    let mut plan = story(seed);
+    if std::env::var_os("GLIDEFS_SIM_CALM").is_some_and(|v| v == "1") {
+        calm(&mut plan);
+    }
+    plan
+}
+
+/// No fault, no second holder, and a caller whose requests all arrive once and are waited for.
+fn calm(plan: &mut Plan) {
+    plan.steps.retain(|s| match s.act {
+        Act::Chaos(_) | Act::Stale(..) | Act::AbandonBless { .. } => false,
+        Act::Control(_, c) => {
+            !matches!(c, Control::Takeover { .. } | Control::RollbackLate | Control::GiveUp | Control::Hold { .. } | Control::Deliver { .. })
+        }
+        _ => true,
+    });
+    for s in &mut plan.steps {
+        if let Act::Bless { kill_ms, .. } = &mut s.act {
+            *kill_ms = None;
+        }
+    }
+}
+
+fn story(seed: u64) -> Plan {
     // Not the stream the schedule draws from the same seed.
     let mut rng = Rng::new(seed ^ 0x706c_616e);
     let nodes = [1, 1, 2, 2, 2, 3][rng.below(6)];
@@ -1204,6 +1229,20 @@ fn setup(rng: &mut Rng) -> Setup {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_calm_story_keeps_its_work_and_loses_its_troubles() {
+        let (mut troubles, mut work) = (0, 0);
+        for seed in 0..50 {
+            let mut plan = story(seed);
+            let before = plan.steps.len();
+            calm(&mut plan);
+            troubles += before - plan.steps.len();
+            work += plan.steps.iter().filter(|s| matches!(s.act, Act::Guest(..) | Act::Control(..))).count();
+            assert!(!plan.steps.iter().any(|s| matches!(s.act, Act::Chaos(_) | Act::Stale(..))), "seed {seed}");
+        }
+        assert!(troubles > 50 && work > 1_000, "{troubles} {work}");
+    }
 
     /// When each step starts if every step takes what the generator expects.
     fn timeline(plan: &Plan) -> Vec<(u32, &Act)> {

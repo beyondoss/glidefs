@@ -158,6 +158,11 @@ happened (`.txt`), and its events (`.events.jsonl`). A seed alone replays only o
 `sim/lab.py run A..B` does it on E2B machines: one build for each state of the tree, kept, then many machines, every failure brought home to
 `~/.cache/glidefs-sim/runs/`, and one `summary.txt`. `sim/lab.py replay` and `shrink` use the same kept build, so a second look takes seconds.
 
+`sim/lab.py gaps [--log FILE]` names every log statement of GlideFS that no story of a run reached, those a real daemon's log has most often first:
+the situations below are the ones somebody thought of, this list is the code's own. `run --calm` plays the same stories with no fault, no second
+holder and no late request, and lists every warning and error GlideFS gave all the same: each is a stand-in's fault, GlideFS's, or no warning at all.
+On 12-25, 1,400 stories reached 252 of 888 statements; the startup, the real devices and the container images are most of the rest.
+
 A green run says only that what was tried held, so a run also says what it tried: for each kind of step how many found something to act on and why the
 others did not (a step that did nothing says why in the story), and which situations of the table above never came up. A run of 1,000 stories or more in
 which a situation never came up, or half the steps of a kind did nothing, fails (`TESTED TOO LITTLE`). In 12-2026 70% of guest I/O had been skipped

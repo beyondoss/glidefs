@@ -17,6 +17,8 @@ pub struct Line {
     /// `simos::Proc`: 0 is the simulation, a node's boot is `node * 1000 + boot`.
     pub proc: u32,
     pub text: String,
+    /// The log statement, `file:line` from the repo's root.
+    pub from: String,
 }
 
 impl Line {
@@ -51,7 +53,8 @@ impl Subscriber for Logs {
         let m = e.metadata();
         let mut text = Text(format!("{} {}:", m.level(), m.target()));
         e.record(&mut text);
-        (self.0)(&Msg::Log(Line { at: simos::now(), proc: simos::current().0, text: text.0.replace('\n', " ") }));
+        let from = format!("{}:{}", m.file().unwrap_or_default(), m.line().unwrap_or_default());
+        (self.0)(&Msg::Log(Line { at: simos::now(), proc: simos::current().0, text: text.0.replace('\n', " "), from }));
     }
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
