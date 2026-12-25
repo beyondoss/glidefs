@@ -61,6 +61,8 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         },
         R::ExportNotFound(n) => With(StatusCode::NOT_FOUND, format!("Export '{n}' not found")),
         R::SnapshotNotFound(..) => With(StatusCode::NOT_FOUND, e.to_string()),
+        // A snapshot and a base never change, so a source refused after it was read is a source that is gone.
+        R::ForkSourceChanged { source_name, .. } => With(StatusCode::NOT_FOUND, format!("{SOURCE_NOT_FOUND_PREFIX} {source_name}: {e}")),
         R::SourceNotFound(s) => With(StatusCode::NOT_FOUND, format!("{SOURCE_NOT_FOUND_PREFIX} {s}")),
         R::ManifestMissing(_) => With(StatusCode::NOT_FOUND, format!("{MANIFEST_MISSING_PREFIX} {e}")),
         R::InvalidExportName(n) => With(StatusCode::BAD_REQUEST, format!("Invalid export name '{n}'")),
@@ -81,7 +83,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::DeviceCapacity { .. } => With(StatusCode::INSUFFICIENT_STORAGE, format!("ublk_capacity: {e}")),
         // May pass: the request repeated can succeed. `Resizing` and `Detaching` are read by their text (instd `is_teardown_in_progress`); a
         // `PUT` answers `Resizing` 503 in its own arm. A `Superseded` resident export is closed and opened again by the next `PUT`.
-        R::Resizing(_) | R::Detaching(_) | R::Superseded(_) | R::ForkSourceChanged { .. } | R::DrainIncomplete { .. }
+        R::Resizing(_) | R::Detaching(_) | R::Superseded(_) | R::DrainIncomplete { .. }
         // Failures, not refusals.
         | R::Io(_) | R::ObjectStore(_) | R::Json(_) | R::Manifest(_) | R::ForkRollbackFailed { .. } | R::ShutdownIncomplete { .. }
         | R::OciPull(_) | R::Profile(_) | R::ExportLimitReached { .. } | R::ExportExists(_) | R::PoolRecordMissing(_) => failed(e),
@@ -155,6 +157,13 @@ mod tests {
         let resp = refusal("vol", RouterError::CreateNotWritten("vol".into()));
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(resp.headers().contains_key("Retry-After"));
+    }
+
+    /// No retry finds a deleted snapshot again: the caller is told so, as the retry would be.
+    #[test]
+    fn a_fork_whose_source_went_away_is_told_the_source_is_gone() {
+        let e = RouterError::ForkSourceChanged { name: "child".into(), source_name: "src".into() };
+        assert_eq!(refusal("child", e).status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

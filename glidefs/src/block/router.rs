@@ -549,7 +549,7 @@ pub struct AggregateStats {
 pub struct SnapshotResponse {
     pub manifest_etag: Option<String>,
     pub sequence: u64,
-    /// Stable logical snapshot id (`"{volume}@{sequence}"`). Callers fork from
+    /// Stable logical snapshot id (`"{volume}@{inc}@{sequence}"`). Callers fork from
     /// this via `from: "snapshot:<id>"` — they never handle the raw sequence or
     /// pool. Recorded in the durable snapshot index (when `snapshot_persisted`).
     pub snapshot_id: String,
@@ -661,6 +661,13 @@ pub struct Intake {
     pub reopen: bool,
     /// The token of the request that opens (a create or an attach over the API): a head it finds at a newer one refuses it.
     pub token: Option<u128>,
+}
+
+/// The cut a fork of a live volume made of its source: what deletes it when the fork has ended.
+struct ForkCut {
+    store: Arc<ContentStore>,
+    inc: u128,
+    sequence: u64,
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
@@ -3417,14 +3424,21 @@ impl ExportRouter {
         if !snap.snapshot_persisted {
             return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
         }
-        Ok(Some((self.export_inc(source)?, snap.sequence)))
+        // Both from the id the cut gave: the name may be another volume's by now.
+        let (_, inc, sequence) = crate::block::registry::parse_snapshot_id(&snap.snapshot_id)
+            .ok_or_else(|| RouterError::Manifest(format!("fork of '{source}': '{}' is not a snapshot's id", snap.snapshot_id)))?;
+        Ok(Some((inc, sequence)))
     }
 
     /// The cut a fork of a live volume made is the fork's own intermediate: deleted once the fork has ended, whether it was made or not (the child
     /// holds the packs it names; a failed fork leaves nothing). A delete that fails leaves the snapshot listed (visible, deletable by the caller)
     /// and counts `glidefs_fork_cuts_leaked`: never silent.
-    async fn drop_fork_cut(&self, source: &str, sequence: u64) {
-        if let Err(e) = self.delete_export_snapshot(source, sequence).await {
+    ///
+    /// It is deleted by what the cut returned, not through the export: a resize or a release of the source meanwhile closes the export, and the cut
+    /// would stay for ever.
+    async fn drop_fork_cut(&self, source: &str, cut: ForkCut) {
+        let ForkCut { store, inc, sequence } = cut;
+        if let Err(e) = self.delete_snapshot_of(&store, source, inc, sequence).await {
             self.fork_cuts_leaked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             error!(source = %source, sequence, error = %e, "the cut of a fork of a live volume could not be deleted; it stays listed as a snapshot of the source");
         }
@@ -3531,19 +3545,19 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        let (mut cut, mut wrote) = (None, None);
+        let (mut cut, mut wrote): (Option<ForkCut>, _) = (None, None);
         let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, intake, stamp, defer_live, who, &mut cut, &mut wrote).await;
         if let (Some(a), Some(wrote)) = (attempt, wrote) {
             let _ = a.wrote.set(wrote);
         }
         // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
-        if let (Some(sequence), Some(source)) = (cut, manifest_name) {
-            self.drop_fork_cut(source, sequence).await;
+        if let (Some(cut), Some(source)) = (cut, manifest_name) {
+            self.drop_fork_cut(source, cut).await;
         }
         made
     }
 
-    /// `create_export_once`'s body. `cut` is set to the sequence of the cut a fork of a live volume made of its source, as soon as it exists;
+    /// `create_export_once`'s body. `cut` is set to the cut a fork of a live volume made of its source, as soon as it exists;
     /// `wrote` as soon as this call's own create-only head write lands.
     async fn create_export_cutting(
         &self,
@@ -3555,7 +3569,7 @@ impl ExportRouter {
         stamp: Option<(u64, u64, u128)>,
         defer_live: Option<&AttachHold>,
         who: Option<crate::head::Holder>,
-        cut: &mut Option<u64>,
+        cut: &mut Option<ForkCut>,
         wrote: &mut Option<crate::head::Wrote>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
@@ -3684,7 +3698,7 @@ impl ExportRouter {
         let snapshot_sequence = match manifest_name {
             Some(source) if snapshot_sequence.is_none() && source != name.as_str() && !source.starts_with("bases/") => {
                 let made = self.cut_for_fork(&content_store, source).await?;
-                *cut = made.map(|(_, sequence)| sequence);
+                *cut = made.map(|(inc, sequence)| ForkCut { store: Arc::clone(&content_store), inc, sequence });
                 made
             }
             _ => snapshot_sequence,
@@ -4416,10 +4430,10 @@ impl ExportRouter {
         pool: &str,
         tag: Option<&str>,
         owner: Option<&str>,
+        inc: u128,
         sequence: u64,
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, sequence);
         let parent = self.recorded_source(name, pool).await?;
         let entry = SnapshotEntry {
@@ -4516,7 +4530,8 @@ impl ExportRouter {
 
         // Clone Arc'd components from the per-shard guard, then drop the
         // guard so we don't hold it across .await on the snapshot below.
-        let (cache, content_store, pack_index_cache, volume_manifest, pool) = {
+        // `inc` is read here and not after the cut: by then the export may be closed (a resize), or the name another volume's.
+        let (cache, content_store, pack_index_cache, volume_manifest, pool, inc) = {
             let entry = self
                 .exports
                 .get(name)
@@ -4530,6 +4545,7 @@ impl ExportRouter {
                 Arc::clone(&s.pack_index_cache),
                 Arc::clone(&s.volume_manifest),
                 pool,
+                s.inc,
             )
         };
 
@@ -4541,7 +4557,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), inc, sequence).await;
         }
 
         if let Some(tag) = tag.filter(|t| *t != name) {
@@ -4569,7 +4585,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, inc, result.sequence).await;
         }
 
         info!(
@@ -4577,7 +4593,6 @@ impl ExportRouter {
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
 
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, result.sequence);
         // The cut wrote the snapshot's index entry itself (`cut_plan::Next::PutIx`, after its recheck): a snapshot that was reported persisted is
         // indexed, and one that was not is neither.
@@ -4643,7 +4658,7 @@ impl ExportRouter {
                         crate::head::count_tag_fenced();
                         return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
                     }
-                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                    Err(e) => return Err(RouterError::ContentStore(e.into())),
                 }
             }
         }
@@ -5490,7 +5505,11 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
-        let inc = self.export_inc(name)?;
+        self.delete_snapshot_of(&cs, name, self.export_inc(name)?, sequence).await
+    }
+
+    /// [`Self::delete_export_snapshot`] of the snapshot `(name, inc, sequence)` of `cs`, whether or not the volume is served here.
+    async fn delete_snapshot_of(&self, cs: &ContentStore, name: &str, inc: u128, sequence: u64) -> Result<(), RouterError> {
         // The order and what a failure does are `snapshot_delete::step`'s; this loop performs the request it names and feeds the reply back.
         use glidefs_kernels::snapshot_delete::{Next, Obs, start_go, step_go};
         let mut failure: Option<RouterError> = None;
@@ -5504,7 +5523,7 @@ impl ExportRouter {
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its entry delete"))),
                 },
                 Next::DeleteMarkers => match go.take() {
-                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, go).await,
+                    Some(go) => Self::delete_snapshot_markers(cs, name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its marker delete"))),
                 },
                 Next::Done => return Ok(()),
@@ -14374,6 +14393,32 @@ mod tests {
         // The source's tomb says the cut is gone; its object stays for the collector, which is the only deleter.
         let keys = store.keys().await;
         assert!(keys.iter().any(|k| k.contains("/s/") && k.ends_with(".tomb")), "the cut is tombed: {keys:?}");
+    }
+
+    /// The cut goes with the fork even when the source was closed meanwhile (a resize closes and opens it, sim seed 980285): deleted through the
+    /// export, it was "not found" and stayed a snapshot of the source for ever.
+    #[tokio::test]
+    async fn a_forks_cut_is_deleted_though_its_source_was_closed() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let cs = Arc::clone(&router.exports.get("src").unwrap().value().content_store);
+        let (inc, sequence) = router.cut_for_fork(&cs, "src").await.unwrap().expect("a live source is cut");
+        router.detach_export("src").await.unwrap();
+        router.drop_fork_cut("src", ForkCut { store: cs, inc, sequence }).await;
+        assert_eq!(router.fork_cuts_leaked(), 0);
+        let left: Vec<String> = store.keys().await.difference(&before).filter(|k| k.ends_with(".tomb") || k.contains("/ix/")).cloned().collect();
+        assert!(matches!(&left[..], [tomb] if tomb.ends_with(".tomb")), "the cut is tombed and no longer listed: {left:?}");
+    }
+
+    /// A tag on a node that still serves a volume purged elsewhere is told the volume is gone, not a failure to retry for ever (sim seed 970229).
+    #[tokio::test]
+    async fn a_tag_of_a_volume_purged_elsewhere_says_it_is_gone() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let head = before.iter().find(|k| k.contains("/h/") && k.ends_with("/src")).expect("the source's head");
+        store.inner.delete(&Path::from(head.as_str())).await.unwrap();
+        let refused = router.tag_export("src", "rel").await;
+        assert!(matches!(refused, Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_)))), "{refused:?}");
     }
 
     /// A fork into a new name is a snapshot or a base: a name with no head is a tag (a pointer) or nothing, and is no source (CT 3.5).
