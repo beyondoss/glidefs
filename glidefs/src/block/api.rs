@@ -6596,7 +6596,7 @@ mod tests {
         let intake = crate::block::router::Intake { base: src.base, ..Default::default() };
         let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
         router.stamp_writer("vol1", &a);
-        assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert_eq!(router.enforce_attach_fence_on("vol1", 1, 1, Some(who), None).await.unwrap(), crate::block::fence::Fence::Grant);
         if let Some(p) = pending {
             p.handle().live().await.unwrap();
         }
@@ -6754,7 +6754,7 @@ mod tests {
             let hold = router.hold_attach("vol1").unwrap();
             router.create_export_deferred(blank_config(), false, None, None, Default::default(), Some(&a), Some(who), &hold).await.unwrap();
             router.stamp_writer("vol1", &a);
-            assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+            assert_eq!(router.enforce_attach_fence_on("vol1", 1, 1, Some(who), None).await.unwrap(), crate::block::fence::Fence::Grant);
             router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
             assert_eq!(request(&router, Method::POST, "/api/exports/vol1/drain", None).await.status(), StatusCode::OK);
             store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
