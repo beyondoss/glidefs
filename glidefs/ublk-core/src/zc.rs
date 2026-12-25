@@ -521,9 +521,9 @@ struct InFlight {
     offset: u64,
     length: u32,
     outstanding: u32,
-    /// The bytes each submitted chunk was asked to move, by chunk index.
-    lens: Vec<u32>,
-    /// The completion kernel's fold of the chunk CQEs. A failed or short chunk is kept
+    /// What each submitted chunk still has to move, by chunk index.
+    chunks: Vec<ZcChunk>,
+    /// The completion kernel's fold of the chunk CQEs. A failed chunk or a short write is kept
     /// (the first one wins); we still wait for the rest to drain (so io_uring's
     /// fixed-buffer accounting stays clean), then deliver `finish(io)`.
     io: completion_kernel::Io,
@@ -541,11 +541,37 @@ impl Default for InFlight {
             offset: 0,
             length: 0,
             outstanding: 0,
-            lens: Vec::new(),
+            chunks: Vec::new(),
             io: completion_kernel::start(0),
             forced: None,
             keepalive: None,
         }
+    }
+}
+
+impl InFlight {
+    /// Fold one chunk CQE. A read that moved only part of its chunk is not over: `/dev/zero` stops at any page when the CPU is wanted elsewhere,
+    /// and io_uring finishes a short read itself only for regular files. The rest is returned, to be submitted under the same index; what was
+    /// moved is folded as a chunk of its own, so the completion kernel's rule (every chunk whole, together the request) holds as it is. Each round
+    /// moves at least a byte, so it ends. `None`: the chunk is over (moved in full, failed, or a read that moved nothing).
+    fn on_chunk(&mut self, index: usize, res: i32) -> Option<ZcChunk> {
+        let Some(chunk) = self.chunks.get_mut(index) else {
+            // An unknown chunk index folds as a short chunk: never success.
+            self.io = completion_kernel::on_chunk(self.io, u32::MAX, res);
+            return None;
+        };
+        let moved = u32::try_from(res).unwrap_or(0);
+        if let (ZcChunkOp::ReadFixed { fd, src_offset }, true) = (chunk.op, 0 < moved && moved < chunk.length) {
+            self.io = completion_kernel::on_chunk(self.io, moved, res);
+            *chunk = ZcChunk {
+                op: ZcChunkOp::ReadFixed { fd, src_offset: src_offset + u64::from(moved) },
+                buf_offset: chunk.buf_offset + moved,
+                length: chunk.length - moved,
+            };
+            return Some(*chunk);
+        }
+        self.io = completion_kernel::on_chunk(self.io, chunk.length, res);
+        None
     }
 }
 
@@ -849,9 +875,12 @@ impl Worker {
         if ud_is_data(ud) {
             // One chunk CQE.
             let inf = &mut q.inflight[tag as usize];
-            // An unknown chunk index folds as a short chunk: never success.
-            let len = inf.lens.get(ud_chunk(ud)).copied().unwrap_or(u32::MAX);
-            inf.io = completion_kernel::on_chunk(inf.io, len, res);
+            if let Some(rest) = inf.on_chunk(ud_chunk(ud), res).filter(|_| !q.closing) {
+                q.pending += 1;
+                #[allow(clippy::cast_possible_truncation)]
+                to_submit.push(build_chunk_sqe(rest, slot, tag, inf.op, ud_chunk(ud) as u16));
+                return;
+            }
             debug_assert!(inf.outstanding > 0);
             inf.outstanding = inf.outstanding.saturating_sub(1);
             if inf.outstanding == 0 {
@@ -893,7 +922,7 @@ impl Worker {
             inf.length = length;
             inf.outstanding = 0;
             inf.io = completion_kernel::start(length);
-            inf.lens.clear();
+            inf.chunks.clear();
             inf.forced = None;
             inf.keepalive = None;
 
@@ -943,10 +972,10 @@ impl Worker {
                 }
                 let op = inf.op;
                 q.pending += chunks.len() as u32;
-                inf.lens = chunks.iter().map(|c| c.length).collect();
-                for (i, ch) in chunks.into_iter().enumerate() {
-                    to_submit.push(build_chunk_sqe(ch, slot, tag, op, i as u16));
+                for (i, ch) in chunks.iter().enumerate() {
+                    to_submit.push(build_chunk_sqe(*ch, slot, tag, op, i as u16));
                 }
+                inf.chunks = chunks;
             }
             ZcAction::Complete(r) => {
                 inf.forced = Some(r);
@@ -1185,5 +1214,44 @@ impl Worker {
             }
         }
         self.by_key.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(src_offset: u64, buf_offset: u32, length: u32) -> ZcChunk {
+        ZcChunk { op: ZcChunkOp::ReadFixed { fd: 7, src_offset }, buf_offset, length }
+    }
+
+    fn in_flight(chunks: Vec<ZcChunk>) -> InFlight {
+        InFlight { io: completion_kernel::start(chunks.iter().map(|c| c.length).sum()), chunks, ..InFlight::default() }
+    }
+
+    #[test]
+    fn a_read_cut_short_goes_on_where_it_stopped() {
+        let mut inf = in_flight(vec![read(0, 0, 131_072), read(500, 131_072, 4096)]);
+        let rest = inf.on_chunk(0, 8192).expect("the rest is submitted");
+        assert!(matches!(rest.op, ZcChunkOp::ReadFixed { fd: 7, src_offset: 8192 }));
+        assert_eq!((rest.buf_offset, rest.length), (8192, 122_880));
+        assert!(inf.on_chunk(1, 4096).is_none());
+        let rest = inf.on_chunk(0, 4096).expect("cut short again");
+        assert_eq!((rest.buf_offset, rest.length), (12_288, 118_784));
+        assert!(inf.on_chunk(0, 118_784).is_none());
+        assert_eq!(completion_kernel::finish(inf.io), 135_168);
+    }
+
+    #[test]
+    fn a_failure_an_empty_read_and_a_short_write_end_the_io_with_an_error() {
+        for res in [-libc::EIO, 0] {
+            let mut inf = in_flight(vec![read(0, 0, 8192)]);
+            assert!(inf.on_chunk(0, 4096).is_some());
+            assert!(inf.on_chunk(0, res).is_none());
+            assert_eq!(completion_kernel::finish(inf.io), -libc::EIO);
+        }
+        let mut inf = in_flight(vec![ZcChunk { op: ZcChunkOp::WriteFixed { fd: 7, dst_offset: 0 }, buf_offset: 0, length: 8192 }]);
+        assert!(inf.on_chunk(0, 4096).is_none());
+        assert_eq!(completion_kernel::finish(inf.io), -libc::EIO);
     }
 }
