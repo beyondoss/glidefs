@@ -226,7 +226,7 @@ impl Bell {
 /// One started daemon, as its own threads see it.
 struct Daemon {
     router: Arc<ExportRouter>,
-    devices: Devices,
+    devices: Arc<Devices>,
     transport: Transport,
     /// One handoff at a time (`server.rs`, `handoff_in_progress`), and no other signal while it is awaited.
     handoff: tokio::sync::Mutex<()>,
@@ -342,6 +342,15 @@ impl Devices {
         if !held.contains_key(name) {
             let free = (0..).find(|i| !held.values().any(|h| h == i)).expect("an index");
             held.insert(name.to_string(), free);
+            self.write(&held).await;
+        }
+    }
+
+    /// The device is about to go. The map forgets it first, and before any file of the export is removed (`router.rs`, `remove_kernel_device`): its
+    /// directory sync, made after a removal instead, would put on disk what production may lose.
+    async fn forget(&self, name: &str) {
+        let mut held = self.held.lock().await;
+        if held.remove(name).is_some() {
             self.write(&held).await;
         }
     }
@@ -828,23 +837,25 @@ impl Node {
             }
         });
         // A device for every export that serves.
-        let devices = Devices::open(self.dir.join(DEVICE_MAP));
+        let devices = Arc::new(Devices::open(self.dir.join(DEVICE_MAP)));
         devices.sync(&router, || false).await;
         let transport = dispatch.map_or(Transport::Handler, Transport::ZeroCopy);
         let in_flight = Arc::new(InFlight::default());
-        if matches!(transport, Transport::ZeroCopy(_)) {
-            let (of, requests) = (Arc::downgrade(&router), Arc::clone(&in_flight));
-            router.on_device_removal(Arc::new(move |name: &str| {
-                let (router, requests, name) = (of.upgrade(), Arc::clone(&requests), name.to_string());
-                Box::pin(async move {
+        let requests = matches!(transport, Transport::ZeroCopy(_)).then(|| Arc::clone(&in_flight));
+        let (of, map) = (Arc::downgrade(&router), Arc::clone(&devices));
+        router.on_device_removal(Arc::new(move |name: &str| {
+            let (router, map, requests, name) = (of.upgrade(), Arc::clone(&map), requests.clone(), name.to_string());
+            Box::pin(async move {
+                map.forget(&name).await;
+                if let Some(requests) = requests {
                     let handler = match router {
                         Some(r) => r.get_handler(&name).await,
                         None => None,
                     };
                     requests.remove(&name, handler).await;
-                })
-            }));
-        }
+                }
+            })
+        }));
         Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default(), in_flight })
     }
 

@@ -1,0 +1,113 @@
+{
+ "seed": 4,
+ "nodes": 2,
+ "setup": {
+  "heads": "Dynamo",
+  "path": "Handler",
+  "flush_blocks": 2
+ },
+ "steps": [
+  {
+   "id": 1,
+   "gap_ms": 0,
+   "act": {
+    "Control": [
+     0,
+     {
+      "Create": {
+       "on": 0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": 2,
+   "gap_ms": 0,
+   "act": {
+    "Guest": [
+     0,
+     {
+      "Write": {
+       "page": 0,
+       "pages": 32,
+       "fua": false,
+       "fill": "Own"
+      }
+     }
+    ]
+   },
+   "when": {
+    "Ended": 1
+   }
+  },
+  {
+   "id": 3,
+   "gap_ms": 5,
+   "act": {
+    "Guest": [
+     0,
+     "Flush"
+    ]
+   }
+  },
+  {
+   "id": 4,
+   "gap_ms": 0,
+   "act": {
+    "Chaos": {
+     "Link": {
+      "node": 0,
+      "store": "Both",
+      "what": "Down",
+      "for_ms": 31000
+     }
+    }
+   },
+   "when": {
+    "Began": 3
+   }
+  },
+  {
+   "id": 5,
+   "gap_ms": 1,
+   "act": {
+    "Control": [
+     0,
+     "Detach"
+    ]
+   },
+   "when": {
+    "Began": 4
+   }
+  },
+  {
+   "id": 6,
+   "gap_ms": 31005,
+   "act": {
+    "Control": [
+     0,
+     "Purge"
+    ]
+   },
+   "when": {
+    "Began": 4
+   }
+  },
+  {
+   "id": 7,
+   "gap_ms": 20,
+   "act": {
+    "Chaos": {
+     "PowerLoss": {
+      "node": 0,
+      "down_ms": 500
+     }
+    }
+   },
+   "when": {
+    "Ended": 6
+   }
+  }
+ ]
+}

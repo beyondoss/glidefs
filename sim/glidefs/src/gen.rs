@@ -375,6 +375,10 @@ impl Gen {
     /// A call, the trouble it may run into, and what it probably leaves.
     fn call(&mut self, vol: Vol, op: Control) {
         let v = usize::from(vol);
+        // instd purges a volume only once it is detached: asked of an attached one, the step does nothing.
+        if matches!((op, self.vols[v].home), (Control::Purge, Home::On(_))) {
+            self.call(vol, Control::Detach);
+        }
         let node = match (op, self.vols[v].home) {
             (Control::Create { on } | Control::Fork { on, .. } | Control::Attach { on } | Control::Takeover { to: on, .. }, _) => on,
             (_, Home::On(n)) => n,
@@ -652,7 +656,33 @@ impl Gen {
             Shape::Recreate => {
                 for _ in 0..=self.below(2) {
                     self.write(vol, 2);
-                    self.call(vol, Control::Purge);
+                    // The machine dies just after the purge is answered: the files must stay gone. Mostly nobody makes the volume again, which would
+                    // hide it.
+                    if self.profile.faults.contains(&Kind::PowerLoss) && self.chance(40) {
+                        self.settle_calls();
+                        // A store that is out for as long as the detach is tried leaves the files with blocks nobody published: what a restart
+                        // takes up again. Files that owe nothing are only forgotten.
+                        let purge = if self.chance(75) {
+                            let flush = self.emit(Act::Guest(vol, Io::Flush));
+                            let store = if self.chance(50) { Store::Heads } else { Store::Both };
+                            let for_ms = 31_000;
+                            let link = self.upon(When::Began(flush), 0, Act::Chaos(Fault::Link { node, store, what: LinkFault::Down, for_ms }));
+                            self.order(When::Began(link), 1, vol, Control::Detach);
+                            let gap = for_ms + 1 + self.below(500);
+                            self.order(When::Began(link), gap, vol, Control::Purge)
+                        } else {
+                            self.call(vol, Control::Detach);
+                            self.order(self.last(), 0, vol, Control::Purge)
+                        };
+                        let (gap, down_ms) = (self.below(200), 10 + self.below(3000));
+                        self.upon(When::Ended(purge), gap, Act::Chaos(Fault::PowerLoss { node, down_ms }));
+                        self.now += down_ms + 3000;
+                        if self.chance(80) {
+                            return;
+                        }
+                    } else {
+                        self.call(vol, Control::Purge);
+                    }
                     self.settle_calls();
                     self.call(vol, Control::Create { on: node });
                     self.settle_calls();

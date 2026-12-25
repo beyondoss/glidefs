@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 63] = [
+const SITUATIONS: [(&str, &str); 65] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -78,6 +78,8 @@ const SITUATIONS: [(&str, &str); 63] = [
     // An untidy caller and guest.
     ("request delivered late or twice", ""),
     ("caller gave up", ""),
+    ("power loss just after a purge", ""),
+    ("volume withheld at settle", ""),
     ("guest request given to a successor", "handoff"),
     ("two attaches of a volume in flight on two nodes", ""),
     ("two attaches of a volume in flight on one node", ""),
@@ -155,6 +157,8 @@ struct Seen {
     handoff: BTreeSet<NodeId>,
     stopping: BTreeSet<NodeId>,
     purged: BTreeSet<Vol>,
+    /// When each node last answered a purge Ok.
+    rid: BTreeMap<NodeId, Duration>,
     /// The fork creates sent, by step, with the node; and whether that node has lost its cache since and kept its name.
     forks: BTreeMap<StepId, (NodeId, bool)>,
     /// The collector run going on, and its grace.
@@ -446,7 +450,12 @@ impl Seen {
                 }
                 self.calls.insert((*step, *call), (*on, *vol, *op, *request, *token));
             }
-            What::Answer { step, call, answer } => self.answered(*step, *call, answer),
+            What::Answer { step, call, answer } => {
+                if let (Some((on, _, _, Request::Purge, _)), Answer::Ok) = (self.calls.get(&(*step, *call)), answer) {
+                    self.rid.insert(on.node, e.at);
+                }
+                self.answered(*step, *call, answer);
+            }
             What::Skipped { step, .. } => {
                 self.ios.remove(step);
             }
@@ -488,7 +497,12 @@ impl Seen {
                     self.hit("stop reached a new boot");
                 }
             }
-            What::Down { boot, disk } => self.down(*boot, *disk),
+            What::Down { boot, disk } => {
+                if *disk == DiskLeft::SyncedAtLeast && self.rid.get(&boot.node).is_some_and(|&t| e.at - t < Duration::from_secs(5)) {
+                    self.hit("power loss just after a purge");
+                }
+                self.down(*boot, *disk);
+            }
             What::Bless { step, .. } => {
                 if !self.blessing.is_empty() {
                     self.hit("two blesses at once");
