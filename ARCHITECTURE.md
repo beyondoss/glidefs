@@ -597,7 +597,7 @@ router.create_export(config, fork_from="parent-vm")
     │                                                a base fork is born Live (no recheck, no second PUT); snapshot/tag: Creating (a fork of a live volume is a snapshot fork)
     ├── source recheck (copy_verdict)              ← (Creating only) the source is still the version the fork read, else roll the child back
     │       (a snapshot fork reads the source volume's head in the same step: a Purging head refuses, no head is a wiped volume's snapshot, never assumed live: `copy_verdict::fork_source_read`; +1 GET, no PUT/COPY)
-    └── HeadHandle::live()                         ← (Creating only) Creating → Live (one conditional PUT)
+    └── HeadHandle::live()                         ← (Creating only) Creating → Live (one conditional PUT; sent again, 3 tries, when the store did not answer and the head did not move)
     │
     ▼
 The fork's head is DURABLE before create_export returns (and so before

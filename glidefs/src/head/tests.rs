@@ -600,6 +600,34 @@ async fn creating_goes_live_once() {
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
 }
 
+/// A `Live` write with no answer whose head did not move is sent again; a first try that lands late, ahead of the second, is this writer's own write;
+/// a store that never answers is a store error, not a lost race.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_live_write_is_sent_again() {
+    for late in [false, true] {
+        let (r, m) = reg();
+        let Created::Created(h, _) = r.create_unheld("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
+        *(if late { &m.delay } else { &m.lose }).lock().unwrap() = true;
+        *m.land_ahead.lock().unwrap() = false;
+        let landing = async {
+            if late {
+                while m.delayed.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                *m.land_ahead.lock().unwrap() = true;
+            }
+        };
+        let (live, ()) = tokio::join!(h.live(), landing);
+        live.unwrap();
+        assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
+        h.commit(commit("m1", 0)).await.expect("the handle holds the version that landed");
+    }
+    let (r, m) = reg();
+    let Created::Created(h, _) = r.create_unheld("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
+    *m.outage.lock().unwrap() = true;
+    assert!(matches!(h.live().await, Err(Error::Store(_))));
+}
+
 /// The create's safety does not rest on the reap margin (`gc_liveness::CREATING_REAP_MS`): a `Creating` head the collector reaped while its create ran
 /// fails the create's `Live` write loudly and the write does not bring the head back (`model v51::slow_fork_reaped`).
 #[tokio::test]

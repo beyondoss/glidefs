@@ -6302,7 +6302,8 @@ mod tests {
         let mut before = keys(&store).await;
         before.sort();
 
-        store.fail_live_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        // Every try fails (`attempts::Site::ManifestRebase`).
+        store.fail_live_puts.store(3, std::sync::atomic::Ordering::SeqCst);
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a head that is not Live is never answered 201");
@@ -6313,10 +6314,31 @@ mod tests {
         let mut after = keys(&store).await;
         after.sort();
         assert_eq!(after, before, "the child head the create wrote was deleted: nothing stays in the store");
+        let left: Vec<_> = std::fs::read_dir(temp.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|f| f.starts_with("vol1.")).collect();
+        assert!(left.is_empty(), "nothing stays on the disk for a name nobody may create again: {left:?}");
 
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "the retry creates the volume");
         assert_eq!(router.unlive_creates(), 1);
+    }
+
+    /// One `Live` PUT the store does not answer is sent again: the create succeeds. Red before: 503 "the head moved under every rebase", for a head
+    /// nobody had touched, and the caller's volume unwound.
+    #[tokio::test]
+    async fn a_fork_whose_live_put_fails_once_is_created() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        store.fail_live_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
+        assert_eq!(store.fail_live_puts.load(std::sync::atomic::Ordering::SeqCst), 0, "the fault fired");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(router.unlive_creates(), 0);
     }
 
     /// A fork's `Live` PUT is unacknowledged: every request that names the export other than the create's own is answered 503 (the PUT, a DELETE,
