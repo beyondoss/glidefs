@@ -84,3 +84,16 @@ fn a_write_after_a_give_back_survives_a_crash() {
 fn a_lost_store_reply_loses_no_write() {
     holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).timeouts(1));
 }
+
+/// An attach stops a flush's uploads: its blocks stay claimed in the flushing file, a checkpoint may run, the guest writes on, and the next flush
+/// uploads them from there. A crash lands anywhere, the pack PUT given up may land late.
+#[test]
+fn a_flush_an_attach_stopped_loses_no_write() {
+    holds(Wp::new(vec![W0, FLUSH, F0], Transport::UserCopy).crashes(1).cycles(2).attaches(1).unlink_sync_fails(false));
+}
+
+/// The same, and the flush that took the blocks up loses a store reply: it gives them back.
+#[test]
+fn a_resumed_flush_that_fails_loses_no_write() {
+    holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(3).attaches(1).timeouts(1).unlink_sync_fails(false));
+}

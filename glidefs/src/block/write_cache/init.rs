@@ -452,6 +452,7 @@ impl WriteCache<Initializing> {
                 gate
             },
             page_crcs: dashmap::DashMap::new(),
+            kept_baselines: parking_lot::Mutex::new(None),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
@@ -762,6 +763,7 @@ impl WriteCache<Initializing> {
                 gate
             },
             page_crcs: dashmap::DashMap::new(),
+            kept_baselines: parking_lot::Mutex::new(None),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
