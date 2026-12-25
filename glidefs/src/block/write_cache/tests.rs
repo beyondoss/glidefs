@@ -4167,6 +4167,65 @@ async fn a_write_after_a_block_is_given_back_survives_a_restart() {
     }
 }
 
+/// A flush that fails gives its blocks back beside guest I/O: a write in flight (it holds the rotation gate, as a zero-copy write does until the
+/// kernel has landed its data) does not hold the give-back up, and nothing waits for the give-back. It once took the data file's write lock on a
+/// runtime thread for the whole copy: a volume with gigabytes to give back served nothing for 25 s and a guest write failed.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_flush_gives_its_blocks_back_beside_a_write_in_flight() {
+    use super::inner::{FlushStep, FlushSyncPoints};
+    use std::sync::atomic::AtomicBool;
+    use toggle::ToggleStore;
+
+    let dir = TempDir::new().unwrap();
+    let config = bottomless_config(dir.path());
+    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
+    let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = Arc::new(WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap());
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    for i in 0u8..3 {
+        cache.write(u64::from(i) * 4096, &[i + 0xA0; 4096]).unwrap();
+    }
+
+    let (sp, mut events, proceed) = FlushSyncPoints::new();
+    *cache.inner.flush_sync.lock() = Some(Arc::new(sp));
+    toggle.fail.store(true, Ordering::Relaxed);
+    let flush = {
+        let (cache, vm) = (Arc::clone(&cache), Arc::clone(&volume_manifest));
+        tokio::spawn(async move { cache.flush_packs(&content_store, &pack_index_cache, &vm, None).await })
+    };
+    while events.recv().await.expect("the flush reached the gate").step != FlushStep::AfterRotation {
+        proceed.send(()).unwrap();
+    }
+    *cache.inner.flush_sync.lock() = None;
+    // A write in flight from after the rotation until the flush has ended. Let go by itself in the end, so a flush that waits for it fails the
+    // assertion below instead of hanging the test.
+    let (ended, wait) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let inner = cache.inner();
+    let writer = std::thread::spawn(move || {
+        let _gate = inner.data_file.read_arc();
+        held.send(()).unwrap();
+        wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+    });
+    is_held.await.unwrap();
+    proceed.send(()).unwrap();
+    flush.await.unwrap().unwrap_err();
+    let _ = ended.send(());
+    assert!(writer.join().unwrap(), "the failed flush ended while the write was still in flight");
+
+    let mut got = [0u8; 4096];
+    for i in 0u8..3 {
+        assert_eq!(cache.inner.state_map.get(usize::from(i)), SparseBlockState::DIRTY, "block {i} is given back");
+        cache.inner.data_file.read().read_exact_at(&mut got, u64::from(i) * 4096).unwrap();
+        assert!(got.iter().all(|&b| b == i + 0xA0), "block {i} is whole in the active file");
+    }
+    assert!(!config.flushing_path().exists(), "the copies are synced and nothing needs the flushing file");
+}
+
 /// A flush whose upload fails and whose SSD copy-back of one block also fails keeps that block, never drops it
 /// (`flush_kernel::Event::Stranded`; `mut_stranded_marked_absent` marks it NOT_PRESENT and this test goes red): the flush errors, the block stays
 /// SYNCING in the flushing file and reads back what the guest wrote, and once the fault clears the next flush stores it.
