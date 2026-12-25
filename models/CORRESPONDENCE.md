@@ -60,7 +60,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51Delete` | v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE) | `kernels/src/gc_pass.rs:2084` |
 | `V51WriterGet` | v5.1 writer: GET the head it commits over (Owned head) | `kernels/src/head_kernel.rs:2603` |
 | `V51WriterCommit` | v5.1 writer: the head CAS that drops packs (published + 1) | `kernels/src/head_kernel.rs:2569` |
-| `V51SpillPut` | v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key) | `glidefs/src/head.rs:1212` |
+| `V51SpillPut` | v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key) | `glidefs/src/head.rs:1215` |
 | `V51SpillGet` | v5.1 DynamoDB wake: GET the `m/` the head names (a 404 is `after_404`) | `glidefs/src/head.rs:544` |
 | `V51SpillReread` | v5.1 DynamoDB wake: the head read again after the `m/` answered 404; `ddb_meta::after_404` decides (Lost only if it still names the `m/`) | `glidefs/src/head.rs:568` |
 | `V51PairCheck` | v5.1 DynamoDB collector: the pairing check at the start of every pass (gc_pass `Next::PairCheck`) | `kernels/src/gc_pass.rs:87` |
@@ -95,8 +95,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51PurgeHead` | v5.1 purge: DELETE the head if it is still the claim | `kernels/src/head_kernel.rs:1334` |
 | `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:3019` |
 | `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:3024` |
-| `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:828` |
-| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again; this attacher carries no writer mark; the cache-loss verdict over each re-read is modelled by `HoAttDecide` (`handoff.rs`) | `glidefs/src/head.rs:856` |
+| `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:831` |
+| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again; this attacher carries no writer mark; the cache-loss verdict over each re-read is modelled by `HoAttDecide` (`handoff.rs`) | `glidefs/src/head.rs:859` |
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:98` |
 | `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:444` |
 | `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:518` |
@@ -108,10 +108,10 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoDrain` | a clean detach: the drain published every dirty block, so the head's writer mark is cleared (a later fresh attach proceeds) | `glidefs/src/block/write_cache/flush.rs:669` |
 | `HoColdOpen` | a supervisor restart or a wake's create: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold); its attach is the `Att*` steps | `glidefs/src/block/wal.rs:113` |
 | `HoWakeRead` | the wake's route reads the head before the export is created (`admit_record_def`'s read, handed to the fence attach as `first`) | `glidefs/src/block/api.rs:743` |
-| `HoAttRead` | an attach reads the head: each try of `attach_marked` (the first try may use the read the caller made; a lost CAS is read again), and the fence reads again when the cache's handle has passed `first` (`fence_kernel::keep_first_read`) | `glidefs/src/head.rs:822` |
+| `HoAttRead` | an attach reads the head: each try of `attach_marked` (the first try may use the read the caller made; a lost CAS is read again), and the fence reads again when the cache's handle has passed `first` (`fence_kernel::keep_first_read`) | `glidefs/src/head.rs:825` |
 | `HoAttDecide` | the verdict and mark over each read the seize is conditioned on (`attach_go`, called on the first read and every re-read), the id persisted before the CAS (`persist_attach_id`); a `CacheLost` refuses | `glidefs/src/block/router.rs:2311` |
-| `HoAttCas` | the seize: `fence_kernel::attach_seize` (grant with no write, or write), `step_fresh` Seize, one CAS on the read's version; a lost CAS reads again and decides again over the fresh read | `glidefs/src/head.rs:852` |
-| `HoForeign` | environment: another node's attach lands (a rollback cleared the mark, its seize set its own); no production line of this node's | `glidefs/src/head.rs:793` |
+| `HoAttCas` | the seize: `fence_kernel::attach_seize` (grant with no write, or write), `step_fresh` Seize, one CAS on the read's version; a lost CAS reads again and decides again over the fresh read | `glidefs/src/head.rs:855` |
+| `HoForeign` | environment: another node's attach lands (a rollback cleared the mark, its seize set its own); no production line of this node's | `glidefs/src/head.rs:796` |
 | `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:121` |
 | `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:336` |
 | `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:441` |

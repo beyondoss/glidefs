@@ -7158,9 +7158,30 @@ impl ExportRouter {
             Some(a) => {
                 let settled = self.decide_unsaved(&a.intent, a.wrote.get().is_some()).await;
                 self.book(Self::unwind_cleanup(&a.intent), if settled.is_err() { Owed::Failed } else { Owed::Settled });
+                if settled.is_ok() && a.wrote.get().is_some() {
+                    self.drop_files_of_a_deleted_create(&a.intent).await;
+                }
                 settled
             }
             None => Ok(()),
+        }
+    }
+
+    /// The files a failed create left for a retry (`cleanup_failed_create` ran while its head still stood) go once the head is deleted: the caller may
+    /// never retry the name, and nothing else would remove them. Decided as a create of a name with no head decides (`cache_loss::may_make_head`):
+    /// only with the head read absent and nothing owed. Anything else keeps them. The caller holds the name.
+    async fn drop_files_of_a_deleted_create(&self, i: &UnsavedIntent) {
+        if !matches!(self.local_pool(&i.name), Ok(Some(p)) if p == i.pool) {
+            return;
+        }
+        let absent = match self.unsaved_store(&i.pool).heads() {
+            Ok(heads) => matches!(heads.read_raw(&i.name).await, Ok(None)),
+            Err(_) => false,
+        };
+        let owed = WriteCache::<crate::block::state::Initializing>::owed_blocks(&self.cache_dir, &i.name).ok();
+        if absent && glidefs_kernels::cache_loss::may_make_head(true, false, true, owed) {
+            self.remove_local_files_counted(&i.name);
+            info!(export = %i.name, "the failed create's head is deleted: its local files are removed");
         }
     }
 
