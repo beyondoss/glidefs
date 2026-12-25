@@ -13,7 +13,7 @@ use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
 use crate::block::state::{Active, Draining};
 
-use super::inner::{CacheInner, is_zero_block};
+use super::inner::{Baselines, CacheInner, is_zero_block};
 use super::{CacheError, FlushStats, SnapshotResult, WriteCache};
 
 /// Result of CPU-heavy flush computation (pread + crc32 + blake3 + lz4).
@@ -1415,7 +1415,8 @@ impl WriteCache<Active> {
     /// there are dirty blocks.
     ///
     /// Takes `flush_lock`: a checkpoint never runs while a flush rotates, uploads or evicts, so its snapshot is taken between a flush's
-    /// steps and the model's atomic Checkpoint step (`durability::Vol`) is the code's. A flush that checkpoints itself calls
+    /// steps and the model's atomic Checkpoint step (`durability::Vol`) is the code's. It may run while the blocks of a flush that stopped for an
+    /// attach wait SYNCING in the flushing file: it names them so, as one after a failed copy back does. A flush that checkpoints itself calls
     /// [`checkpoint_locked`](Self::checkpoint_locked).
     pub async fn checkpoint(&self) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
@@ -1785,6 +1786,43 @@ impl WriteCache<Active> {
         // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         self.resolve_head().await?;
+        // First what a flush that stopped for an attach left claimed; then the cycle below, which every caller counts on for the blocks dirtied since.
+        let resumed = self.resume_kept_claims(content_store, pack_index_cache, volume_manifest, clean_cache).await?;
+        let (mut stats, seq_cutpoint) = self.flush_cycle(content_store, pack_index_cache, volume_manifest, clean_cache).await?;
+        if let Some(resumed) = resumed {
+            stats.add(resumed);
+        }
+        Ok((stats, seq_cutpoint))
+    }
+
+    /// Upload the blocks a flush that stopped for an attach left SYNCING, from the flushing file they are in: no rotation, no copy
+    /// (`flushing_file::held_claims`). One written since has gone back to DIRTY and is left to the next rotation. `None`: nothing was kept.
+    async fn resume_kept_claims(
+        &self,
+        content_store: &ContentStore,
+        pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        clean_cache: Option<&Arc<dyn BlockCache>>,
+    ) -> Result<Option<FlushStats>, CacheError> {
+        use glidefs_kernels::flushing_file::{Held, held_claims};
+        let kept = self.inner.kept_baselines.lock().take();
+        let (Held::Resume, Some(crcs)) = (held_claims(kept.is_some()), kept) else { return Ok(None) };
+        let claimed: Vec<usize> = self.inner.state_map.iter_with_state(crate::block::block_map::SparseBlockState::SYNCING).collect();
+        if claimed.is_empty() {
+            return Ok(None);
+        }
+        info!(blocks = claimed.len(), "taking up the flush an attach stopped");
+        self.upload_claimed(&claimed, content_store, pack_index_cache, volume_manifest, clean_cache, crcs).await.map(Some)
+    }
+
+    /// One flush of what is dirty: rotate, upload, publish, evict.
+    async fn flush_cycle(
+        &self,
+        content_store: &ContentStore,
+        pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        clean_cache: Option<&Arc<dyn BlockCache>>,
+    ) -> Result<(FlushStats, u64), CacheError> {
         let seq_cutpoint = self.inner.sequence.current();
         if glidefs_kernels::durability::nothing_to_flush(self.local_sync_failed(), self.dirty_block_count(), self.syncing_block_count()) {
             return Ok((FlushStats::default(), seq_cutpoint));
@@ -1898,10 +1936,32 @@ impl WriteCache<Active> {
 
         info!(dirty_blocks = snapshot.len(), seq_cutpoint, "starting flush");
 
+        let stats = self.upload_claimed(&snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, Arc::new(crcs)).await?;
+        Ok((stats, seq_cutpoint))
+    }
+
+    /// Upload and publish the blocks of `snapshot`, which are SYNCING in the flushing file, and settle them when that fails: stopped for an attach
+    /// they stay as they are, with their baselines, and the next flush goes on from there ([`Self::resume_kept_claims`]); after any other failure
+    /// they are given back.
+    async fn upload_claimed(
+        &self,
+        snapshot: &[usize],
+        content_store: &ContentStore,
+        pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        clean_cache: Option<&Arc<dyn BlockCache>>,
+        crcs: Baselines,
+    ) -> Result<FlushStats, CacheError> {
         let result = self
-            .flush_dirty_body(&snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, crcs)
+            .flush_dirty_body(snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, Arc::clone(&crcs))
             .await;
 
+        if let Err(CacheError::AttachWaits) = &result {
+            // The attach has waited for the uploads to stop, and waits for nothing else: a copy of gigabytes back to the active file held it for
+            // minutes.
+            *self.inner.kept_baselines.lock() = Some(crcs);
+            return result;
+        }
         if let Err(flush_err) = &result {
             // A `SlotLost` gives back exactly the blocks `restage_plan` returned; a block the stored head names stays as the pass left it
             // (SYNCING, with the flushing file) and the next pass's flushing-file recovery settles it. Any other failure gives back every claim.
@@ -1910,7 +1970,7 @@ impl WriteCache<Active> {
                     let plan: std::collections::HashSet<u64> = restage.iter().copied().collect();
                     snapshot.iter().copied().filter(|b| plan.contains(&(*b as u64))).collect()
                 }
-                _ => snapshot.clone(),
+                _ => snapshot.to_vec(),
             };
             let stranded = self.requeue_claimed(&give_back).await;
             if !stranded.is_empty() {
@@ -1933,7 +1993,7 @@ impl WriteCache<Active> {
             }
         }
 
-        result.map(|stats| (stats, seq_cutpoint))
+        result
     }
 
     /// Give back the blocks a flush claimed and could not store: every still-SYNCING one goes back to the active file as DIRTY, on a blocking
@@ -2026,7 +2086,7 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         clean_cache: Option<&Arc<dyn BlockCache>>,
-        crcs: HashMap<usize, Box<[u32]>>,
+        crcs: Baselines,
     ) -> Result<FlushStats, CacheError> {
         // Partition dirty blocks by chunk
         let mut per_chunk: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -2088,7 +2148,6 @@ impl WriteCache<Active> {
         let mut total_stats = FlushStats::default();
         let mut flushed_blocks: Vec<usize> = Vec::new();
         let mut staged_appends: Vec<(u32, crate::block::pack_ref::PackRef, Option<u32>)> = Vec::new();
-        let crcs = Arc::new(crcs);
 
         // Pipelined flush: compute batches sequentially (needs flushing file),
         // upload packs concurrently via FuturesUnordered. Each chunk's upload
@@ -2358,7 +2417,7 @@ impl WriteCache<Active> {
         }
 
         // Wait for remaining in-flight uploads, unless an attach waits for the lock this flush holds. Nothing names these packs yet, so they are
-        // given up like those of a failed flush: dropped (`BoundedMultipart` aborts what it had begun), and their blocks go back to DIRTY.
+        // given up like those of a failed flush: dropped (`BoundedMultipart` aborts what it had begun). Their blocks stay claimed.
         while !in_flight.is_empty() {
             tokio::select! {
                 biased;

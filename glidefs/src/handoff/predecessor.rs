@@ -308,12 +308,16 @@ async fn run_protocol(
         });
     };
     *fence = Some((set_fence, Instant::now()));
-    // HELLO_ACK lists serving exports only. Do not lose a pending boot
-    // retry or its typed failure by moving to a fresh successor.
-    if coord.router().withheld_count() != 0 {
-        let reason = "export recovery still pending on predecessor";
-        send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.into()))).await?;
-        return Ok(HandoffOutcome::Aborted { reason: reason.into(), duration: started.elapsed() });
+    // HELLO_ACK lists serving exports only, and a withheld one is not lost by that: the successor finds it on the disk and withholds or serves
+    // it. One it would not find stays here, with the retry that is under way.
+    let lost = match coord.router().withheld_no_successor_finds() {
+        Ok(names) if names.is_empty() => None,
+        Ok(names) => Some(format!("export recovery still pending on predecessor: {}", names.join(", "))),
+        Err(e) => Some(format!("cannot tell which withheld exports a successor would find: {e}")),
+    };
+    if let Some(reason) = lost {
+        send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.clone()))).await?;
+        return Ok(HandoffOutcome::Aborted { reason, duration: started.elapsed() });
     }
     // A successor takes over writers that never stopped and owes no restamp, so one owed here would be forgotten, with the rollback it should
     // refuse still accepted and no gauge saying so (`ExportRouter::await_restamps`). Refused: this process keeps serving and keeps trying.
@@ -1245,6 +1249,43 @@ mod tests {
         assert!(matches!(outcome, HandoffOutcome::Aborted { .. }));
         assert_eq!(router.withheld_count(), 1);
         assert!(!strategy.ran.load(Ordering::SeqCst));
+    }
+
+    /// A withheld volume the successor finds by itself (a device map or an attach id names it) does not keep the node from being upgraded. One
+    /// that is open and lacks only its device is listed as served, so its retry would be lost: refused.
+    #[tokio::test]
+    async fn a_withheld_volume_the_successor_finds_does_not_stop_a_handoff() {
+        for open in [false, true] {
+            let (router, coord) = router_with_vol().await;
+            let name = if open { "vol" } else { "broken" };
+            std::fs::write(router.cache_dir().join(format!("{name}.attach")), b"x").unwrap();
+            router.withhold_unreadable(name, "retry at next pass".into());
+            let (pred, succ) = seqpacket_pair();
+            let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+            let strategy = StubCutover { ran: AtomicBool::new(false) };
+            let mut fence = None;
+            let script = async {
+                send_one(&succ, &HandoffMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION, capabilities: Capabilities::current(), successor_pid: 1, dry_run: true,
+                }).await.unwrap();
+                if !open {
+                    assert_eq!(recv_ack(&succ).await, 1, "the served volume only");
+                    send_one(&succ, &HandoffMessage::Ready).await.unwrap();
+                }
+                assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
+            };
+            let (result, ()) = tokio::join!(
+                run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor, &mut fence),
+                script,
+            );
+            let outcome = finish_attempt(&coord, &mut successor, result, fence, Instant::now()).await.unwrap();
+            match outcome {
+                HandoffOutcome::DryRunPassed { .. } => assert!(!open),
+                HandoffOutcome::Aborted { reason, .. } => assert!(open && reason.ends_with(": vol"), "{reason}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(router.withheld_count(), 1);
+        }
     }
 
     #[tokio::test]

@@ -31,8 +31,8 @@ pub enum CacheError {
     #[error("Cache is shutting down")]
     ShuttingDown,
 
-    /// An attach of the volume waits for the flush lock, so the flush gave up its uploads (`CutLock::attach_waits`). Its blocks are dirty again, and
-    /// the next flush uploads them.
+    /// An attach of the volume waits for the flush lock, so the flush gave up its uploads (`CutLock::attach_waits`). Its blocks stay
+    /// claimed in the flushing file, and the next flush uploads them from there.
     #[error("retry_later: an attach of the volume stopped the upload; its blocks stay on the local disk until the next one")]
     AttachWaits,
 

@@ -633,6 +633,9 @@ impl PromoteClaimBitmap {
 /// This is the production baseline the boot-set work is measured against.
 pub(crate) const DEFAULT_READAHEAD_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 
+/// The CRC baselines of the pages a rotation put in the flushing file, by block.
+pub(super) type Baselines = Arc<std::collections::HashMap<usize, Box<[u32]>>>;
+
 pub(crate) struct CacheInner {
     /// Every sync of the data file, the rotated file and the WAL, and the latch a failed one sets.
     pub(super) local_sync: LocalSync,
@@ -881,6 +884,10 @@ pub(crate) struct CacheInner {
     /// `insert()` — allocation happens outside the shard lock, lock hold time
     /// is just a pointer swap.
     pub(super) page_crcs: dashmap::DashMap<u32, Box<[u32]>>,
+
+    /// The baselines of the blocks a flush that stopped for an attach left SYNCING in the flushing file: the next flush uploads them from there.
+    /// Under `flush_lock`.
+    pub(super) kept_baselines: parking_lot::Mutex<Option<Baselines>>,
 
     /// Number of 4KB pages per block (block_size / 4096).
     pub(super) pages_per_block: usize,

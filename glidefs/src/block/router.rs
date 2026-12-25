@@ -3140,19 +3140,36 @@ impl ExportRouter {
         for (name, message) in local.load_failed {
             self.withhold_unreadable(&name, message);
         }
-        for config in local.configs {
-            let name = config.name.clone();
-            if self.boot_recover(config).await != glidefs_kernels::export_lifecycle::Fate::Serve {
-                continue;
-            }
-            let device = match self.keep_device(&name).await {
-                Ok(true) => self.restore_device(&name).await,
-                other => other.map(|_| ()),
-            };
-            if let Err(e) = device {
-                error!(export = %name, error = %e, "the export is open and has no block device");
-            }
+        // As a cold boot recovers them: nothing is served until this is done, so one slow store read does not wait for the next.
+        use futures::stream::{self, StreamExt};
+        stream::iter(local.configs)
+            .for_each_concurrent(16, |config| async move {
+                let name = config.name.clone();
+                if self.boot_recover(config.clone()).await != glidefs_kernels::export_lifecycle::Fate::Serve {
+                    return;
+                }
+                let device = match self.keep_device(&name).await {
+                    Ok(true) => self.restore_device(&name).await,
+                    other => other.map(|_| ()),
+                };
+                // Open: the retry pass has only the device left to give it.
+                if let Err(e) = device {
+                    self.withhold_reopen(config, false, format!("the export is open and has no block device: {e}"));
+                }
+            })
+            .await;
+    }
+
+    /// The withheld volumes a handoff would lose. A successor finds one as a restart does, by the device maps and the attach ids
+    /// ([`Self::take_up_unlisted`]). It does not find one that left neither (a static export that never opened here), nor one that is open and
+    /// lacks only its device (the snapshot lists it as served).
+    pub(crate) fn withheld_no_successor_finds(&self) -> Result<Vec<String>, RouterError> {
+        if self.withheld.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut found = self.mapped_names()?;
+        found.extend(self.attach_id_names()?);
+        Ok(self.withheld.iter().map(|w| w.key().clone()).filter(|n| !found.contains(n) || self.exports.contains_key(n)).collect())
     }
 
     async fn discover(&self, skip_served: bool) -> Result<LocalExports, RouterError> {
@@ -9060,6 +9077,45 @@ mod tests {
         assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
         router.drain_export("src").await.expect("the next flush publishes the block");
         assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
+    }
+
+    /// An attach stops an upload and copies nothing: the blocks stay claimed in the flushing file. The guest writes over one of them, a checkpoint
+    /// runs, and the next flush uploads what is left from that file and the rest from the active one. Another node reads all of it.
+    #[tokio::test]
+    async fn a_flush_an_attach_stopped_goes_on_from_the_flushing_file() {
+        const BLOCK: usize = 128 * 1024;
+        let (temp, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: 1, for_secs: None }).await;
+        let handler = router.get_handler("src").await.unwrap();
+        handler.write(BLOCK as u64, &[0xBB; BLOCK], false).await.unwrap();
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move { router.drain_export("src").await }
+        });
+        store.stalled.notified().await;
+        assert_eq!(router.enforce_attach_fence("src", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
+        let cache = Arc::clone(&router.exports.get("src").unwrap().cache);
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (0, 2), "a claimed block was copied back");
+
+        handler.write(BLOCK as u64 + 4096, &[0xCC; 4096], false).await.unwrap();
+        cache.checkpoint().await.unwrap();
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (1, 1));
+        let mut wrote = vec![0u8; 2 * BLOCK];
+        wrote[..4096].fill(0xAA);
+        wrote[BLOCK..].fill(0xBB);
+        wrote[BLOCK + 4096..BLOCK + 8192].fill(0xCC);
+        assert!(handler.read(0, 2 * BLOCK as u32).await.unwrap()[..] == wrote[..], "a read while the flush is stopped");
+
+        router.drain_export("src").await.expect("the next flush publishes every block");
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (0, 0));
+        assert!(!temp.path().join("src.flushing").exists(), "the flushing file goes once nothing needs it");
+        drop((handler, cache));
+        router.detach_export("src").await.unwrap();
+        let other = create_test_router_on(&elsewhere, store.clone()).await;
+        other.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        let read = other.get_handler("src").await.unwrap().read(0, 2 * BLOCK as u32).await.unwrap();
+        assert!(read[..] == wrote[..], "the store holds what the guest wrote");
     }
 
     /// A list, or a GET of one export, waits for a superblock the store never answers. It holds no export open: the detach is reported.
