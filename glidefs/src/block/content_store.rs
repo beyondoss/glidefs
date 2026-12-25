@@ -581,6 +581,17 @@ impl From<object_store::Error> for ContentStoreError {
     }
 }
 
+impl ContentStoreError {
+    /// The store was not reached (or the breaker says so without asking): the same request may succeed once it is back.
+    pub fn is_unreachable(&self) -> bool {
+        match self {
+            Self::CircuitOpen => true,
+            Self::ObjectStore(e) => is_connectivity_error(e),
+            _ => false,
+        }
+    }
+}
+
 /// Record the outcome of an S3 call to the circuit breaker.
 fn record_on<T>(breaker: &CircuitBreaker, result: &Result<T, object_store::Error>) {
     match result {

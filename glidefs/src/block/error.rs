@@ -39,6 +39,9 @@ pub enum CommandError {
     ReadOnly,
     /// Block evicted during flush — retry with backfill (ublk only)
     BlockEvicted,
+    /// The store did not supply the bytes the request needs: it is unreachable, or they did not come within the request's deadline. Nothing was
+    /// acknowledged and nothing is held, so the request may run again (`BlockHandler::ride_out`); a transport that sees it answers EIO.
+    Unfilled,
 }
 
 impl CommandError {
@@ -46,7 +49,7 @@ impl CommandError {
     pub fn to_nbd_errno(self) -> u32 {
         match self {
             CommandError::InvalidArgument => super::protocol::NBD_EINVAL,
-            CommandError::IoError | CommandError::BlockEvicted => {
+            CommandError::IoError | CommandError::BlockEvicted | CommandError::Unfilled => {
                 super::protocol::NBD_EIO
             }
             CommandError::NoSpace => super::protocol::NBD_ENOSPC,
@@ -59,7 +62,7 @@ impl CommandError {
     pub fn to_linux_errno(self) -> i32 {
         match self {
             CommandError::InvalidArgument => libc::EINVAL,
-            CommandError::IoError | CommandError::BlockEvicted => libc::EIO,
+            CommandError::IoError | CommandError::BlockEvicted | CommandError::Unfilled => libc::EIO,
             CommandError::NoSpace => libc::ENOSPC,
             CommandError::ReadOnly => libc::EROFS,
         }
@@ -70,6 +73,10 @@ impl From<CacheError> for CommandError {
     fn from(err: CacheError) -> Self {
         match &err {
             CacheError::BlockEvicted => CommandError::BlockEvicted,
+            CacheError::ContentStore(e) if e.is_unreachable() => {
+                tracing::debug!(error = %err, "the store did not supply a block");
+                CommandError::Unfilled
+            }
             CacheError::Io(io_err) if io_err.kind() == std::io::ErrorKind::StorageFull => {
                 tracing::error!(error = %err, "local SSD full (ENOSPC)");
                 CommandError::NoSpace

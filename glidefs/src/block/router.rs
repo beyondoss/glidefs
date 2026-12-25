@@ -896,7 +896,7 @@ async fn fs_used_bytes_until_closed(handler: Weak<BlockHandler>) -> Option<u64> 
 /// This is a best-effort operation - failures are logged but don't propagate.
 async fn read_fs_used_bytes(handler: &BlockHandler) -> Option<u64> {
     // Read superblock (at offset 1024, size 1024 bytes).
-    let data = match handler.read(EXT4_SUPERBLOCK_OFFSET, EXT4_SUPERBLOCK_SIZE).await {
+    let data = match handler.read_without_waiting(EXT4_SUPERBLOCK_OFFSET, EXT4_SUPERBLOCK_SIZE).await {
         Ok(d) => d,
         Err(e) => {
             trace!(error = ?e, "failed to read superblock for fs_used_bytes");
@@ -1505,7 +1505,9 @@ impl ExportRouter {
         let node_holder = read_node_holder(&config.cache_dir)?;
         let s3_circuit_breaker = Arc::new(CircuitBreaker::new(
             CircuitBreakerConfig::consecutive(5)
-                .reset_timeout(Duration::from_secs(30))
+                // Guest requests wait for the store to come back (`BlockHandler::ride_out`), so an open circuit asks again soon: at most
+                // three requests a second reach a store that is down.
+                .reset_timeout(Duration::from_secs(1))
                 .half_open_permits(3),
         ));
 
@@ -5957,6 +5959,22 @@ impl ExportRouter {
     /// queuing one-by-one behind the mutex.
     #[cfg(target_os = "linux")]
     async fn remove_device(&self, name: &str, transport: &str) -> Result<(), RouterError> {
+        // The kernel removes a device once its requests are answered: one that waits for the store would hold the removal up.
+        let end_waits = |end| {
+            if let Some(e) = self.exports.get(name) {
+                e.value().handler.end_store_waits(end);
+            }
+        };
+        end_waits(true);
+        let removed = self.remove_kernel_device(name, transport).await;
+        if removed.is_err() {
+            end_waits(false); // The export may stay, served.
+        }
+        removed
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn remove_kernel_device(&self, name: &str, transport: &str) -> Result<(), RouterError> {
         #[cfg(any(test, feature = "test-utils"))]
         if self.device_fault.load(Ordering::Relaxed) {
             return Err(RouterError::Io(std::io::Error::other("injected device fault")));
@@ -6988,6 +7006,7 @@ impl ExportRouter {
 
         #[cfg(target_os = "linux")]
         {
+            state.handler.end_store_waits(true);
             if let Err(e) = self.remove_device(name, transport).await {
                 // The export is already out of the map and cannot be put back: a device that stays is counted and logged at ERROR (a ublk
                 // device that failed to unregister is retried by its background teardown until DEL_DEV).
