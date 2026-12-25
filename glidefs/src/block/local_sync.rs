@@ -59,6 +59,9 @@ pub struct LocalSync {
     /// Test seam: the next sync of this file fails.
     #[cfg(any(test, feature = "test-utils"))]
     fail_next: Mutex<Option<SyncOf>>,
+    /// Test seam: the next sync says that it runs, then waits until it is told to go on.
+    #[cfg(test)]
+    hold_next: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test seam: writing the failed-sync mark fails.
     #[cfg(test)]
     fail_mark: AtomicBool,
@@ -81,6 +84,8 @@ impl LocalSync {
             in_flight: RwLock::new(()),
             #[cfg(any(test, feature = "test-utils"))]
             fail_next: Mutex::new(None),
+            #[cfg(test)]
+            hold_next: Mutex::new(None),
             #[cfg(test)]
             fail_mark: AtomicBool::new(false),
         }
@@ -226,6 +231,11 @@ impl LocalSync {
                     None => syscall(),
                 }
             };
+            #[cfg(test)]
+            if let Some((runs, go_on)) = self.hold_next.lock().take() {
+                runs.send(()).expect("the test waits for the sync");
+                assert!(go_on.recv().is_err(), "released by a drop");
+            }
             let outcome = syscall();
             let first = {
                 let mut latch = self.latch.lock();
@@ -262,6 +272,15 @@ impl LocalSync {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_next(&self, of: SyncOf) {
         *self.fail_next.lock() = Some(of);
+    }
+
+    /// Test seam: the next sync sends on the first channel once it runs, and goes on when the second one is dropped.
+    #[cfg(test)]
+    pub fn hold_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (runs, seen) = std::sync::mpsc::channel();
+        let (release, go_on) = std::sync::mpsc::channel();
+        *self.hold_next.lock() = Some((runs, go_on));
+        (seen, release)
     }
 }
 

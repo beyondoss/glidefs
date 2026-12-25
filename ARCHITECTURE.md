@@ -414,7 +414,7 @@ After flush:   {name}.cache          ← active
 
 **Rotation sequence** (inside `flush_dirty_inner`, under `flush_lock`):
 
-1. Acquire `data_file` **write lock** (blocks all pwrite/pread)
+1. Wait for a running sync of the data file, then acquire its **write lock** (blocks all pwrite/pread). A sync takes what the disk needs for the dirty bytes, tens of seconds after a burst on a slow one, so whoever syncs under the data file (`CacheInner::for_sync`) and whoever needs it alone (`drain`: this rotation, an eviction, a pre-image landing) take `sync_turn` first: the second waits there, not in the queue of the data-file lock, where every guest read and write would wait behind it. A pending directory fsync also runs before the lock
 2. `flushing_active.store(true)` — signals ublk to stop using io_uring registered fd
 3. `rename("{name}.cache", "{name}.flushing")` — crash recovery boundary
 4. Create new sparse `SyncFile` at `"{name}.cache"` (set_len to device_size)

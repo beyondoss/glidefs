@@ -432,12 +432,12 @@ impl BlockHandler {
             let ended = self.store_waits_ended.load(Ordering::Acquire) || self.closed.is_cancelled();
             if ended || zc_refused_next(waited_ms, self.store_wait_ms) == Next::GiveUp {
                 self.metrics.record_store_wait_failed();
-                tracing::error!(op, offset, waited_ms, ended, "the store did not supply the bytes of a guest request: failing it with EIO");
+                tracing::error!(op, offset, waited_ms, ended, "the bytes of a guest request did not arrive in time (from the store, or through the local disk): failing it with EIO");
                 return Err(CommandError::IoError);
             }
             if pauses == 0 {
                 self.metrics.record_store_wait();
-                tracing::warn!(op, offset, "the store is not answering: a guest request waits for it");
+                tracing::warn!(op, offset, "a guest request has no bytes to work with yet (the store has not answered, or the local disk is slow): it waits");
             }
             pauses += 1;
             let pause = (pauses * 50).min(STORE_WAIT_PAUSE_MS).min(self.store_wait_ms.saturating_sub(waited_ms));
@@ -451,7 +451,7 @@ impl BlockHandler {
             }
         }
         if pauses > 0 && result.is_ok() {
-            tracing::info!(op, offset, waited_ms = started.elapsed().as_millis() as u64, "the store is back: the guest request was served");
+            tracing::info!(op, offset, waited_ms = started.elapsed().as_millis() as u64, "the wait is over: the guest request was served");
         }
         result
     }
@@ -720,7 +720,7 @@ impl BlockHandler {
                 SlotWait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
                 SlotWait::TimedOut => {
                     self.metrics.record_clean_wait_timeout();
-                    tracing::error!(block = idx, waited_ms, "write: a sibling's claim still held the block CLEAN at the write's deadline; the write lets go");
+                    tracing::error!(block = idx, waited_ms, "write: another write of the same block was still running at this write's deadline (it waits for the store or for the local disk); this write lets go");
                     return Err(CommandError::Unfilled);
                 }
             }
