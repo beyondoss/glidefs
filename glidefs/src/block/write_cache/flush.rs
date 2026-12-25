@@ -1177,7 +1177,7 @@ impl WriteCache<Active> {
             meta_seq,
             rotation_seq,
             &wal,
-            &self.inner.data_file.read(),
+            &self.inner.for_sync(),
             &plan,
             &self.inner.local_sync,
         )?;
