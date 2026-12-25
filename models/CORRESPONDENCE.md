@@ -163,7 +163,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpMarker` | FLUSH: append the marker over every record whose data the syncs made durable (durability::flush_marker) | `glidefs/src/block/write_cache/flush.rs:371` |
 | `WpWalSync` | FLUSH: fsync the WAL (counted as begun before the fdatasync, as done after) | `glidefs/src/block/write_cache/flush.rs:372` |
 | `WpDirSync` | FLUSH: fsync the directory when a change of it is unsynced | `glidefs/src/block/write_cache/flush.rs:367` |
-| `WpOwedAck` | write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack) | `glidefs/ublk-core/src/zc.rs:1027` |
+| `WpOwedAck` | write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack) | `glidefs/ublk-core/src/zc.rs:1056` |
 | `WpHeldClaims` | flush cycle: the blocks a flush that stopped for an attach left claimed are uploaded from the flushing file, with no rotation (flushing_file::held_claims) | `glidefs/src/block/write_cache/flush.rs:1809` |
 | `WpAttachStops` | flush cycle: an attach stops the uploads; the claimed blocks stay SYNCING in the flushing file and their baselines are kept | `glidefs/src/block/write_cache/flush.rs:1962` |
 | `WpGetHead` | flush cycle: the head is read and any commit that may have landed unanswered is settled before a pack is named | `glidefs/src/block/write_cache/flush.rs:1788` |
