@@ -836,6 +836,8 @@ impl Node {
                 owed.settle_owed().await;
             }
         });
+        // For as long as the daemon runs, however it started: a grow's reopen withholds an export long after boot.
+        tokio::spawn(Arc::clone(&router).supervise_withheld());
         // A device for every export that serves.
         let devices = Arc::new(Devices::open(self.dir.join(DEVICE_MAP)));
         devices.sync(&router, || false).await;
@@ -1062,7 +1064,7 @@ fn socket(fd: OwnedFd) -> tokio::net::UnixDatagram {
     tokio::net::UnixDatagram::from_std(fd.into()).expect("a socket")
 }
 
-/// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch. An error is a daemon that cannot tell which
+/// `build_router_only` from line 214: recover this node's exports, prefetch. An error is a daemon that cannot tell which
 /// exports it serves: it does not come up serving none of them, and systemd starts it again.
 async fn recover(router: &Arc<ExportRouter>) -> Result<(), Box<dyn std::error::Error>> {
     // server.rs:222-247. No static exports: the control plane creates every volume.
@@ -1078,8 +1080,6 @@ async fn recover(router: &Arc<ExportRouter>) -> Result<(), Box<dyn std::error::E
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
-    // server.rs:289. For as long as the daemon runs: a grow's reopen withholds an export long after boot.
-    tokio::spawn(Arc::clone(router).supervise_withheld());
     router.prefetch_chunk_metas().await;
     Ok(())
 }
