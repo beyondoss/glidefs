@@ -27,7 +27,8 @@
 //! **Not modelled on day one** (the PR body repeats this): a handoff (the WAL lock, freeze, successor passive mode) waits for #367; fencing and
 //! degraded exports; the SSD-full refusal; V1 WALs and their rewrite; CLEAN blocks (a block is NOT_PRESENT, DIRTY or SYNCING); sub-block
 //! writes (every write is a whole block); more than one volume, or more than one head incarnation; the head protocol's slots, DynamoDB
-//! spills, SlotLost (its own model is `v51.rs`); the checkpoint timer (a checkpoint runs only as a flush cycle's step); stranded blocks (a
+//! spills, SlotLost (its own model is `v51.rs`); the checkpoint timer, but for a checkpoint between a flush that stopped for an attach and the next (otherwise a
+//! checkpoint runs only as a flush cycle's step); stranded blocks (a
 //! failed copy-back); a WAL truncate that is lost by the crash (its records would all be at or below the `.meta`'s sequence); recovery's WAL
 //! rewrite is atomic and its rename durable.
 use crate::store::{Body, Cond, Key, Op, Reply, Store};
@@ -36,7 +37,7 @@ use glidefs_kernels::durability::{
     FlushPlan, FlushStep, decode_io, flush_marker, flush_next, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
 };
 use glidefs_kernels::flush_kernel::{self, Event, Phase};
-use glidefs_kernels::flushing_file::{self, Presence, Recopy, Rotate, Unlink, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
+use glidefs_kernels::flushing_file::{self, Held, Presence, Recopy, Rotate, Unlink, held_claims, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
 use glidefs_kernels::manifest_cover;
 use glidefs_kernels::promote::{self, CopyV, ReadV};
 use glidefs_kernels::write_order::{self, ObEv};
@@ -364,6 +365,16 @@ struct Dmn {
     copied_at_sync: u8,
     ck_done: bool,
     pack_id: u8,
+    paused: Paused,
+}
+
+/// The claims of a flush that stopped for an attach, kept with their CRC baselines for the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Paused {
+    No,
+    Kept,
+    /// A checkpoint ran since.
+    Checkpointed,
 }
 
 /// Recovery (`WriteCache::open`), one step per effect.
@@ -409,6 +420,7 @@ pub struct S {
     timeouts: u8,
     fails: u8,
     cycles: u8,
+    attaches: u8,
     sess: u8,
 }
 
@@ -424,6 +436,9 @@ pub struct Wp {
     pub timeouts: u8,
     pub fails: u8,
     pub cycles: u8,
+    /// How many attaches stop a flush's uploads (`CutLock::attach_waits`). Each leaves the claimed blocks where they are, and one checkpoint may run
+    /// before the next flush takes them up.
+    pub attaches: u8,
     /// Check D3 (the liveness hook).
     pub liveness: bool,
     /// The directory fsync after retiring the flushing file may fail (finding F1: the next rotation used to go on and rewrite the marker; it now
@@ -451,11 +466,15 @@ pub enum A {
     StoreTimeout,
     OrphanLand(u8),
     OrphanDrop(u8),
+    /// An attach waits for the flush lock: the flush stops uploading.
+    Attach,
+    /// The checkpoint timer, between a stopped flush and the one that takes it up.
+    Checkpoint,
 }
 
 impl Wp {
     pub fn new(script: Vec<GOp>, transport: Transport) -> Wp {
-        Wp { script, transport, crashes: 0, timeouts: 0, fails: 0, cycles: 0, liveness: true, unlink_sync_fails: true }
+        Wp { script, transport, crashes: 0, timeouts: 0, fails: 0, cycles: 0, attaches: 0, liveness: true, unlink_sync_fails: true }
     }
     pub fn crashes(mut self, n: u8) -> Wp {
         self.crashes = n;
@@ -471,6 +490,10 @@ impl Wp {
     }
     pub fn cycles(mut self, n: u8) -> Wp {
         self.cycles = n;
+        self
+    }
+    pub fn attaches(mut self, n: u8) -> Wp {
+        self.attaches = n;
         self
     }
     pub fn unlink_sync_fails(mut self, on: bool) -> Wp {
@@ -522,6 +545,7 @@ impl S {
             timeouts: m.timeouts,
             fails: m.fails,
             cycles: m.cycles,
+            attaches: m.attaches,
             sess: 1,
         }
     }
@@ -582,6 +606,7 @@ impl Dmn {
             copied_at_sync: 0,
             ck_done: false,
             pack_id: 0,
+            paused: Paused::No,
         }
     }
 
@@ -666,6 +691,19 @@ impl Model for Wp {
                 n.disk = img;
                 n.sess += 1;
                 n.start_recovery();
+            }
+            A::Attach => {
+                // Site::WpAttachStops: nothing names the pack yet; the claimed blocks stay SYNCING in the flushing file.
+                n.attaches = n.attaches.checked_sub(1)?;
+                n.orphans.extend(n.req.take());
+                let d = n.dmn()?;
+                d.paused = Paused::Kept;
+                d.bg = Bg::Idle;
+            }
+            A::Checkpoint => {
+                let d = n.dmn()?;
+                d.paused = Paused::Checkpointed;
+                d.bg = Bg::CkSnap;
             }
             A::Rc => n.recover_step(self)?,
             a => n.run_step(self, a)?,
@@ -766,6 +804,12 @@ impl Wp {
                 out.push(A::Bg { fail: true });
             }
         };
+        if s.attaches > 0 && matches!(d.bg, Bg::PackPut | Bg::WaitPack) {
+            out.push(A::Attach);
+        }
+        if d.bg == Bg::Idle && d.paused == Paused::Kept {
+            out.push(A::Checkpoint);
+        }
         match d.bg {
             Bg::Idle => {
                 if s.cycles > 0 && s.req.is_none() {
@@ -1303,7 +1347,16 @@ impl S {
                 d.snap = 0;
             }
             Bg::Got => {
-                d.bg = if disk.vdir().flushing.is_some() { Bg::Retire } else { Bg::RotA };
+                // Site::WpHeldClaims: what a flush that stopped for an attach left claimed is uploaded from the flushing file, with no rotation.
+                let kept = std::mem::replace(&mut d.paused, Paused::No) != Paused::No;
+                d.bg = if held_claims(kept) == Held::Resume && d.syncing() > 0 {
+                    d.snap = (0..NB).filter(|&b| ph(d.ph[b]) == Phase::Syncing).fold(0, |s, b| s | 1 << b);
+                    Bg::PackPut
+                } else if disk.vdir().flushing.is_some() {
+                    Bg::Retire
+                } else {
+                    Bg::RotA
+                };
             }
             Bg::RotA => {
                 // Site::WpRotVerdict: under the write lock, the kernel's verdict over the flushing file and the directory epochs.
@@ -1481,7 +1534,8 @@ impl S {
                         r.covers = 0;
                     }
                 }
-                d.bg = Bg::Retire;
+                // The timer's checkpoint retires nothing.
+                d.bg = if d.paused == Paused::No { Bg::Retire } else { Bg::Idle };
             }
             Bg::Retire => {
                 // Site::WpRetire: the kernel's verdict on the flushing file.

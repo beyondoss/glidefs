@@ -9044,6 +9044,45 @@ mod tests {
         assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
     }
 
+    /// An attach stops an upload and copies nothing: the blocks stay claimed in the flushing file. The guest writes over one of them, a checkpoint
+    /// runs, and the next flush uploads what is left from that file and the rest from the active one. Another node reads all of it.
+    #[tokio::test]
+    async fn a_flush_an_attach_stopped_goes_on_from_the_flushing_file() {
+        const BLOCK: usize = 128 * 1024;
+        let (temp, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: 1, for_secs: None }).await;
+        let handler = router.get_handler("src").await.unwrap();
+        handler.write(BLOCK as u64, &[0xBB; BLOCK], false).await.unwrap();
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move { router.drain_export("src").await }
+        });
+        store.stalled.notified().await;
+        assert_eq!(router.enforce_attach_fence("src", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
+        let cache = Arc::clone(&router.exports.get("src").unwrap().cache);
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (0, 2), "a claimed block was copied back");
+
+        handler.write(BLOCK as u64 + 4096, &[0xCC; 4096], false).await.unwrap();
+        cache.checkpoint().await.unwrap();
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (1, 1));
+        let mut wrote = vec![0u8; 2 * BLOCK];
+        wrote[..4096].fill(0xAA);
+        wrote[BLOCK..].fill(0xBB);
+        wrote[BLOCK + 4096..BLOCK + 8192].fill(0xCC);
+        assert!(handler.read(0, 2 * BLOCK as u32).await.unwrap()[..] == wrote[..], "a read while the flush is stopped");
+
+        router.drain_export("src").await.expect("the next flush publishes every block");
+        assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (0, 0));
+        assert!(!temp.path().join("src.flushing").exists(), "the flushing file goes once nothing needs it");
+        drop((handler, cache));
+        router.detach_export("src").await.unwrap();
+        let other = create_test_router_on(&elsewhere, store.clone()).await;
+        other.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        let read = other.get_handler("src").await.unwrap().read(0, 2 * BLOCK as u32).await.unwrap();
+        assert!(read[..] == wrote[..], "the store holds what the guest wrote");
+    }
+
     /// A list, or a GET of one export, waits for a superblock the store never answers. It holds no export open: the detach is reported.
     #[tokio::test]
     async fn a_detach_does_not_wait_for_a_list_of_the_exports() {
