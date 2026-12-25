@@ -553,7 +553,7 @@ pub struct AggregateStats {
 pub struct SnapshotResponse {
     pub manifest_etag: Option<String>,
     pub sequence: u64,
-    /// Stable logical snapshot id (`"{volume}@{sequence}"`). Callers fork from
+    /// Stable logical snapshot id (`"{volume}@{inc}@{sequence}"`). Callers fork from
     /// this via `from: "snapshot:<id>"` — they never handle the raw sequence or
     /// pool. Recorded in the durable snapshot index (when `snapshot_persisted`).
     pub snapshot_id: String,
@@ -665,6 +665,13 @@ pub struct Intake {
     pub reopen: bool,
     /// The token of the request that opens (a create or an attach over the API): a head it finds at a newer one refuses it.
     pub token: Option<u128>,
+}
+
+/// The cut a fork of a live volume made of its source: what deletes it when the fork has ended.
+struct ForkCut {
+    store: Arc<ContentStore>,
+    inc: u128,
+    sequence: u64,
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
@@ -853,6 +860,14 @@ pub struct LocalExports {
 
 /// How often [`ExportRouter::supervise_withheld`] tries the withheld exports again.
 const WITHHELD_RETRY: Duration = Duration::from_secs(30);
+
+/// A head error as a request's: typed as every writer's is (`ContentStoreError`), so a purged or re-created head answers `superseded` on
+/// every route (`api/refusal.rs`).
+impl From<crate::head::Error> for RouterError {
+    fn from(e: crate::head::Error) -> Self {
+        RouterError::ContentStore(e.into())
+    }
+}
 
 /// The answer of a create whose head write left nothing at the name: the writer never held a head, so `Gone` may not be said to it.
 fn create_left_no_head(name: &str) -> RouterError {
@@ -1981,9 +1996,18 @@ impl ExportRouter {
         }
     }
 
+    /// `cache_loss::superseded`, over this node's holder identity, read only where the answer turns on it (`cache_loss::superseded_whoever`):
+    /// a damaged record of it refuses nothing else.
+    fn judge_superseded(&self, head: crate::head::KernelHead, inc: Option<u128>, local: glidefs_kernels::cache_loss::Local, held: u128) -> Result<bool, CacheError> {
+        match glidefs_kernels::cache_loss::superseded_whoever(head, inc, local, held) {
+            Some(superseded) => Ok(superseded),
+            None => Ok(glidefs_kernels::cache_loss::superseded(head, inc, local, self.node_holder()?, held)),
+        }
+    }
+
     /// Whether a handoff successor's cache of `name` was superseded before the handoff (`cache_loss::superseded`) over the head `head`.
     pub(crate) fn successor_superseded(&self, cache: &WriteCache<Active>, head: crate::head::KernelHead) -> Result<bool, RouterError> {
-        Ok(glidefs_kernels::cache_loss::superseded(head, None, cache.local_attach_id()?, self.node_holder()?, cache.held_composite()))
+        Ok(self.judge_superseded(head, None, cache.local_attach_id()?, cache.held_composite())?)
     }
 
     /// Unpublished blocks dropped with superseded exports (`glidefs_superseded_dropped_blocks_total`).
@@ -1991,13 +2015,15 @@ impl ExportRouter {
         self.superseded_dropped_blocks.load(Ordering::Relaxed)
     }
 
-    /// `cache_loss::superseded` for the resident (or stranded) cache of `name`, over the head as it is now in `content_store`'s pool. No head is
-    /// `false` here: a purged volume is not another writer's, and its release keeps refusing what it owes (the purge DELETE drops it).
+    /// Whether what the resident (or stranded) cache of `name` owes can never be published, over the head as it is now in `content_store`'s pool:
+    /// a purge has the volume (`cache_loss::purged`) or a newer writer does (`cache_loss::superseded`).
     async fn superseded_now(&self, name: &str, cache: &WriteCache<Active>, content_store: &ContentStore, inc: Option<u128>) -> Result<bool, RouterError> {
         let head = content_store.heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
         let Some(head) = head else { return Ok(false) };
-        let local = cache.local_attach_id()?;
-        Ok(glidefs_kernels::cache_loss::superseded(*head.head(), inc, local, self.node_holder()?, cache.held_composite()))
+        if glidefs_kernels::cache_loss::purged(head.head().life) {
+            return Ok(true);
+        }
+        Ok(self.judge_superseded(*head.head(), inc, cache.local_attach_id()?, cache.held_composite())?)
     }
 
     /// The resident export of `name` is an older incarnation than the caller's record (`pool`, `inc`), and that record is the head's: the
@@ -2054,21 +2080,24 @@ impl ExportRouter {
     }
 
     /// Open the cache a node may have kept of `name`, judged against the head that was read (`stored`). Returns whether it was superseded.
-    async fn open_kept(&self, name: &str, config: &WriteCacheConfig, stored: Option<&crate::head::Read>, passive: bool) -> Result<(bool, WriteCache<Active>), RouterError> {
+    async fn open_kept(&self, name: &str, config: &WriteCacheConfig, stored: Option<&crate::head::Read>, passive: bool, restart: bool) -> Result<(bool, WriteCache<Active>), RouterError> {
         // A directory kept across another node's attach is not this volume's any more (`cache_loss::superseded`): it is removed before anything
         // replays it, and the open goes on as on a node that never had it. Only a head that was read can say so. A handoff successor removes
         // nothing (its predecessor holds the files): it opens fenced.
+        // The token the directory holds, read before a superseded directory goes.
+        let mut held = 0;
         let superseded = match stored {
             Some(read) => {
                 let (g, l) = WriteCache::<crate::block::state::Initializing>::read_held_token(config)?;
                 let tok = crate::block::fence::compose_token(g, l);
+                held = tok;
                 // The incarnation the directory records, when it records one (a damaged record is the head's to judge).
                 let inc = match self.local_record(name) {
                     Ok(r) => r.and_then(|r| r.inc),
                     Err(CacheError::LocalDamaged { .. }) => None,
                     Err(e) => return Err(e.into()),
                 };
-                glidefs_kernels::cache_loss::superseded(*read.head(), inc, config.read_attach_id()?, self.node_holder()?, tok)
+                self.judge_superseded(*read.head(), inc, config.read_attach_id()?, tok)?
             }
             None => false,
         };
@@ -2097,7 +2126,23 @@ impl ExportRouter {
         if let Some(read) = stored
             && !(superseded && passive)
         {
-            WriteCache::attach_go_on(name, config, read.head())?;
+            // A restart brings no token: over a mark that is not its own, a volume another writer holds is that writer's (`cache_loss::replaced`).
+            let local = config.read_attach_id()?;
+            let head = read.head();
+            if restart
+                && glidefs_kernels::cache_loss::attach_verdict(head.mark, local) == glidefs_kernels::cache_loss::Verdict::CacheLost
+                && glidefs_kernels::cache_loss::replaced(head.holder, self.node_holder().unwrap_or(None), head.tok, held)
+            {
+                return Err(CacheError::Fenced {
+                    held: (held >> 64) as u64,
+                    held_lease: held as u64,
+                    superseded_by: (head.tok >> 64) as u64,
+                    superseded_by_lease: head.tok as u64,
+                    newer_owner: true,
+                }
+                .into());
+            }
+            WriteCache::attach_go_on(name, config, head)?;
         }
         let cache = WriteCache::open(config.clone())?;
         info!("Recovering write cache for export '{}'...", name);
@@ -2114,26 +2159,30 @@ impl ExportRouter {
     fn drop_damaged(&self, name: &str, e: RouterError, stored: Option<&crate::head::Read>, config: &WriteCacheConfig, passive: bool, brought: bool, dropped: bool) -> Result<(), RouterError> {
         let RouterError::Cache(CacheError::LocalDamaged { path, .. }) = &e else { return Err(e) };
         let ours = path.file_name().and_then(|f| f.to_str()).and_then(|f| glidefs_kernels::local_files::own_file(name, f)).is_some();
-        let Some(read) = stored else { return Err(e) };
         if !ours || dropped {
             return Err(e);
         }
-        let head = read.head();
+        // With no head, only a volume this node never served (`cache_loss::may_make_head`) is known to have nothing here the store lacks.
+        let (mark, mark_since, head_tok) = match stored {
+            Some(read) => (read.head().mark, read.head().mark_since, read.head().tok),
+            None if glidefs_kernels::cache_loss::may_make_head(self.local_pool(name)?.is_some(), !brought, false, None) => (0, 0, 0),
+            None => return Err(e),
+        };
         let reads = match crate::block::local_record::read(&config.token_path(), Some(16), "the held token") {
             Ok(token) => token.is_some(),
             Err(CacheError::LocalDamaged { .. }) => false,
             Err(e) => return Err(e.into()),
         };
-        match glidefs_kernels::local_record::damaged_open(head.mark, passive, reads, brought, head.tok) {
+        match glidefs_kernels::local_record::damaged_open(mark, passive, reads, brought, head_tok) {
             glidefs_kernels::local_record::Damaged::Discard { keep_grant } => {
                 error!(export = %name, error = %e, "a damaged directory of a volume with no writer mark is dropped: the store has every write");
                 let kept = keep_grant.then(|| config.token_path());
                 self.remove_local_data(name, kept.as_deref())?.finish()?;
                 Ok(())
             }
-            glidefs_kernels::local_record::Damaged::Lost if head.mark == 0 => Err(e),
+            glidefs_kernels::local_record::Damaged::Lost if mark == 0 => Err(e),
             glidefs_kernels::local_record::Damaged::Lost => {
-                let lost = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
+                let lost = CacheError::CacheLost { attach_id: mark, since_version: mark_since };
                 crate::failloud::record(crate::failloud::Leak::CacheLost, name, &e);
                 Err(lost.into())
             }
@@ -2789,6 +2838,7 @@ impl ExportRouter {
         let (rec, message) = match opened {
             Ok(()) => (Recovery::Recovered, String::new()),
             Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, e.to_string()),
+            Err(e @ RouterError::Cache(CacheError::Fenced { newer_owner: true, .. })) => (Recovery::Superseded, e.to_string()),
             Err(e) => (Recovery::Failed, e.to_string()),
         };
         // `saved` is true: the definition is the head's, written by the create that made it (T4.1).
@@ -3426,14 +3476,21 @@ impl ExportRouter {
         if !snap.snapshot_persisted {
             return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
         }
-        Ok(Some((self.export_inc(source)?, snap.sequence)))
+        // Both from the id the cut gave: the name may be another volume's by now.
+        let (_, inc, sequence) = crate::block::registry::parse_snapshot_id(&snap.snapshot_id)
+            .ok_or_else(|| RouterError::Manifest(format!("fork of '{source}': '{}' is not a snapshot's id", snap.snapshot_id)))?;
+        Ok(Some((inc, sequence)))
     }
 
     /// The cut a fork of a live volume made is the fork's own intermediate: deleted once the fork has ended, whether it was made or not (the child
     /// holds the packs it names; a failed fork leaves nothing). A delete that fails leaves the snapshot listed (visible, deletable by the caller)
     /// and counts `glidefs_fork_cuts_leaked`: never silent.
-    async fn drop_fork_cut(&self, source: &str, sequence: u64) {
-        if let Err(e) = self.delete_export_snapshot(source, sequence).await {
+    ///
+    /// It is deleted by what the cut returned, not through the export: a resize or a release of the source meanwhile closes the export, and the cut
+    /// would stay for ever.
+    async fn drop_fork_cut(&self, source: &str, cut: ForkCut) {
+        let ForkCut { store, inc, sequence } = cut;
+        if let Err(e) = self.delete_snapshot_of(&store, source, inc, sequence).await {
             self.fork_cuts_leaked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             error!(source = %source, sequence, error = %e, "the cut of a fork of a live volume could not be deleted; it stays listed as a snapshot of the source");
         }
@@ -3540,19 +3597,19 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        let (mut cut, mut wrote) = (None, None);
+        let (mut cut, mut wrote): (Option<ForkCut>, _) = (None, None);
         let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, intake, stamp, defer_live, who, &mut cut, &mut wrote).await;
         if let (Some(a), Some(wrote)) = (attempt, wrote) {
             let _ = a.wrote.set(wrote);
         }
         // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
-        if let (Some(sequence), Some(source)) = (cut, manifest_name) {
-            self.drop_fork_cut(source, sequence).await;
+        if let (Some(cut), Some(source)) = (cut, manifest_name) {
+            self.drop_fork_cut(source, cut).await;
         }
         made
     }
 
-    /// `create_export_once`'s body. `cut` is set to the sequence of the cut a fork of a live volume made of its source, as soon as it exists;
+    /// `create_export_once`'s body. `cut` is set to the cut a fork of a live volume made of its source, as soon as it exists;
     /// `wrote` as soon as this call's own create-only head write lands.
     async fn create_export_cutting(
         &self,
@@ -3564,7 +3621,7 @@ impl ExportRouter {
         stamp: Option<(u64, u64, u128)>,
         defer_live: Option<&AttachHold>,
         who: Option<crate::head::Holder>,
-        cut: &mut Option<u64>,
+        cut: &mut Option<ForkCut>,
         wrote: &mut Option<crate::head::Wrote>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
@@ -3693,7 +3750,7 @@ impl ExportRouter {
         let snapshot_sequence = match manifest_name {
             Some(source) if snapshot_sequence.is_none() && source != name.as_str() && !source.starts_with("bases/") => {
                 let made = self.cut_for_fork(&content_store, source).await?;
-                *cut = made.map(|(_, sequence)| sequence);
+                *cut = made.map(|(inc, sequence)| ForkCut { store: Arc::clone(&content_store), inc, sequence });
                 made
             }
             _ => snapshot_sequence,
@@ -4054,7 +4111,7 @@ impl ExportRouter {
             // Once: a damaged directory the store has every write of is dropped, and the open goes on as on a node that never had the volume.
             let mut dropped = false;
             let (superseded, cache) = loop {
-                match self.open_kept(&name, &cache_config, stored.as_ref(), passive).await {
+                match self.open_kept(&name, &cache_config, stored.as_ref(), passive, who.is_none()).await {
                     Ok(opened) => break opened,
                     Err(e) => {
                         // A `PUT` carries its own token (`who`); a restart writes under the one the directory holds or not at all.
@@ -4438,10 +4495,10 @@ impl ExportRouter {
         pool: &str,
         tag: Option<&str>,
         owner: Option<&str>,
+        inc: u128,
         sequence: u64,
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, sequence);
         let parent = self.recorded_source(name, pool).await?;
         let entry = SnapshotEntry {
@@ -4538,7 +4595,8 @@ impl ExportRouter {
 
         // Clone Arc'd components from the per-shard guard, then drop the
         // guard so we don't hold it across .await on the snapshot below.
-        let (cache, content_store, pack_index_cache, volume_manifest, pool) = {
+        // `inc` is read here and not after the cut: by then the export may be closed (a resize), or the name another volume's.
+        let (cache, content_store, pack_index_cache, volume_manifest, pool, inc) = {
             let entry = self
                 .exports
                 .get(name)
@@ -4552,6 +4610,7 @@ impl ExportRouter {
                 Arc::clone(&s.pack_index_cache),
                 Arc::clone(&s.volume_manifest),
                 pool,
+                s.inc,
             )
         };
 
@@ -4563,7 +4622,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), inc, sequence).await;
         }
 
         if let Some(tag) = tag.filter(|t| *t != name) {
@@ -4591,7 +4650,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, inc, result.sequence).await;
         }
 
         info!(
@@ -4599,7 +4658,6 @@ impl ExportRouter {
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
 
-        let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, result.sequence);
         // The cut wrote the snapshot's index entry itself (`cut_plan::Next::PutIx`, after its recheck): a snapshot that was reported persisted is
         // indexed, and one that was not is neither.
@@ -4665,7 +4723,7 @@ impl ExportRouter {
                         crate::head::count_tag_fenced();
                         return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
                     }
-                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -5512,7 +5570,11 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
-        let inc = self.export_inc(name)?;
+        self.delete_snapshot_of(&cs, name, self.export_inc(name)?, sequence).await
+    }
+
+    /// [`Self::delete_export_snapshot`] of the snapshot `(name, inc, sequence)` of `cs`, whether or not the volume is served here.
+    async fn delete_snapshot_of(&self, cs: &ContentStore, name: &str, inc: u128, sequence: u64) -> Result<(), RouterError> {
         // The order and what a failure does are `snapshot_delete::step`'s; this loop performs the request it names and feeds the reply back.
         use glidefs_kernels::snapshot_delete::{Next, Obs, start_go, step_go};
         let mut failure: Option<RouterError> = None;
@@ -5526,7 +5588,7 @@ impl ExportRouter {
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its entry delete"))),
                 },
                 Next::DeleteMarkers => match go.take() {
-                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, go).await,
+                    Some(go) => Self::delete_snapshot_markers(cs, name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its marker delete"))),
                 },
                 Next::Done => return Ok(()),
@@ -7604,12 +7666,14 @@ impl ExportRouter {
         }
         // The two WAL lockfiles are removed last, under the purge lock (`WalPurge::finish`), not here. The `.boot` record goes after every
         // other file, and only when they are all gone: it is what tells an open of the leftovers that a sync failed (as in
-        // `discard_unsynced_state`).
-        let boot_record = format!("{name}.boot");
+        // `discard_unsynced_state`). The `.pool` record goes just before it, by the same rule: without one the directory is a volume's that was
+        // never served here (`drop_damaged`), which leftovers of a removal cut short are not.
+        let (pool_record, boot_record) = (format!("{name}.pool"), format!("{name}.boot"));
+        let records = |file: &str| u8::from(file == pool_record) + 2 * u8::from(file == boot_record);
         let mut owned: Vec<_> = candidates.iter().filter_map(|f| glidefs_kernels::local_files::own_file(name, f)).filter(|own| !own.is_wal_lock()).collect();
-        owned.sort_by_key(|own| own.file_name() == boot_record);
+        owned.sort_by_key(|own| records(own.file_name()));
         for own in owned.into_iter().filter(|own| keep.and_then(|k| k.file_name()) != Some(own.file_name().as_ref())) {
-            if own.file_name() == boot_record && failed > 0 {
+            if records(own.file_name()) > 0 && failed > 0 {
                 break;
             }
             if let Err(e) = remove_file_if_exists(&self.cache_dir, &own) {
@@ -10831,6 +10895,7 @@ mod tests {
         let err = router.purge_export("stuck-file", 0, 0).await.expect_err("a file that stays fails the purge");
         assert!(err.to_string().contains("stuck-file.token.tmp"), "the error names the file: {err}");
         assert!(temp_dir.path().join("stuck-file.boot").exists(), "the boot record goes only after every other file: it remembers a failed sync");
+        assert!(temp_dir.path().join("stuck-file.pool").exists(), "so does the pool record: without it the leftovers are a volume's never served here");
         assert_eq!(router.owed_cleanups(), 1, "the head accepted the purge: what is left is owed");
 
         // The counted path (a failed-create unwind or a handoff forget) cannot return it: it counts.
@@ -14409,6 +14474,32 @@ mod tests {
         // The source's tomb says the cut is gone; its object stays for the collector, which is the only deleter.
         let keys = store.keys().await;
         assert!(keys.iter().any(|k| k.contains("/s/") && k.ends_with(".tomb")), "the cut is tombed: {keys:?}");
+    }
+
+    /// The cut goes with the fork even when the source was closed meanwhile (a resize closes and opens it, sim seed 980285): deleted through the
+    /// export, it was "not found" and stayed a snapshot of the source for ever.
+    #[tokio::test]
+    async fn a_forks_cut_is_deleted_though_its_source_was_closed() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let cs = Arc::clone(&router.exports.get("src").unwrap().value().content_store);
+        let (inc, sequence) = router.cut_for_fork(&cs, "src").await.unwrap().expect("a live source is cut");
+        router.detach_export("src").await.unwrap();
+        router.drop_fork_cut("src", ForkCut { store: cs, inc, sequence }).await;
+        assert_eq!(router.fork_cuts_leaked(), 0);
+        let left: Vec<String> = store.keys().await.difference(&before).filter(|k| k.ends_with(".tomb") || k.contains("/ix/")).cloned().collect();
+        assert!(matches!(&left[..], [tomb] if tomb.ends_with(".tomb")), "the cut is tombed and no longer listed: {left:?}");
+    }
+
+    /// A tag on a node that still serves a volume purged elsewhere is told the volume is gone, not a failure to retry for ever (sim seed 970229).
+    #[tokio::test]
+    async fn a_tag_of_a_volume_purged_elsewhere_says_it_is_gone() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let head = before.iter().find(|k| k.contains("/h/") && k.ends_with("/src")).expect("the source's head");
+        store.inner.delete(&Path::from(head.as_str())).await.unwrap();
+        let refused = router.tag_export("src", "rel").await;
+        assert!(matches!(refused, Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_)))), "{refused:?}");
     }
 
     /// A fork into a new name is a snapshot or a base: a name with no head is a tag (a pointer) or nothing, and is no source (CT 3.5).

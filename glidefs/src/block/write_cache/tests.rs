@@ -109,6 +109,48 @@ async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() 
     );
 }
 
+/// A guest's FLUSH of gigabytes takes the disk tens of seconds. A rotation that wants the data file meanwhile waits for it, and the guest's reads
+/// and writes do not wait behind the rotation.
+#[tokio::test]
+async fn a_long_sync_with_a_rotation_waiting_holds_no_guest_request() {
+    use std::time::Duration;
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = Arc::new(cache.finish_recovery().await.unwrap());
+    cache.write(0, b"before the sync").unwrap();
+    let (runs, release) = cache.inner.local_sync.hold_next();
+    let flush = std::thread::spawn({
+        let cache = Arc::clone(&cache);
+        move || cache.flush()
+    });
+    runs.recv_timeout(Duration::from_secs(10)).expect("the FLUSH syncs");
+    let rotation = std::thread::spawn({
+        let cache = Arc::clone(&cache);
+        move || cache.rotate_data_file()
+    });
+    // Long enough for the rotation to be waiting.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!rotation.is_finished(), "a rotation waits for the sync");
+    let (served, guest) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let cache = Arc::clone(&cache);
+        move || {
+            cache.write(4096, b"beside the sync").unwrap();
+            let _ = served.send(cache.read_local_only(4096, 15).unwrap());
+        }
+    });
+    let read = guest.recv_timeout(Duration::from_secs(5));
+    drop(release);
+    assert_eq!(&read.expect("a guest write and read are served while the sync runs")[..], b"beside the sync");
+    flush.join().unwrap().unwrap();
+    rotation.join().unwrap().unwrap();
+    let rotated = cache.inner.flushing_file.lock().clone().expect("the rotation set the file aside");
+    let mut both = [0u8; 4096 + 15];
+    rotated.read_exact_at(&mut both, 0).unwrap();
+    assert_eq!(&both[..15], b"before the sync");
+    assert_eq!(&both[4096..], b"beside the sync", "the write went in before the rotation");
+}
+
 /// Red under `mut_flush_marker_before_directory`: a rotation's directory fsync failed, so the new active file's name may be lost. A FLUSH that
 /// cannot sync the directory either writes no marker: a crash would keep it, recovery would trust the records of writes to a file that is gone,
 /// and serve its zeros in place of what an earlier FLUSH saved.

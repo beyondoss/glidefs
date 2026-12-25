@@ -825,6 +825,11 @@ mut_behind_files_replayed = ["glidefs-kernels/mut_behind_files_replayed"]
 mut_renewed_dir_stays_behind = ["glidefs-kernels/mut_renewed_dir_stays_behind"]
 mut_ahead_publishes_past_skips = ["glidefs-kernels/mut_ahead_publishes_past_skips"]
 mut_attach_keeps_superseded_cache = ["glidefs-kernels/mut_attach_keeps_superseded_cache"]
+# `mut_replaced_says_cache_lost`: `cache_loss::replaced` is never true. `mut_purged_head_still_owes`: `cache_loss::purged` is never true.
+mut_replaced_says_cache_lost = ["glidefs-kernels/mut_replaced_says_cache_lost"]
+mut_purged_head_still_owes = ["glidefs-kernels/mut_purged_head_still_owes"]
+# `mut_holder_always_read`: `cache_loss::superseded_whoever` never answers, so a damaged `.node-holder` refuses an open it cannot change.
+mut_holder_always_read = ["glidefs-kernels/mut_holder_always_read"]
 mut_rollback_leaves_cache = ["glidefs-kernels/mut_rollback_leaves_cache"]
 mut_absent_head_makes_blank = ["glidefs-kernels/mut_absent_head_makes_blank"]
 mut_create_ignores_what_is_owed = ["glidefs-kernels/mut_create_ignores_what_is_owed"]

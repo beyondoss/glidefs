@@ -452,12 +452,33 @@ pub(crate) struct ClaimToken(u64);
 
 /// Proof that the data-file write lock is held, so every writer is outside the rotation gate. Made only by [`CacheInner::drain`]; an eviction
 /// ([`CacheInner::evict_synced`]) takes one, so an eviction cannot run under a writer.
-pub(super) struct Drained<'a>(parking_lot::RwLockWriteGuard<'a, SyncFile>);
+pub(super) struct Drained<'a> {
+    df: parking_lot::RwLockWriteGuard<'a, SyncFile>,
+    _turn: parking_lot::RwLockWriteGuard<'a, ()>,
+}
 
 impl Drained<'_> {
     /// The active data file, held exclusively.
     pub(super) fn file(&self) -> &SyncFile {
-        &self.0
+        &self.df
+    }
+
+    /// Put `new` in the active file's place (a rotation) and return the old one.
+    pub(super) fn swap(&mut self, new: SyncFile) -> SyncFile {
+        std::mem::replace(&mut *self.df, new)
+    }
+}
+
+/// The active data file, held shared for a sync ([`CacheInner::for_sync`]).
+pub(super) struct ForSync<'a> {
+    df: parking_lot::RwLockReadGuard<'a, SyncFile>,
+    _turn: parking_lot::RwLockReadGuard<'a, ()>,
+}
+
+impl std::ops::Deref for ForSync<'_> {
+    type Target = SyncFile;
+    fn deref(&self) -> &SyncFile {
+        &self.df
     }
 }
 
@@ -680,6 +701,11 @@ pub(crate) struct CacheInner {
     /// state-machine commit would land the data in the now-flushing file
     /// while the state map says DIRTY-in-active — silent corruption.
     pub(super) data_file: Arc<parking_lot::RwLock<SyncFile>>,
+
+    /// Taken before `data_file` by whoever holds it for a sync (shared, [`Self::for_sync`]) and by whoever needs it alone ([`Self::drain`]). A
+    /// sync takes as long as the disk needs for what is dirty, seconds to tens of seconds on a slow one, and a taker of the `data_file` write
+    /// lock that waits stops every reader behind it: here it waits for the sync while guest reads and writes go on.
+    pub(super) sync_turn: parking_lot::RwLock<()>,
 
     /// Flushing file: the previous active file being uploaded to S3.
     /// Only set during an active flush. Immutable once set
@@ -1670,9 +1696,18 @@ impl CacheInner {
     }
 
     /// Take the data-file write lock: it is granted only once every writer has left the rotation gate (AX-rwlock), and the [`Drained`] it
-    /// returns is what an eviction needs.
+    /// returns is what an eviction needs. The one place that takes it. A running sync is waited for first, with no guest request behind
+    /// (`sync_turn`); what then holds the lock is requests in flight.
     pub(super) fn drain(&self) -> Drained<'_> {
-        Drained(self.data_file.write())
+        let turn = self.sync_turn.write();
+        Drained { df: self.data_file.write(), _turn: turn }
+    }
+
+    /// The active data file for a sync: no rotation runs until it drops. Every sync that holds the data file takes it here, never by
+    /// `data_file.read()` (see `sync_turn`). Not under a `data_file` guard.
+    pub(super) fn for_sync(&self) -> ForSync<'_> {
+        let turn = self.sync_turn.read();
+        ForSync { df: self.data_file.read(), _turn: turn }
     }
 
     /// Evict a flushed block: SYNCING→NOT_PRESENT, only when `covered` (the manifest in the store names the content the flush uploaded;
@@ -1695,7 +1730,7 @@ impl CacheInner {
     /// `fsync` the active file, then record the copies it covers (`copied_epoch` read before the sync: a copy landing during it is not claimed).
     pub(super) fn sync_data(&self) -> std::io::Result<()> {
         let copied = self.copied_epoch.load(Ordering::Acquire);
-        self.data_file.read().sync_all(&self.local_sync, SyncOf::Data)?;
+        self.for_sync().sync_all(&self.local_sync, SyncOf::Data)?;
         self.synced_epoch.fetch_max(copied, Ordering::AcqRel);
         Ok(())
     }
@@ -2059,7 +2094,7 @@ impl CacheInner {
         self.sync_gate(FlushStep::MetadataAfterEntries);
         match held {
             Some(df) => self.sync_data_for_snapshot(df),
-            None => self.sync_data_for_snapshot(&self.data_file.read()),
+            None => self.sync_data_for_snapshot(&self.for_sync()),
         }
         .map_err(CacheError::Io)?;
         write_hashed!(&entry_count.to_le_bytes());
