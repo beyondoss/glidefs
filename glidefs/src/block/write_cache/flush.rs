@@ -1845,7 +1845,7 @@ impl WriteCache<Active> {
                         }
                     }
                     let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
-                    let stranded = self.requeue_claimed(&claimed);
+                    let stranded = self.requeue_claimed(&claimed).await;
                     if !stranded.is_empty() {
                         return Err(CacheError::FlushStranded { blocks: stranded.len() });
                     }
@@ -1912,7 +1912,7 @@ impl WriteCache<Active> {
                 }
                 _ => snapshot.clone(),
             };
-            let stranded = self.requeue_claimed(&give_back);
+            let stranded = self.requeue_claimed(&give_back).await;
             if !stranded.is_empty() {
                 // Both the upload failed and the SSD copy of these blocks failed: their data exists only in the flushing file. They stay
                 // SYNCING and the flushing file stays, owned by the cache (`flush_kernel::Event::Stranded`: a stranded block never leaves
@@ -1936,81 +1936,20 @@ impl WriteCache<Active> {
         result.map(|stats| (stats, seq_cutpoint))
     }
 
-    /// Give back the blocks a flush claimed and could not store: copy each still-SYNCING block's data from the flushing file to the active
-    /// file and hand it back DIRTY and logged ([`CacheInner::hand_back`](super::inner::CacheInner::hand_back)), under the data-file write
-    /// lock, so no write interleaves. Returns the blocks whose copy failed: still SYNCING, their data only in the flushing file.
-    ///
-    /// Lock ordering: data_file.write() THEN flushing_file.lock() (as `sync_read_local_block`).
-    fn requeue_claimed(&self, snapshot: &[usize]) -> Vec<usize> {
+    /// Give back the blocks a flush claimed and could not store: every still-SYNCING one goes back to the active file as DIRTY, on a blocking
+    /// thread and beside guest I/O ([`CacheInner::give_back`](super::inner::CacheInner::give_back)). Returns the blocks whose copy failed: still
+    /// SYNCING, their data only in the flushing file. The copies are not synced here: the flushing file stays until they are
+    /// (`flushing_file::unlink_verdict`, `retire_flushing_file`).
+    async fn requeue_claimed(&self, snapshot: &[usize]) -> Vec<usize> {
+        // A flush can be aborted at any await: the thread then stops at the block it is on.
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _stop_with_the_flush = stop.clone().drop_guard();
+        let (inner, blocks) = (Arc::clone(&self.inner), snapshot.to_vec());
+        if let Err(e) = crate::task::spawn_blocking_named("give-back", move || inner.give_back(&blocks, &stop)).await {
+            error!(error = %e, "giving back the blocks of a failed flush did not finish: the rest stay SYNCING in the flushing file");
+        }
         use crate::block::block_map::SparseBlockState;
-        use std::os::unix::fs::FileExt;
-        let block_size = self.inner.config.block_size;
-        let drained = self.inner.drain();
-        let df = drained.file();
-        let mut recovered = std::collections::HashSet::with_capacity(snapshot.len());
-        let mut stranded = Vec::new();
-        let mut copied_now: Vec<usize> = Vec::new();
-        let ff = self.inner.flushing_file.lock();
-        for &idx in snapshot {
-            if self.inner.state_map.get(idx) != SparseBlockState::SYNCING {
-                // Already re-dirtied by a concurrent write: its data is in the active file.
-                recovered.insert(idx);
-                continue;
-            }
-            let offset = idx as u64 * block_size as u64;
-            let valid_bytes = std::cmp::min(block_size as u64, self.inner.config.device_size.saturating_sub(offset)) as usize;
-            if valid_bytes == 0 {
-                recovered.insert(idx);
-                continue;
-            }
-            #[cfg(test)]
-            if self.inner.copy_fault.lock().contains(&idx) {
-                stranded.push(idx);
-                continue;
-            }
-            let copied = match ff.as_ref() {
-                Some(ff) => {
-                    let mut buf = vec![0u8; valid_bytes];
-                    match ff.read_exact_at(&mut buf, offset).and_then(|()| df.write_all_at(&buf, offset)) {
-                        Ok(()) => {
-                            self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
-                            true
-                        }
-                        Err(e) => {
-                            warn!(block = idx, error = %e, "copy from the flushing file to the active file failed");
-                            false
-                        }
-                    }
-                }
-                None => false,
-            };
-            if copied {
-                recovered.insert(idx);
-                copied_now.push(idx);
-            } else {
-                stranded.push(idx);
-            }
-        }
-        // The copies are in the page cache. Sync them now, under the write lock (no copy lands meanwhile): a block re-dirtied here must be
-        // durable in the active file before a checkpoint can list it DIRTY, because recovery keeps the active file's bytes for a block the
-        // `.meta` lists DIRTY after a rotation (`flushing_file::recopy_verdict`). A failed sync leaves the copied blocks SYNCING (stranded).
-        if !copied_now.is_empty() {
-            let c = self.inner.copied_epoch.load(Ordering::Acquire);
-            match df.sync_all(&self.inner.local_sync, SyncOf::Data) {
-                Ok(()) => {
-                    self.inner.synced_epoch.fetch_max(c, Ordering::AcqRel);
-                }
-                Err(e) => {
-                    warn!(error = %e, "sync after copying blocks back from the flushing file failed; they stay SYNCING");
-                    for idx in copied_now {
-                        recovered.remove(&idx);
-                        stranded.push(idx);
-                    }
-                }
-            }
-        }
-        self.inner.hand_back(&drained, recovered);
-        stranded
+        snapshot.iter().copied().filter(|&idx| self.inner.state_map.get(idx) == SparseBlockState::SYNCING).collect()
     }
 
     /// The verdict `flushing_file::unlink_verdict` over the live counters. The caller holds `flush_lock`: nothing claims or evicts while it
@@ -2204,7 +2143,8 @@ impl WriteCache<Active> {
             // since no guest write triggered promote-on-write for them.
             // Blocks already DIRTY (re-dirtied by guest write) were promoted
             // by the write path — don't overwrite active with stale data.
-            {
+            // Nothing skipped (every healthy batch): the write lock is not taken, which would wait for every write in flight.
+            if !batch.skipped.is_empty() {
                 // Lock ordering: data_file.write() THEN flushing_file.lock()
                 // (same order as sync_read_local_block to avoid deadlock).
                 let drained = self.inner.drain();

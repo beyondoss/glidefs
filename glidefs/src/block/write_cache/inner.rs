@@ -861,6 +861,10 @@ pub(crate) struct CacheInner {
     /// handler/router.
     pub(crate) fenced: AtomicBool,
 
+    /// An attach was granted in this process. Until then the head this cache holds is the one its open read (a boot's recovery), and only a
+    /// fresh read may grant the token it names: another node may have attached since.
+    pub(crate) attached: AtomicBool,
+
     /// Set with `fenced` when what latched it was another owner seen (`latch_fenced_by_newer_owner`); read only into the refusal's
     /// `CacheError::Fenced { newer_owner }`.
     pub(crate) newer_owner: AtomicBool,
@@ -1620,6 +1624,30 @@ impl CacheInner {
         unlogged.settle(appended.is_ok());
         if let Err(e) = appended {
             error!(error = %e, "cannot log the blocks a flush gave back: every later write of a dirty block logs its own record until a restart");
+        }
+    }
+
+    /// Give back every block of `blocks` that is still SYNCING, as a guest write to it would: [`Self::promote_syncing_blocks`] copies it from the
+    /// flushing file, makes it DIRTY and logs it, under the block's own claim. The data file's lock is held shared and for one block at a time, so
+    /// guest I/O goes on beside it: a failed flush can owe gigabytes, and a copy of all of them under the write lock stopped every read and
+    /// write of the volume, and the runtime threads they were on, until it ended. A block whose copy fails stays SYNCING. Blocking.
+    pub(super) fn give_back(&self, blocks: &[usize], stop: &tokio_util::sync::CancellationToken) {
+        for &idx in blocks {
+            if stop.is_cancelled() {
+                return;
+            }
+            // Written since the rotation: its bytes are in the active file and logged.
+            if self.state_map.get(idx) != SparseBlockState::SYNCING {
+                continue;
+            }
+            #[cfg(test)]
+            if self.copy_fault.lock().contains(&idx) {
+                continue;
+            }
+            let df = self.data_file.read();
+            if let Err(e) = self.promote_syncing_blocks(&df, idx as u64, idx as u64, true) {
+                warn!(block = idx, error = %e, "giving a block back from the flushing file to the active file failed");
+            }
         }
     }
 

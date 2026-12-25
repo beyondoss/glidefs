@@ -79,6 +79,8 @@ pub enum What {
     Multipart { uploads: u64 },
     /// What `glidefs::fsck` says of the store, after a collector run and at settle (`settled`: what stays). `gc_error`: a settle's run failed.
     Stored { settled: bool, findings: Vec<glidefs::fsck::Finding>, gc_error: Option<String> },
+    /// At settle, node `on` still owes `vol` and cannot serve it (its recovery at a start failed, and every retry since), and why.
+    Withheld { on: Boot, vol: Vol, why: String },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
 }

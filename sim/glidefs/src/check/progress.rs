@@ -902,7 +902,7 @@ impl Rule for Progress {
                 self.taken.insert(*base);
             }
             What::Abandon { .. } => {}
-            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::Withheld { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
             What::Rotted { node, file, vol, page } => self.rotted(at, *node, file, *vol, page.is_none()),
             What::Reissued { step, on } => {
                 if let Some(io) = self.ios.get_mut(step) {

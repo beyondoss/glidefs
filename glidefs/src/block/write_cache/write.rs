@@ -197,6 +197,7 @@ impl WriteCache<Active> {
 
     /// A granted attach: the writer holds the volume again.
     pub(crate) fn clear_fence(&self) {
+        self.inner.attached.store(true, std::sync::atomic::Ordering::Release);
         self.inner.newer_owner.store(false, std::sync::atomic::Ordering::Release);
         self.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
     }

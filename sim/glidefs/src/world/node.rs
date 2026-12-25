@@ -990,6 +990,11 @@ impl Node {
         }
     }
 
+    /// Why the volume is withheld here, if it is.
+    pub fn withholds(&self, vol: Vol, within: Duration) -> Option<String> {
+        self.call(within, move |d| async move { Some(d.router.withheld_answer(&name(vol)).map(|(_, why)| why)) }).ok().flatten()
+    }
+
     /// The size of the volume attached here, in pages: what a guest's device would report.
     pub fn volume_pages(&self, vol: Vol, within: Duration) -> Option<u32> {
         let size = self.call(within, move |d| async move { Some(d.handler(&name(vol)).await.map(|h| h.device_size())) });

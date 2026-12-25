@@ -151,6 +151,18 @@ impl World {
         self.look(plan, step);
     }
 
+    /// What each node still owes and cannot serve, all its retries since the world healed included (`RECOVERY`).
+    fn withheld(&self, plan: &Plan) {
+        let vols: std::collections::BTreeSet<_> = plan.steps.iter().filter_map(|s| if let crate::plan::Act::Control(vol, _) = s.act { Some(vol) } else { None }).collect();
+        for n in &self.nodes {
+            for &vol in &vols {
+                if let (Some(on), Some(why)) = (n.boot(), n.withholds(vol, DEADLINE)) {
+                    self.history.push(What::Withheld { on, vol, why });
+                }
+            }
+        }
+    }
+
     /// Heal everything, let owed work finish and collect the garbage. Returns the first step id still free.
     fn quiet(&self, plan: &Plan) -> StepId {
         self.healed();
@@ -166,6 +178,7 @@ impl World {
         let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
         let step = bless::clean_up(self, step);
         gc::until_quiet(self, 0);
+        self.withheld(plan);
         self.history.push(What::Settled);
         step
     }

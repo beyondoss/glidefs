@@ -513,6 +513,7 @@ impl Seen {
                 }
             }
             What::NotSimulated { .. } | What::Held { .. } | What::Said { .. } | What::Stale { .. } | What::Owner { .. } | What::Stored { .. } | What::LostTail { .. } => {}
+            What::Withheld { .. } => self.hit("volume withheld at settle"),
         }
     }
 }

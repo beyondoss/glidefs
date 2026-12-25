@@ -4,9 +4,12 @@
 //! index entry of a snapshot the collector then removes, `Missing` until the delete is retried. Only a delete the caller asked for and was never
 //! answered Ok can have left it; one refused below 500 did nothing. A fork of a live volume cuts a snapshot of its own and deletes it, so a fork
 //! never answered Ok leaves the same, of a sequence the caller was never told.
+//!
+//! The same holds of a node's own disk: a node that answered a purge Ok removed its files durably, so whatever crashes follow, it owes the volume
+//! nothing at settle unless it was asked to open it again.
 use super::{Rule, Violation};
 use crate::history::{Answer, Event, Request, What};
-use crate::plan::{Control, Source, StepId, Vol};
+use crate::plan::{Control, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,10 +32,17 @@ pub struct Storage {
     late: BTreeSet<(StepId, u32)>,
     /// The forks of a live volume that may have stopped half way, with their source.
     forks: BTreeMap<(StepId, u32), Vol>,
+    /// The purges in flight, and where.
+    purges: BTreeMap<(StepId, u32), (NodeId, Vol)>,
+    /// The creates and attaches in flight, and where: one that runs beside a purge may open the volume after it.
+    opens: BTreeMap<(StepId, u32), (NodeId, Vol)>,
+    /// The nodes that answered a purge of the volume Ok and were not asked to open it since.
+    rid: BTreeSet<(NodeId, Vol)>,
 }
 
 impl Storage {
     fn saw(&mut self, what: &What) {
+        self.saw_files(what);
         match what {
             What::Stale { step } => {
                 self.stale.insert(*step);
@@ -78,6 +88,31 @@ impl Storage {
         }
     }
 
+    /// Which nodes have no files of which volume.
+    fn saw_files(&mut self, what: &What) {
+        match what {
+            What::Control { step, call, vol, on, request: Request::Create | Request::Attach, .. } => {
+                self.rid.remove(&(on.node, *vol));
+                self.opens.insert((*step, *call), (on.node, *vol));
+            }
+            What::Control { step, call, vol, on, request: Request::Purge, .. } => drop(self.purges.insert((*step, *call), (on.node, *vol))),
+            What::Answer { step, call, answer } => {
+                let key = (*step, *call);
+                // Unanswered in time, it may still run.
+                if !matches!(answer, Answer::TimedOut) {
+                    self.opens.remove(&key);
+                }
+                if let Some(of) = self.purges.remove(&key)
+                    && *answer == Answer::Ok
+                    && !self.opens.values().any(|o| *o == of)
+                {
+                    self.rid.insert(of);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Whether `f` is the documented leftover of a snapshot delete, the caller's or a fork's own, that was never answered Ok.
     fn leftover(&self, f: &Finding) -> bool {
         if f.severity != Severity::Missing || f.family != "snapshot" || !f.via.starts_with("snapshot-index:") {
@@ -100,6 +135,12 @@ impl Rule for Storage {
     }
 
     fn see(&mut self, event: &Event) -> Result<(), Violation> {
+        if let What::Withheld { on, vol, why } = &event.what
+            && self.rid.contains(&(on.node, *vol))
+        {
+            let text = format!("node {} answered a purge of volume {vol} Ok and still withholds it at settle: {why}", on.node);
+            return Err(violation("withholds_a_purged_volume".into(), text));
+        }
         let What::Stored { settled, findings, gc_error } = &event.what else {
             self.saw(&event.what);
             return Ok(());
@@ -163,6 +204,32 @@ mod tests {
         assert_eq!(judge(Severity::Unreachable, "snapshot-index", true), None);
         assert_eq!(judge(Severity::Unreachable, "pending-pack", true), None);
         assert_eq!(judge(Severity::Unreachable, "creating-head", true).as_deref(), Some("leak_creating-head"));
+    }
+
+    /// Node 0 is asked to purge volume 0 with an attach of it `beside` or `after`, then withholds it at settle.
+    fn withheld(answer: Answer, beside: bool, after: bool, on: NodeId) -> Option<String> {
+        use crate::history::{Boot, Token};
+        let mut s = Storage::default();
+        let mut see = |what| s.see(&Event { at: Default::default(), what }).err().map(|v| v.kind);
+        let ask = |step, request| What::Control { step, call: 0, vol: 0, on: Boot { node: 0, boot: 1 }, op: Control::Purge, request, token: Token::default() };
+        let mut story = vec![ask(1, Request::Purge), What::Answer { step: 1, call: 0, answer }, What::Down { boot: Boot { node: 0, boot: 1 }, disk: crate::history::DiskLeft::SyncedAtLeast }];
+        if beside {
+            story.insert(0, ask(2, Request::Attach));
+        }
+        if after {
+            story.push(ask(3, Request::Attach));
+        }
+        assert!(story.into_iter().all(|what| see(what).is_none()));
+        see(What::Withheld { on: Boot { node: on, boot: 2 }, vol: 0, why: "x".into() })
+    }
+
+    #[test]
+    fn a_node_that_answered_a_purge_owes_the_volume_nothing() {
+        assert_eq!(withheld(Answer::Ok, false, false, 0).as_deref(), Some("withholds_a_purged_volume"));
+        assert_eq!(withheld(Answer::Ok, false, false, 1), None, "another node may still have files of it");
+        assert_eq!(withheld(Answer::TimedOut, false, false, 0), None, "a purge never answered promises nothing");
+        assert_eq!(withheld(Answer::Ok, true, false, 0), None, "an attach beside it may have opened it after");
+        assert_eq!(withheld(Answer::Ok, false, true, 0), None, "asked to open it again");
     }
 
     #[test]

@@ -524,6 +524,7 @@ pub fn tell(plan: &Plan, outcome: &Outcome, logs: bool) -> String {
             What::Multipart { uploads } => line("", None, None, format!("{uploads} uploads in parts")),
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),
             What::Stored { findings, gc_error, .. } => line("gc", None, None, format!("fsck: {} findings {findings:?}, collector error {gc_error:?}", findings.len())),
+            What::Withheld { on, vol, why } => line(boot(*on), None, None, format!("withholds vol-{vol}: {why}")),
             What::Settled => line("", None, None, "---- settled: faults healed, nodes up, writers quiet ----".into()),
         };
         let mark = if broke == Some(i) { ">>" } else if l.step.is_some_and(|s| marked.contains(&s)) { "*" } else { "" };

@@ -302,7 +302,18 @@ impl CircuitBreaker {
 
                 STATE_HALF_OPEN => {
                     if permits == 0 {
-                        return Err(CircuitOpen);
+                        // A probe that was dropped (its caller gave up) records nothing, so its permit is not coming back: after another
+                        // reset timeout the permits are handed out again, or the circuit would refuse every request for good.
+                        let now = self.now_secs();
+                        if now.wrapping_sub(timestamp) < self.config.reset_timeout.as_secs().max(1) {
+                            return Err(CircuitOpen);
+                        }
+                        let again = Self::pack(STATE_HALF_OPEN, 0, u64::from(self.config.half_open_permits), now);
+                        let _ = self.state.compare_exchange_weak(packed, again, Ordering::AcqRel, Ordering::Acquire);
+                        if self.config.half_open_permits == 0 {
+                            return Err(CircuitOpen);
+                        }
+                        continue; // Refilled here, or someone else moved the state: look again
                     }
 
                     // Try to claim a permit
@@ -658,10 +669,11 @@ mod tests {
 
     #[test]
     fn test_half_open_permits_decrement() {
-        let cb = CircuitBreaker::new(
+        let cb = CircuitBreaker::with_clock(
             CircuitBreakerConfig::consecutive(1)
                 .reset_timeout(Duration::from_millis(1))
                 .half_open_permits(3),
+            || 1000,
         );
 
         cb.record_failure();
@@ -692,6 +704,25 @@ mod tests {
         );
 
         assert!(cb.allow().is_err());
+    }
+
+    /// Every probe of the half-open state is dropped before it records anything: the circuit still probes again after the reset timeout.
+    #[test]
+    fn dropped_probes_do_not_keep_the_circuit_shut() {
+        static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+        let at = |t| NOW.store(t, Ordering::SeqCst);
+        let cb = CircuitBreaker::with_clock(CircuitBreakerConfig::consecutive(1).reset_timeout(Duration::from_secs(1)).half_open_permits(2), || {
+            NOW.load(Ordering::SeqCst)
+        });
+        cb.record_failure();
+        at(1001);
+        assert!(cb.allow().is_ok() && cb.allow().is_ok());
+        assert!(cb.allow().is_err(), "no permit left in this second");
+        at(1002);
+        assert!(cb.allow().is_ok() && cb.allow().is_ok(), "the permits of dropped probes come back");
+        assert!(cb.allow().is_err(), "and no more than the permits");
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed { failure_count: 0 });
     }
 
     #[test]
@@ -836,10 +867,11 @@ mod tests {
     #[test]
     fn test_concurrent_allow_in_half_open_respects_permits() {
         for _ in 0..100 {
-            let cb = Arc::new(CircuitBreaker::new(
+            let cb = Arc::new(CircuitBreaker::with_clock(
                 CircuitBreakerConfig::consecutive(1)
                     .reset_timeout(Duration::from_millis(1))
                     .half_open_permits(5),
+                || 1000,
             ));
 
             cb.record_failure();
