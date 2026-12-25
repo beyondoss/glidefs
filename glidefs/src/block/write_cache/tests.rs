@@ -151,6 +151,31 @@ async fn a_long_sync_with_a_rotation_waiting_holds_no_guest_request() {
     assert_eq!(&both[4096..], b"beside the sync", "the write went in before the rotation");
 }
 
+/// A pass of ordinary size leaves its blocks in the clean cache; a larger one says the disk is behind and writes none of them a second time.
+/// Either way the blocks read back as written.
+#[tokio::test]
+async fn only_a_pass_of_ordinary_size_keeps_copies() {
+    const BLOCK: usize = 4096;
+    for (blocks, copied) in [(super::flush::COPIED_PASS_BLOCKS, true), (super::flush::COPIED_PASS_BLOCKS + 1, false)] {
+        let h = V2Harness::with_config(((blocks + 1) * BLOCK) as u64, BLOCK).await;
+        let data = |i: usize| (i as u64 + 1).to_le_bytes().repeat(BLOCK / 8);
+        for i in 0..blocks {
+            h.cache.write((i * BLOCK) as u64, &data(i)).unwrap();
+        }
+        h.cache.flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, Some(&h.clean_cache)).await.unwrap();
+        let some = [0, blocks / 2, blocks - 1];
+        // Before any read: one fetches the blocks behind it into the cache.
+        for i in some {
+            let hash = crate::block::block_map::blake3_128(&data(i));
+            assert_eq!(h.clean_cache.get(&hash).await.is_some(), copied, "a pass of {blocks} blocks, block {i}");
+        }
+        for i in some {
+            assert!(!h.cache.is_block_present(i), "the pass evicted block {i}");
+            assert!(h.read((i * BLOCK) as u64, BLOCK).await == data(i), "block {i} reads back");
+        }
+    }
+}
+
 /// A sync covers the file up to its furthest write. A write around `SyncFile::write_fd` and `write_all_at` is one no sync would cover: the check
 /// every sync makes in a debug build finds it.
 #[test]

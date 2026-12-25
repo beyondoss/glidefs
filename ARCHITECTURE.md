@@ -422,7 +422,7 @@ After flush:   {name}.cache          ← active
 6. Swap `data_file` handle (new active file goes into the RwLock)
 7. Store old handle in `flushing_file: Mutex<Option<Arc<SyncFile>>>`
 8. Release write lock (~15µs total hold time)
-9. `compute_flush_batch` reads from `flushing_file` (rayon parallel: pread + CRC32 + BLAKE3 + compress)
+9. `compute_flush_batch` reads from `flushing_file` (rayon parallel: pread + CRC32 + BLAKE3 + compress). A pass of ordinary size also puts its blocks in the clean cache; one of more than twice the flush threshold (`COPIED_PASS_BLOCKS`) does not: the disk or the store is behind the guest then, and the copy is a second write of every byte to the disk the guest waits for
 10. Stream GLPK v3 packs to S3
 11. Finalize: CAS SYNCING→NOT_PRESENT (evict), copy skipped blocks flushing→active. Before the manifest is given any of these blocks, the flushing file is synced (see **The store is never given bytes the local file may lose**)
 12. Checkpoint (`.meta` + WAL), then ask `flushing_file::unlink_verdict`; once no block is SYNCING: `flushing_active.store(false)`; on `Unlink`: drop flushing_file, `unlink("{name}.flushing")`
