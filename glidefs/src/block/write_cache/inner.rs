@@ -34,6 +34,7 @@ pub(super) const METADATA_VERSION: u32 = 5;
 mod sync_file {
     use std::fs::{File, OpenOptions};
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tracing::info;
 
     /// A file handle safe for concurrent positional I/O.
@@ -49,6 +50,9 @@ mod sync_file {
     #[derive(Debug)]
     pub struct SyncFile {
         file: File,
+        /// The end of the furthest write this file may hold: raised before each write, so a sync that reads it covers every write that had
+        /// ended by then. `u64::MAX`: a file that was there before this handle, written by who knows whom.
+        written_to: AtomicU64,
     }
 
     // SAFETY: SyncFile only exposes positional I/O methods (pread/pwrite via
@@ -74,7 +78,21 @@ mod sync_file {
             }
 
             info!(path = %path.display(), "opened cache file");
-            Ok(SyncFile { file })
+            Ok(SyncFile { file, written_to: AtomicU64::new(u64::MAX) })
+        }
+
+        /// Create the file, which must not be there: nothing is written in it yet.
+        pub fn create(path: &Path, device_size: u64) -> std::io::Result<Self> {
+            let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+            file.set_len(device_size)?;
+            info!(path = %path.display(), "created cache file");
+            Ok(SyncFile { file, written_to: AtomicU64::new(0) })
+        }
+
+        /// Every write of the file comes through here before it starts.
+        #[inline]
+        fn will_write(&self, offset: u64, len: u64) {
+            self.written_to.fetch_max(offset.saturating_add(len), Ordering::AcqRel);
         }
 
         /// Read exact bytes at a specific offset (pread).
@@ -88,13 +106,62 @@ mod sync_file {
         #[inline]
         pub fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
             use std::os::unix::fs::FileExt;
+            self.will_write(offset, buf.len() as u64);
             self.file.write_all_at(buf, offset)
         }
 
-        /// Sync all data and metadata to disk, through the cache's one door (`LocalSync`).
+        /// Make every write that has ended durable, through the cache's one door (`LocalSync`).
         #[inline]
         pub fn sync_all(&self, door: &crate::block::local_sync::LocalSync, of: crate::block::local_sync::SyncOf) -> std::io::Result<()> {
-            door.sync(of, || self.file.sync_all())
+            door.sync(of, || self.sync_written())
+        }
+
+        /// Sync the file up to its furthest write so far. A sync of the whole file waits for every page it finds under write-back up to the
+        /// end of the file, so beside a guest that writes ahead of it, it ends when the guest stops.
+        #[cfg(target_os = "linux")]
+        fn sync_written(&self) -> std::io::Result<()> {
+            #[cfg(debug_assertions)]
+            self.check_written_to()?;
+            // Never empty: a sync of a file nothing was written in still makes the file itself durable.
+            let end = self.written_to.load(Ordering::Acquire).max(1);
+            if end >= self.file.metadata()?.len() {
+                return self.file.sync_all();
+            }
+            let Ok(len) = usize::try_from(end) else { return self.file.sync_all() };
+            // `msync` is the system call that reaches `vfs_fsync_range`: the file's own fsync, on a range, with this open file's write-back
+            // errors reported as `fsync` reports them.
+            // SAFETY: a fresh shared read-only mapping of an open descriptor, inside the file; nothing reads or writes through it.
+            let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self.file_fd(), 0) };
+            if map == libc::MAP_FAILED {
+                return self.file.sync_all();
+            }
+            // SAFETY: the mapping made above, whole.
+            let synced = if unsafe { libc::msync(map, len, libc::MS_SYNC) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+            // SAFETY: as above; it is not used after this.
+            let unmapped = unsafe { libc::munmap(map, len) };
+            debug_assert_eq!(unmapped, 0, "a mapping made here is unmapped");
+            synced
+        }
+
+        /// No data lies past the furthest write: a write that did not come through `will_write` would be left out of every sync.
+        #[cfg(all(target_os = "linux", debug_assertions))]
+        fn check_written_to(&self) -> std::io::Result<()> {
+            const PAGE: u64 = 4096;
+            let end = self.written_to.load(Ordering::Acquire);
+            if end < self.file.metadata()?.len()
+                && let Some((at, _)) = self.next_data(end.next_multiple_of(PAGE))?
+            {
+                // A write since the first look raised the mark before it wrote.
+                let now = self.written_to.load(Ordering::Acquire);
+                assert!(at < now, "data at {at} past the furthest write ({now}): a write of the cache file was not recorded");
+            }
+            Ok(())
+        }
+
+        /// Sync the file.
+        #[cfg(not(target_os = "linux"))]
+        fn sync_written(&self) -> std::io::Result<()> {
+            self.file.sync_all()
         }
 
         /// The next stretch at or after `from` that holds data, as `(start, end)`; `None`: the rest of the file is a hole.
@@ -104,7 +171,7 @@ mod sync_file {
         pub fn next_data(&self, from: u64) -> std::io::Result<Option<(u64, u64)>> {
             let seek = |at: u64, whence| {
                 // SAFETY: lseek on an open descriptor; no memory is passed.
-                let r = unsafe { libc::lseek(self.as_raw_fd(), at as libc::off_t, whence) };
+                let r = unsafe { libc::lseek(self.file_fd(), at as libc::off_t, whence) };
                 u64::try_from(r).map_err(|_| std::io::Error::last_os_error())
             };
             match seek(from, libc::SEEK_DATA) {
@@ -127,7 +194,7 @@ mod sync_file {
         pub fn punch(&self, offset: u64, len: u64) -> std::io::Result<()> {
             let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
             // SAFETY: fallocate on an open descriptor; no memory is passed.
-            let r = unsafe { libc::fallocate(self.as_raw_fd(), mode, offset as libc::off_t, len as libc::off_t) };
+            let r = unsafe { libc::fallocate(self.write_fd(offset, len), mode, offset as libc::off_t, len as libc::off_t) };
             if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
         }
 
@@ -143,22 +210,26 @@ mod sync_file {
             Ok(())
         }
 
-        /// Get the raw file descriptor (for fallocate, etc).
         #[cfg(target_os = "linux")]
-        pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        fn file_fd(&self) -> std::os::unix::io::RawFd {
             use std::os::unix::io::AsRawFd;
             self.file.as_raw_fd()
         }
 
-        /// Same as `as_raw_fd` — distinct name to make the ublk ZC call
-        /// site greppable when auditing rotation-gate discipline. Always
-        /// call this through a `data_file` read-guard deref, never via a
-        /// fresh `data_file.read()` while another guard is held (would
-        /// deadlock against a queued writer under parking_lot's task-fair
-        /// policy).
+        /// The descriptor, to read from. A write needs [`Self::write_fd`]: a sync covers no other.
+        ///
+        /// Call this and `write_fd` through a `data_file` read-guard deref, never via a fresh `data_file.read()` while another guard is
+        /// held (it would deadlock against a queued writer under parking_lot's task-fair policy).
         #[cfg(target_os = "linux")]
-        pub fn as_raw_fd_for_ublk_zc(&self) -> std::os::unix::io::RawFd {
-            self.as_raw_fd()
+        pub fn read_fd(&self) -> std::os::unix::io::RawFd {
+            self.file_fd()
+        }
+
+        /// The descriptor, for one write (or punch) of `[offset, offset + len)` by the kernel.
+        #[cfg(target_os = "linux")]
+        pub fn write_fd(&self, offset: u64, len: u64) -> std::os::unix::io::RawFd {
+            self.will_write(offset, len);
+            self.file_fd()
         }
     }
 }
@@ -1248,13 +1319,6 @@ impl<'a> Unlogged<'a> {
 }
 
 impl CacheInner {
-    /// Get the raw file descriptor of the data file (for io_uring registration).
-    #[cfg(all(target_os = "linux", feature = "ublk"))]
-    #[inline]
-    pub(crate) fn data_file_fd(&self) -> std::os::unix::io::RawFd {
-        self.data_file.read().as_raw_fd()
-    }
-
     /// Acquire an owned read-lock guard that gates `data_file` rotation.
     ///
     /// The returned guard is `Send` and `'static`. Hold it across the entire

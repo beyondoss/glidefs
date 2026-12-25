@@ -1711,11 +1711,7 @@ impl WriteCache<Active> {
         // Create new sparse active file. If this fails (e.g. inode
         // exhaustion), undo the rename and reset flags so future flush
         // cycles aren't permanently blocked.
-        let new_file = match super::inner::SyncFile::open(
-            &active_path,
-            true,
-            self.inner.config.device_size,
-        ) {
+        let new_file = match super::inner::SyncFile::create(&active_path, self.inner.config.device_size) {
             Ok(f) => f,
             Err(e) => {
                 // Undo: rename flushing back to active. The data_file_guard

@@ -151,6 +151,56 @@ async fn a_long_sync_with_a_rotation_waiting_holds_no_guest_request() {
     assert_eq!(&both[4096..], b"beside the sync", "the write went in before the rotation");
 }
 
+/// A sync covers the file up to its furthest write. A write around `SyncFile::write_fd` and `write_all_at` is one no sync would cover: the check
+/// every sync makes in a debug build finds it.
+#[test]
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn a_write_no_sync_would_cover_is_found() {
+    use super::inner::SyncFile;
+    use crate::block::local_sync::{LocalSync, SyncOf};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("f");
+    let door = LocalSync::new("t", dir.path().join("t.boot"));
+    let file = SyncFile::create(&path, 1 << 20).unwrap();
+    file.sync_all(&door, SyncOf::Data).expect("a file nothing was written in");
+    file.write_all_at(b"recorded", 300_000).unwrap();
+    file.write_all_at(b"below it", 5).unwrap();
+    file.sync_all(&door, SyncOf::Data).expect("both writes are below the mark");
+    assert!(SyncFile::create(&path, 1 << 20).is_err(), "only a new file starts with nothing written");
+
+    let around = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&around, b"unseen", 800_000).unwrap();
+    let sync = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| file.sync_all(&door, SyncOf::Data)));
+    assert!(sync.is_err(), "data past the furthest recorded write");
+    // Another handle does not know what was written before it: its sync is of the whole file.
+    SyncFile::open(&path, false, 1 << 20).unwrap().sync_all(&door, SyncOf::Data).unwrap();
+}
+
+/// Every way the cache writes its file after a rotation, each followed by a FLUSH, whose sync checks that it covers the write.
+#[tokio::test]
+async fn a_flush_covers_every_kind_of_write_after_a_rotation() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let block = config.block_size as u64;
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"first").unwrap();
+    cache.write(2 * block, b"third").unwrap();
+    // As a pass leaves them: claimed, their bytes in the rotated file.
+    assert!(cache.inner.transition_dirty_to_syncing(0) && cache.inner.transition_dirty_to_syncing(2));
+    cache.rotate_data_file().unwrap();
+    cache.flush().unwrap();
+    // Copies the rest of the block from the rotated file first.
+    cache.write(10, b"beside it").unwrap();
+    cache.flush().unwrap();
+    cache.zero_range(2 * block + 100, 50).unwrap();
+    cache.flush().unwrap();
+    cache.inner.pwrite_data_file(b"by the block", 3 * block).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(&cache.read_local_only(0, 5).unwrap()[..], b"first");
+    assert_eq!(&cache.read_local_only(10, 9).unwrap()[..], b"beside it");
+}
+
 /// Red under `mut_flush_marker_before_directory`: a rotation's directory fsync failed, so the new active file's name may be lost. A FLUSH that
 /// cannot sync the directory either writes no marker: a crash would keep it, recovery would trust the records of writes to a file that is gone,
 /// and serve its zeros in place of what an earlier FLUSH saved.
