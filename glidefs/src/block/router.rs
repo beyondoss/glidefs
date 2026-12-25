@@ -2240,8 +2240,11 @@ impl ExportRouter {
         // A cache that already holds the head at this very token (the create that just made it, a re-attach of the same writer) is granted by the
         // kernel's own verdict on the head it holds, with no read: an equal token writes nothing (`attach_seize`: `seize` false). A newer holder
         // shows at this writer's next commit, which is conditional on the version it holds (`head_kernel::step_owned`), exactly as after a read.
+        // Not the first attach of an export a restart recovered: the head it holds is as old as the boot, and a late repeat of an attach from
+        // before the crash would start a guest here whose writes, over a newer owner's head, are acknowledged and never published.
         let latched = cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire);
-        if let (Some(handle), false) = (cache.head_handle(), latched) {
+        let recovered = resident && !cache.inner.attached.load(std::sync::atomic::Ordering::Acquire);
+        if let (Some(handle), false) = (cache.head_handle(), latched || recovered) {
             let (head, _) = handle.current().await;
             let a = crate::block::fence::attach_seize((head.tok >> 64) as u64, head.tok as u64, head.holder, my_gen, my_lease, who.map_or(head.holder, |w| w.id), true);
             if a.fence == Fence::Grant && !a.write {
