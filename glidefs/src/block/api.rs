@@ -1216,7 +1216,11 @@ where
         match if conditional { Ok(()) } else { router.admit_record(name, &pool, Some(inc)).await } {
             Ok(()) => {}
             Err(RouterError::ExportNotFound(_) | RouterError::PurgeRunning(_)) if method == Method::DELETE && rest.is_empty() => {}
-            Err(e) => return Ok(refusal(name, e)),
+            // No head in the store, but this node holds files of the name and withholds it: not "gone".
+            Err(e) => {
+                let withheld = matches!(e, RouterError::ExportNotFound(_)).then(|| router.withheld_answer(name)).flatten();
+                return Ok(withheld.map_or_else(|| refusal(name, e), |(fate, message)| withheld_response(fate, &message)));
+            }
         }
         record = Some((pool, inc));
     }
@@ -2868,6 +2872,12 @@ mod tests {
         ] {
             let resp = request_raw(&router, method.clone(), &path, None).await;
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+        // The store holds no head where the caller looks (a purged volume whose files came back): withheld here, so still not a 404.
+        let no_head = q.split('&').map(|kv| if kv.starts_with("pool=") { "pool=elsewhere" } else { kv }).collect::<Vec<_>>().join("&");
+        for path in ["", "/metrics"] {
+            let resp = request_raw(&router, Method::GET, &format!("/api/exports/vol1{path}?{no_head}"), None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
         }
         // A detach is not answered Ok: the retry would serve the volume again after it.
         let resp = request_raw(&router, Method::DELETE, &uri, None).await;
