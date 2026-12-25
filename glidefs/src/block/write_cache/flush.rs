@@ -252,6 +252,11 @@ fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
     map
 }
 
+/// The largest pass whose blocks are also kept in the clean cache. A pass starts at `DEFAULT_FLUSH_THRESHOLD` dirty blocks, so one twice that
+/// size says that a pass's worth came in while the one before ran: the disk or the store is behind the guest. The copy is a second write of
+/// every byte to the disk the guest waits for, and holds nothing the store does not; a later read of the block fetches it.
+pub(super) const COPIED_PASS_BLOCKS: usize = 2 * crate::block::pack::DEFAULT_FLUSH_THRESHOLD;
+
 /// Flush passes a snapshot / drain flush may take to get a skip-free cut, and the times either may start over after a [`CacheError::SlotLost`]: a
 /// compaction names its pack at the head's next slot and swaps it in without the flush lock, so a commit in between leaves a name no later commit
 /// may carry. That commit wrote nothing and the manifest is the head's again, so the whole of it is run again rather than answered as an error.
@@ -1711,11 +1716,7 @@ impl WriteCache<Active> {
         // Create new sparse active file. If this fails (e.g. inode
         // exhaustion), undo the rename and reset flags so future flush
         // cycles aren't permanently blocked.
-        let new_file = match super::inner::SyncFile::open(
-            &active_path,
-            true,
-            self.inner.config.device_size,
-        ) {
+        let new_file = match super::inner::SyncFile::create(&active_path, self.inner.config.device_size) {
             Ok(f) => f,
             Err(e) => {
                 // Undo: rename flushing back to active. The data_file_guard
@@ -2100,6 +2101,7 @@ impl WriteCache<Active> {
         clean_cache: Option<&Arc<dyn BlockCache>>,
         crcs: Baselines,
     ) -> Result<FlushStats, CacheError> {
+        let clean_cache = clean_cache.filter(|_| snapshot.len() <= COPIED_PASS_BLOCKS);
         // Partition dirty blocks by chunk
         let mut per_chunk: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         {
@@ -2568,9 +2570,10 @@ impl WriteCache<Active> {
         // packs AND a manifest that references them, so reads after
         // eviction resolve via S3.
         //
-        // Always evict from the data file. The flush path already inserted
-        // every block into foyer (clean_cache) during compute_flush_batch,
-        // so reads after eviction hit the in-memory S3-FIFO cache. This
+        // Always evict from the data file. A pass of ordinary size already
+        // inserted every block into foyer (clean_cache) during
+        // compute_flush_batch, so reads after eviction hit it; after a larger
+        // one (`COPIED_PASS_BLOCKS`) they fetch from the store. This
         // keeps the data file as a pure write buffer — born, filled,
         // consumed, deleted — with no CLEAN blocks to carry forward
         // across rotations.

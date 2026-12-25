@@ -1694,8 +1694,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 };
                             }
                         };
-                        use std::os::unix::io::AsRawFd;
-                        let fd = (*gate).as_raw_fd_for_ublk_zc();
+                        let fd = gate.write_fd(offset, u64::from(length));
                         match self.handler.zc_promote_for_write_with(
                             &*gate,
                             offset,
@@ -1762,7 +1761,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                     // re-copy stale flushing-file data over the new bytes.
                     match handler.zc_prepare_write(offset, u64::from(length), fua).await {
                         Ok(hold) => {
-                            let fd = hold.gate().as_raw_fd_for_ublk_zc();
+                            let fd = hold.gate().write_fd(offset, u64::from(length));
                             let action = ZcAction::Chunks(vec![ZcChunk {
                                 op: ZcChunkOp::WriteFixed {
                                     fd,
@@ -2031,7 +2030,6 @@ fn try_zc_read_hot_path(
     offset: u64,
     length: u32,
 ) -> Option<ublk_core::zc::ZcAction> {
-    use std::os::unix::io::AsRawFd;
     use ublk_core::zc::{ZcAction, ZcChunk, ZcChunkOp};
 
     let block_size = handler.block_size() as u64;
@@ -2045,7 +2043,7 @@ fn try_zc_read_hot_path(
         return None;
     }
 
-    let fd = df.as_raw_fd();
+    let fd = df.read_fd();
     #[allow(clippy::cast_possible_truncation)]
     let num_chunks = (end_block - start_block + 1) as usize;
     let mut chunks: Vec<ZcChunk> = Vec::with_capacity(num_chunks);

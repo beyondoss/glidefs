@@ -374,7 +374,7 @@ impl WriteCache<Active> {
         let landed = promoted.land(|| -> Result<(), CacheError> {
         #[cfg(target_os = "linux")]
         {
-            let fd = df.as_raw_fd();
+            let fd = df.write_fd(offset, len as u64);
 
             // FALLOC_FL_ZERO_RANGE = 0x10
             // This zeros the range without deallocating - keeps the file contiguous
