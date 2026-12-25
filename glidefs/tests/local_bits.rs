@@ -333,9 +333,10 @@ async fn a_boot_over_a_damaged_token_waits_for_an_attach() {
     assert_eq!((n0.read(1).await, n0.read(2).await), (0xA1, 0xA2));
 }
 
-/// A flipped `.node-holder` must not make the node read itself as another one (`409 superseded:`, which drops unpublished blocks).
+/// A flipped `.node-holder` over a directory that holds the head's writer mark changes nothing: no identity supersedes it, so the volume
+/// serves, its unpublished write included.
 #[tokio::test]
-async fn a_flipped_node_holder_does_not_answer_superseded() {
+async fn a_damaged_node_holder_does_not_withhold_a_cache_that_holds_its_mark() {
     let s3 = bucket();
     let n0 = node(1, &s3).await;
     let vol = n0.create(1).await;
@@ -344,12 +345,7 @@ async fn a_flipped_node_holder_does_not_answer_superseded() {
     flip(&n0.dir.path().join(".node-holder"), 0);
     let n0 = n0.restart(&s3).await;
     n0.router.boot_recover(config).await;
-    let (_, message) = n0.router.withheld_answer("vol").expect("withheld while the node holder is damaged");
-    assert!(message.contains("local_file_damaged:"), "{message}");
-    assert!(message.contains("an attach that names the holder writes it again") && !message.contains("rollback"), "{message}");
-
-    // An attach names the holder, which writes the record again.
-    n0.attach(&vol, 1).await;
+    assert_eq!(n0.router.withheld_answer("vol"), None);
     assert_eq!(n0.read(1).await, 0xA1);
     assert_eq!(n0.drain(&vol).await.0, StatusCode::OK);
 }
@@ -386,4 +382,18 @@ async fn a_damaged_device_map_fails_the_boot() {
     assert!(err.to_string().contains("nbd_devices.json"), "{err}");
     assert!(err.to_string().contains("move it aside") && !err.to_string().contains("rollback"), "{err}");
     assert!(map.exists(), "left for the operator");
+}
+
+/// A create cut short before it wrote the head left a WAL whose header then rotted. No head and no pool record: the volume never served, so the
+/// retried create drops the directory rather than refuse for ever.
+#[tokio::test]
+async fn a_create_over_a_damaged_directory_that_never_served_succeeds() {
+    let s3 = bucket();
+    let n0 = node(1, &s3).await;
+    let leftover = WriteCacheConfig { device_name: "vol".to_string(), block_size: BLOCK as usize, device_size: (SIZE_GB * 1e9) as u64, ..cache_config(&n0.dir) };
+    drop(WriteCache::<Initializing>::open(leftover).unwrap().finish_recovery().await.unwrap());
+    flip(&n0.dir.path().join("vol.wal"), 0);
+
+    let (status, body) = n0.put("create", None, 1).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }
