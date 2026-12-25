@@ -372,6 +372,12 @@ impl WriteCache<Active> {
         // Zero the file range (after claiming blocks), then mark dirty; a failure gives the CLEANs back.
         let outcome = (|| -> Result<(), CacheError> {
         let landed = promoted.land(|| -> Result<(), CacheError> {
+        // Whole blocks of zeros need no room on the disk: a hole reads as zeros (ZERO_RANGE allocates the range).
+        if fully_covers {
+            df.punch(offset, len)?;
+            self.inner.capture_zero_page_crcs(offset, len);
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         {
             let fd = df.write_fd(offset, len as u64);

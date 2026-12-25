@@ -78,6 +78,13 @@ pub const DEFAULT_COMPACTION_THRESHOLD: usize = 16;
 /// a chunk's packs are superseded by newer entries.
 pub const DEFAULT_DEAD_RATIO_THRESHOLD: f32 = 0.5;
 
+/// PROTOTYPE switch, for the measurement only: a zero entry counts as dead, and a compaction leaves it out (it replaces the chunk's whole pack
+/// list, so nothing older is left for the entry to hide). A chunk with no data then leaves the manifest and uploads nothing.
+pub static DROP_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn drop_empty() -> bool {
+    DROP_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Result of compacting a single chunk.
 pub struct CompactionResult {
     /// Chunk index that was compacted.
@@ -142,12 +149,14 @@ async fn dead_block_counts(
             .collect()
             .await;
 
-    // Only the count of distinct offsets matters, so the order the indices arrived in does not.
-    let mut offsets: Vec<u32> = Vec::new();
-    for result in results {
-        let (_, entries) = result?;
-        offsets.extend(entries.iter().map(|e| e.chunk_offset));
+    let mut indexes = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+    indexes.sort_unstable_by_key(|&(at, _)| at);
+    if drop_empty() {
+        let newest: HashMap<u32, u32> = indexes.iter().flat_map(|(_, es)| es.iter().map(|e| (e.chunk_offset, e.comp_length))).collect();
+        let total: usize = indexes.iter().map(|(_, es)| es.len()).sum();
+        return Ok((total - newest.values().filter(|&&len| len > 0).count(), total));
     }
+    let offsets: Vec<u32> = indexes.iter().flat_map(|(_, es)| es.iter().map(|e| e.chunk_offset)).collect();
     Ok((kernel::dead_entries(&offsets), offsets.len()))
 }
 
@@ -255,7 +264,7 @@ pub async fn compact_chunk(
     let comp_lengths: Vec<u32> = flat.iter().map(|(_, e)| e.comp_length).collect();
     let merge_plan = kernel::plan(&offsets, &comp_lengths);
 
-    if merge_plan.live() == 0 {
+    if merge_plan.live() == 0 || (drop_empty() && merge_plan.fetches.is_empty()) {
         // Edge case: all packs were empty. Remove them from the manifest
         // without uploading an empty pack to S3.
         let Some(swapped) = volume_manifest
@@ -286,6 +295,7 @@ pub async fn compact_chunk(
     let zero_tombstones: Vec<(Blake3Hash, u32, Bytes)> = merge_plan
         .tombstones
         .iter()
+        .filter(|_| !drop_empty())
         .map(|&i| (flat[i].1.hash, flat[i].1.chunk_offset, Bytes::new()))
         .collect();
     let fetches: Vec<Fetch> = merge_plan
@@ -297,7 +307,7 @@ pub async fn compact_chunk(
         })
         .collect();
 
-    let live_block_count = merge_plan.live();
+    let live_block_count = fetches.len() + zero_tombstones.len();
 
     // Always from S3, never from the clean cache: S3 holds the compressed bytes the new pack takes as they are, the cache holds uncompressed
     // blocks that would have to be compressed again.
