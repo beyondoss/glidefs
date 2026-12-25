@@ -295,8 +295,8 @@ impl WriteCache<Active> {
     /// checkpoint would have data on SSD but no state entry — recovery would
     /// see them as NOT_PRESENT and lose data.
     ///
-    /// This is fast (<10ms). It does NOT wait for S3 sync — that happens in
-    /// the background.
+    /// It takes what the local disk needs for the bytes not yet written back: milliseconds, or tens of seconds after a burst on a slow disk.
+    /// Guest reads and writes go on beside it (`CacheInner::for_sync`). It does NOT wait for S3 sync — that happens in the background.
     ///
     /// Concurrent callers share flushes (group commit, `durability::group_verdict`): a caller is acknowledged by a flush that began after it
     /// arrived, so the flush running when it arrives never answers it; the callers that arrive while one runs share the next. A FUA write,
@@ -336,7 +336,7 @@ impl WriteCache<Active> {
         use glidefs_kernels::durability::{FlushStep, flush_next, flush_plan};
         // The plan and its syncs run under the rotation gate: a rotation (the data-file write lock) cannot move acknowledged writes
         // from the active file to the rotated file between the two.
-        let df = self.inner.data_file.read();
+        let df = self.inner.for_sync();
         let rotated = self.inner.flushing_file.lock().clone();
         let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
         let mut left = flush_plan(
@@ -648,7 +648,12 @@ impl WriteCache<Active> {
                 Ok(())
             }
             Err(crate::head::Decided::Head(crate::head::Error::Fenced { stored })) => {
-                warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
+                if held == 0 {
+                    // The first open here of a volume another writer has attached: the attach that asked for it brings its token next.
+                    info!(export = %self.inner.export_name, stored, "this node holds no token for the volume: no guest write until an attach brings one");
+                } else {
+                    warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
+                }
                 self.latch_fenced_by_newer_owner();
                 Ok(())
             }
@@ -1474,7 +1479,7 @@ impl WriteCache<Active> {
                 let state = std::cell::Cell::new((0u64, false));
                 // The data file first, then the WAL guard: the order every writer takes them in. The other way round, a rotation or materialization
                 // queued for the data file waits on writers that wait on this guard, and this waits behind it.
-                let df = inner.data_file.read();
+                let df = inner.for_sync();
                 inner.wal.exclusive_then_truncate(
                     || {
                         let before = inner.wal.len()?;
@@ -1630,8 +1635,15 @@ impl WriteCache<Active> {
         let active_path = self.inner.config.data_path();
         let flushing_path = self.inner.config.flushing_path();
 
+        // A pending directory change is synced here, beside guest I/O: a directory fsync waits for the journal, which a busy disk makes slow. A
+        // failure is not lost: the change stays pending, and the verdict below tries again and refuses the rotation.
+        let pending = self.inner.dir_epoch.load(Ordering::Acquire);
+        if pending > self.inner.dir_synced_epoch.load(Ordering::Acquire) {
+            let _ = self.inner.sync_cache_dir(pending);
+        }
+
         // === Single write lock: everything below is atomic w.r.t. I/O ===
-        let mut data_file_guard = self.inner.data_file.write();
+        let mut data_file_guard = self.inner.drain();
 
         // The rename below replaces whatever is at the flushing path, and a flushing file is the only copy of a claimed block's bytes until the
         // store has them. Refuse here, before anything is written or flagged, whoever the caller is: the kernel's verdict over the handle and
@@ -1642,7 +1654,7 @@ impl WriteCache<Active> {
             let held = self.inner.flushing_file.lock().is_some() || flushing_path.try_exists()?;
             // A directory change not yet covered by a directory fsync (the unlink of the last flushing file, a rename) is synced before the
             // marker below is rewritten: a crash that loses the unlink would leave the old flushing file beside the new marker (finding F1).
-            // The directory fsync runs under the lock (a few ms, only when a change is pending); when it fails the rotation does not run:
+            // The directory fsync runs under the lock only when the one above failed or a change came since; when it fails the rotation does not run:
             // counted and returned, and the next flush retries it before anything else.
             let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
             match rotate_verdict(
@@ -1747,7 +1759,7 @@ impl WriteCache<Active> {
         self.inner.rotated_synced.store(false, Ordering::Release);
 
         // Swap file handle: new active file goes into the RwLock.
-        let old_file = std::mem::replace(&mut *data_file_guard, new_file);
+        let old_file = data_file_guard.swap(new_file);
 
         // No block data copy needed. The flushing file preserves block data.
 

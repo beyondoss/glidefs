@@ -145,7 +145,8 @@ impl WriteCache<Active> {
         let start_block = offset / block_size;
         let end_block = (end - 1) / block_size;
 
-        let df = self.inner.data_file.write();
+        let drained = self.inner.drain();
+        let df = drained.file();
         // Claim-identity + state check and the pwrite are one critical
         // section: `if_valid` holds the claim map, so a bypassing
         // NOT_PRESENT→CLEAN (which invalidates first, flips second) can
@@ -164,14 +165,14 @@ impl WriteCache<Active> {
                     return Ok(false);
                 }
                 let landed = super::order::Promoted::claimed(claim).land(|| {
-                    self.inner.write_data(&df, data, offset)?;
+                    self.inner.write_data(df, data, offset)?;
                     self.inner.capture_page_crcs(offset, data);
                     Ok(())
                 })?;
                 let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
                 Ok(true)
             })?;
-        drop(df);
+        drop(drained);
         Ok(landed)
     }
 
