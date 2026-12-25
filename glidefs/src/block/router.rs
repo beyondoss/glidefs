@@ -1088,6 +1088,9 @@ pub struct ExportRouter {
     /// Test seam (`test-utils` and unit tests only): every kernel device removal and shutdown fails while set.
     #[cfg(any(test, feature = "test-utils"))]
     device_fault: std::sync::atomic::AtomicBool,
+    /// Test-only: a sync of the cache directory fails.
+    #[cfg(test)]
+    dir_sync_fault: std::sync::atomic::AtomicBool,
     /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
     local_file_remove_failures: AtomicU64,
 
@@ -1617,6 +1620,8 @@ impl ExportRouter {
             ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            dir_sync_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
             node_holder: parking_lot::Mutex::new(node_holder),
@@ -7537,9 +7542,26 @@ impl ExportRouter {
             }
         }
         if glidefs_kernels::export_lifecycle::local_files_done(failed) {
+            // On disk before the caller answers: a reset within seconds of an unsynced unlink brings the files back, and a purged volume has no
+            // head to say what they are and nobody who will delete it again (`head_absent`, withheld for ever). Not skipped when nothing was
+            // removed: the files may be gone by an earlier try whose sync failed.
+            self.sync_cache_dir()?;
             return Ok(guard);
         }
         Err(RouterError::Io(first.unwrap_or_else(|| std::io::Error::other("a local file could not be removed"))))
+    }
+
+    /// Make every removal in the cache directory so far survive a power loss. A directory that is not there holds nothing.
+    fn sync_cache_dir(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.dir_sync_fault.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected directory sync fault"));
+        }
+        match std::fs::File::open(&self.cache_dir) {
+            Ok(dir) => dir.sync_all(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// [`Self::remove_local_files`] for a path that returns nothing (the unwind of a failed create, a handoff forget): a file left behind is
@@ -10704,6 +10726,26 @@ mod tests {
         std::fs::remove_dir(&stuck).unwrap();
         router.purge_export("stuck-file", 0, 0).await.expect("the retry finds every file removable");
         assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_none());
+        assert_eq!(router.owed_cleanups(), 0);
+    }
+
+    /// A purge is answered only once the removal of the local files is on disk. Without the sync a hard reset seconds after the DELETE was
+    /// answered brought the files back over a head that was gone, and the node withheld the volume for ever (`head_absent`).
+    #[tokio::test]
+    async fn a_purge_is_not_done_until_the_removal_of_its_files_is_synced() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol"), false, None, None).await.unwrap();
+
+        router.dir_sync_fault.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            // The second try finds no file to remove, and still may not answer without the sync.
+            router.purge_export("vol", 0, 0).await.expect_err("the removal is not on disk");
+            assert!(!temp_dir.path().join("vol.cache").exists());
+            assert_eq!(router.owed_cleanups(), 1, "what is left of the purge is owed");
+        }
+        router.dir_sync_fault.store(false, Ordering::Relaxed);
+        router.purge_export("vol", 0, 0).await.expect("the retry finishes the purge");
         assert_eq!(router.owed_cleanups(), 0);
     }
 
