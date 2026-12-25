@@ -11,6 +11,8 @@
 //! * Directory changes reach the disk in the order they were made (ext4 `data=ordered` and xfs journal metadata in order: kernel
 //!   `Documentation/filesystems/ext4/journal.rst`, `xfs-delayed-logging-design.rst`). After a power cut a prefix of them happened, and a directory
 //!   `fsync` commits every change up to the last one of that directory.
+//! * An `msync(MS_SYNC)` of a mapping is a sync of the file up to the mapping's end and no further (`mm/msync.c` calls `vfs_fsync_range` with the
+//!   mapped range): a write past that end stays unsynced, and the part of one that straddles it.
 //! * A rename over an existing name is one change: afterwards the name holds the old file or the new one, never neither (`rename(2)`).
 //! * Of the writes not yet synced any subset survives, each torn at 512 bytes, the only size a disk writes whole. The page cache hands the disk a
 //!   sector as it is then, with every earlier write to it: a write that survives in a sector is never there without the ones before it.
@@ -325,6 +327,27 @@ impl Change {
             Change::Zero { grow: false, .. } => size,
             Change::Extend(to) => size.max(*to),
             Change::Resize(to) => *to,
+        }
+    }
+
+    /// Keep the part of it before `end`, and return the part behind, if both have bytes.
+    fn split_off(&mut self, end: u64) -> Option<Change> {
+        let (from, to) = self.range()?;
+        if end <= from || to <= end {
+            return None;
+        }
+        match self {
+            Change::Write { data, .. } => {
+                let (before, behind) = data.split_at((end - from) as usize);
+                let behind = Change::Write { off: end, data: behind.into() };
+                *data = before.into();
+                Some(behind)
+            }
+            Change::Zero { len, grow, .. } => {
+                *len = end - from;
+                Some(Change::Zero { off: end, len: to - end, grow: *grow })
+            }
+            Change::Resize(_) | Change::Extend(_) => None,
         }
     }
 
@@ -774,8 +797,8 @@ impl State {
         Some((v.sync_failed.clone()?, path.strip_prefix(root).expect("a file of this disk").to_path_buf()))
     }
 
-    /// The sync through `o` that began at `covers` is over; `fails` if writing back did. Whether it answers `EIO`.
-    pub fn sync_ends(&mut self, o: Open, covers: u64, fails: bool) -> bool {
+    /// The sync through `o` of the file up to `end` that began at `covers` is over; `fails` if writing back did. Whether it answers `EIO`.
+    pub fn sync_ends(&mut self, o: Open, covers: u64, end: u64, fails: bool) -> bool {
         let at = o.at;
         let mut eio = fails;
         let v = &mut self.volumes[at.disk];
@@ -785,20 +808,42 @@ impl State {
                     errors.record();
                 }
                 eio = errors.check_and_advance(self.told.entry(o.description).or_default());
-                let n = pending.partition_point(|(seq, _)| *seq <= covers);
+                let later = pending.split_off(pending.partition_point(|(seq, _)| *seq <= covers));
+                let mut begun = Vec::with_capacity(pending.len());
+                for (seq, mut c) in pending.drain(..) {
+                    let behind = c.split_off(end);
+                    begun.push((seq, c));
+                    begun.extend(behind.map(|c| (seq, c)));
+                }
+                let behind = |c: &Change| c.range().is_some_and(|(from, _)| from >= end);
                 if fails {
                     let mut size = durable.len;
-                    for (_, c) in &mut pending[..n] {
+                    for (_, c) in &mut begun {
                         let next = c.size_after(size);
-                        if c.range().is_some() {
+                        if c.range().is_some() && !behind(c) {
                             *c = Change::Extend(next);
                             *lost = true;
                         }
                         size = next;
                     }
                 } else {
-                    pending.drain(..n).for_each(|(_, c)| c.apply(durable));
+                    let mut left: Vec<(u64, Change)> = Vec::new();
+                    for (seq, c) in begun {
+                        if behind(&c) {
+                            left.push((seq, c));
+                            continue;
+                        }
+                        // What a cut took off the file is not written back later.
+                        if let Change::Resize(to) = c {
+                            left.iter_mut().for_each(|(_, c)| drop(c.split_off(to)));
+                            left.retain(|(_, c)| c.range().is_some_and(|(from, _)| from < to));
+                        }
+                        c.apply(durable);
+                    }
+                    begun = left;
                 }
+                begun.extend(later);
+                *pending = begun;
             }
             Node::Dir { .. } => {
                 if let Some(last) = v.journal.iter().rposition(|(seq, c)| !fails && *seq <= covers && c.touches(at.node)) {

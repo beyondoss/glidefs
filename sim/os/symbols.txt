@@ -53,6 +53,8 @@ flock : hooked
 ioctl : hooked
 mmap : hooked
 mmap64 : hooked
+munmap : hooked
+msync : hooked
 pwrite64 : hooked
 pwrite : hooked
 writev : hooked
@@ -197,7 +199,6 @@ calloc : harmless as malloc
 realloc : harmless as malloc
 free : harmless as malloc
 posix_memalign : harmless as malloc
-munmap : harmless as mmap
 mprotect : harmless as mmap
 madvise : harmless advice about pages
 bcmp : harmless reads memory

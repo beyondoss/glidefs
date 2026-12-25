@@ -26,6 +26,7 @@ const STORIES: &[(&str, Story)] = &[
     ("failed_sync", failed_sync),
     ("failed_sync_is_told_to_every_open_file", failed_sync_is_told_to_every_open_file),
     ("write_during_sync", write_during_sync),
+    ("sync_of_a_mapping", sync_of_a_mapping),
     ("zeroed_ranges", zeroed_ranges),
     ("full", full),
     ("wipe", wipe),
@@ -44,7 +45,7 @@ const STORIES: &[(&str, Story)] = &[
 /// Stories that must end the process, and what it must say.
 const FATAL: &[(&str, Story, &str)] = &[
     ("unseen_change", unseen_change, "changed behind the disk's back"),
-    ("shared_mapping", shared_mapping, "a shared mapping of a writable descriptor"),
+    ("shared_mapping", shared_mapping, "a shared writable mapping"),
     ("blocking_lock", blocking_lock, "a blocking flock that must wait"),
     ("rename_out", rename_out, "a rename into or out of the disk"),
     ("record_lock", record_lock, "an fcntl lock"),
@@ -386,6 +387,54 @@ fn write_during_sync() -> String {
         got.len()
     });
     assert_eq!(seen, BTreeSet::from([512, 1024]), "what was written meanwhile is not covered");
+    String::new()
+}
+
+/// `msync` of the first `len` bytes, as GlideFS syncs its cache file.
+fn sync_mapped(f: &File, len: usize) -> std::io::Result<()> {
+    // SAFETY: a new read-only mapping of an open file, unmapped before it returns; nothing goes through it.
+    unsafe {
+        let map = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0);
+        assert_ne!(map, libc::MAP_FAILED);
+        let synced = if libc::msync(map, len, libc::MS_SYNC) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+        assert_eq!(libc::munmap(map, len), 0);
+        synced
+    }
+}
+
+/// It covers the file up to its end, in whole pages: one write across that end is durable before it and not behind it.
+fn sync_of_a_mapping() -> String {
+    let seen = over_disks(64, |dir, disk| {
+        let f = durable(&dir.join("f"), &[1; 8192]);
+        f.write_all_at(&[2; 8192], 0).expect("writes");
+        sync_mapped(&f, 100).expect("syncs");
+        disk.power_loss();
+        let got = read(&dir.join("f")).expect("there");
+        assert_eq!(got[..4096], [2; 4096], "covered");
+        got[4096..].contains(&1)
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]), "what lies behind the mapping is not covered");
+
+    let (dir, disk) = disk();
+    let path = dir.path().join("f");
+    let f = durable(&path, &[1; 8192]);
+    f.write_all_at(&[2; 8192], 0).expect("writes");
+    disk.fail_syncs(1);
+    assert_eq!(sync_mapped(&f, 4096).expect_err("fails").raw_os_error(), Some(libc::EIO));
+    f.sync_data().expect("told once");
+    disk.power_loss();
+    let got = read(&path).expect("there");
+    assert_eq!((&got[..4096], &got[4096..]), (&[1; 4096][..], &[2; 4096][..]), "only what the failed sync covered is lost");
+
+    let f = durable(&path, &[1; 8192]);
+    f.write_all_at(&[2; 8192], 0).expect("writes");
+    f.set_len(4096).expect("cuts");
+    f.set_len(8192).expect("grows");
+    sync_mapped(&f, 4096).expect("syncs");
+    f.sync_data().expect("syncs");
+    disk.power_loss();
+    let got = read(&path).expect("there");
+    assert_eq!((&got[..4096], &got[4096..]), (&[2; 4096][..], &[0; 4096][..]), "what a cut took does not come back");
     String::new()
 }
 

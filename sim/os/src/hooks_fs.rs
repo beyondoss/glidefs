@@ -7,12 +7,14 @@
 //! These are the file symbols the binary imports (`nm -D`). `rustix` is built with `use-libc` so that `tempfile`'s renames and `fs4`'s locks are
 //! among them and not raw syscalls.
 #![allow(clippy::missing_safety_doc)]
-use crate::disk::{At, Change, DirChange, Numbered, PAGE, state};
+use crate::disk::{At, Change, DirChange, Numbered, Open, PAGE, state};
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 fn sys(n: i64, a: [i64; 6]) -> i64 {
     // SAFETY: every caller passes on the arguments of the libc call it stands for, or its own live buffers.
@@ -484,13 +486,44 @@ unsafe extern "C" fn ioctl(fd: c_int, request: libc::c_ulong, arg: i64) -> c_int
     errno_result(sys(libc::SYS_ioctl, [i64::from(fd), request as i64, arg, 0, 0, 0])) as c_int
 }
 
-/// A shared writable mapping changes a file with no call to see.
+/// A shared mapping of a tracked file, by the address it lies at.
+#[derive(Clone, Copy)]
+struct Mapping {
+    addr: usize,
+    len: usize,
+    fd: c_int,
+    file: Open,
+    off: u64,
+}
+
+/// The live ones. A fixed table: an allocator unmaps too, so nothing may allocate under this lock.
+static MAPPINGS: Mutex<[Option<Mapping>; 256]> = Mutex::new([None; 256]);
+/// How many there are, so that every other `munmap` costs one load.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn mappings() -> MutexGuard<'static, [Option<Mapping>; 256]> {
+    MAPPINGS.lock().expect("the table of mappings is whole")
+}
+
+/// A shared writable mapping changes a file with no call to see. A read-only one is remembered for its `msync`.
 unsafe fn map(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: off_t) -> *mut c_void {
     let shared = fd >= 0 && flags & libc::MAP_SHARED != 0;
-    if shared && enter(|_| tracked(fd)).flatten().is_some() && status_flags(fd) & libc::O_ACCMODE != libc::O_RDONLY {
-        refuse("a shared mapping of a writable descriptor");
+    let file = if shared { enter(|_| state().fds.get(&fd).copied()).flatten() } else { None };
+    if file.is_some() && prot & libc::PROT_WRITE != 0 {
+        refuse("a shared writable mapping");
     }
-    errno_result(sys(libc::SYS_mmap, [addr as i64, len as i64, i64::from(prot), i64::from(flags), i64::from(fd), off])) as *mut c_void
+    let r = sys(libc::SYS_mmap, [addr as i64, len as i64, i64::from(prot), i64::from(flags), i64::from(fd), off]);
+    if let Some(file) = file
+        && r > 0
+    {
+        let new = Mapping { addr: r as usize, len, fd, file, off: off as u64 };
+        match mappings().iter_mut().find(|m| m.is_none()) {
+            Some(free) => *free = Some(new),
+            None => refuse("one more mapping than the table holds"),
+        }
+        MAPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    errno_result(r) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
@@ -503,6 +536,20 @@ unsafe extern "C" fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_
 unsafe extern "C" fn mmap64(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: off_t) -> *mut c_void {
     // SAFETY: the caller's arguments, unchanged.
     unsafe { map(addr, len, prot, flags, fd, off) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn munmap(addr: *mut c_void, len: size_t) -> c_int {
+    if MAPPED.load(Ordering::Relaxed) > 0 {
+        let (from, to) = (addr as usize, addr as usize + len);
+        for slot in mappings().iter_mut() {
+            if slot.is_some_and(|m| m.addr < to && from < m.addr + m.len) {
+                *slot = None;
+                MAPPED.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    errno_result(sys(libc::SYS_munmap, [addr as i64, len as i64, 0, 0, 0, 0])) as c_int
 }
 
 // --- data ---
@@ -681,27 +728,45 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
 
 // --- syncs ---
 
-fn sync(n: i64, fd: c_int) -> c_int {
-    let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
+/// Sync the file `find` names (its descriptor and open file, and how far) as call `n` does; `None` if it names none of a disk's.
+fn sync_to(n: i64, find: impl FnOnce() -> Option<(c_int, Open, u64)>) -> Option<i64> {
     let mut failed = None;
-    let r = on_fd(fd, |c, at| {
+    let r = enter(|c| {
+        let (fd, o, end) = find()?;
         c.preempt(Event::Sync, n as u64);
-        let (o, (covers, takes, fails)) = {
-            let mut s = state();
-            (s.fds[&fd], s.sync_begins(at.disk))
-        };
+        let (covers, takes, fails) = state().sync_begins(o.at.disk);
         let until = c.now() + takes;
         c.block(Wait::Sleep, Some(until));
         if fails {
             let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).expect("an open descriptor");
-            failed = state().sync_failed(at.disk, &path);
+            failed = state().sync_failed(o.at.disk, &path);
         }
-        if state().sync_ends(o, covers, fails) { i64::from(-libc::EIO) } else { 0 }
-    });
+        Some(if state().sync_ends(o, covers, end, fails) { i64::from(-libc::EIO) } else { 0 })
+    })
+    .flatten();
     if let Some((tell, path)) = failed {
         tell(&path);
     }
-    errno_result(r.unwrap_or_else(call)) as c_int
+    r
+}
+
+fn sync(n: i64, fd: c_int) -> c_int {
+    let r = sync_to(n, || state().fds.get(&fd).map(|o| (fd, *o, u64::MAX)));
+    errno_result(r.unwrap_or_else(|| sys(n, [i64::from(fd), 0, 0, 0, 0, 0]))) as c_int
+}
+
+/// A sync of the file from its start to the end of the range, in whole pages.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int {
+    let r = sync_to(libc::SYS_msync, || {
+        let from = addr as usize;
+        let m = mappings().iter().flatten().find(|m| (m.addr..m.addr + m.len).contains(&from)).copied()?;
+        if from != m.addr || m.off != 0 || len > m.len || flags != libc::MS_SYNC {
+            refuse("an msync that is not MS_SYNC from the start of the file");
+        }
+        Some((m.fd, m.file, (len as u64).next_multiple_of(PAGE)))
+    });
+    errno_result(r.unwrap_or_else(|| sys(libc::SYS_msync, [addr as i64, len as i64, i64::from(flags), 0, 0, 0]))) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -950,7 +1015,7 @@ pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
 }
 
 pub(crate) fn assert_linked() {
-    let ours: [(usize, usize, &str); 21] = [
+    let ours: [(usize, usize, &str); 23] = [
         (readv as *const () as usize, libc::readv as *const () as usize, "readv"),
         (read as *const () as usize, libc::read as *const () as usize, "read"),
         (pread64 as *const () as usize, libc::pread64 as *const () as usize, "pread64"),
@@ -962,6 +1027,8 @@ pub(crate) fn assert_linked() {
         (ftruncate64 as *const () as usize, libc::ftruncate64 as *const () as usize, "ftruncate64"),
         (fallocate as *const () as usize, libc::fallocate as *const () as usize, "fallocate"),
         (fsync as *const () as usize, libc::fsync as *const () as usize, "fsync"),
+        (msync as *const () as usize, libc::msync as *const () as usize, "msync"),
+        (munmap as *const () as usize, libc::munmap as *const () as usize, "munmap"),
         (fdatasync as *const () as usize, libc::fdatasync as *const () as usize, "fdatasync"),
         (rename as *const () as usize, libc::rename as *const () as usize, "rename"),
         (unlinkat as *const () as usize, libc::unlinkat as *const () as usize, "unlinkat"),

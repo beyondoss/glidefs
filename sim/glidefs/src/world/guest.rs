@@ -181,7 +181,7 @@ impl Device {
             Err(errno) => return errno,
         };
         let length = data.len() as u32;
-        let written = write_pages(hold.gate().as_raw_fd_for_ublk_zc(), offset, data);
+        let written = write_pages(hold.gate().write_fd(offset, u64::from(length)), offset, data);
         let result = completion_kernel::finish(completion_kernel::on_chunk(completion_kernel::start(length), length, written));
         if result < 0 {
             eio("WRITE_FIXED", (written, length));
