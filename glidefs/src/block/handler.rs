@@ -1556,12 +1556,6 @@ impl BlockHandler {
     // ublk zero-copy bridge methods
     // ========================================================================
 
-    /// Get the raw fd of the data file (for io_uring fixed-file registration).
-    #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn data_file_raw_fd(&self) -> std::os::unix::io::RawFd {
-        self.cache.inner().data_file_fd()
-    }
-
     /// Under-gate check: is every block in `[start_block, end_block]`
     /// currently DIRTY, with no flush rotation in progress? Used by the
     /// ZC read hot path to confirm a `LocalSsd` plan is safe to submit
