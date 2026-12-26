@@ -108,8 +108,6 @@ pub struct FlushStats {
     pub blocks_cross_deduped: usize,
     /// Number of pack objects uploaded.
     pub packs_uploaded: usize,
-    /// Number of pack uploads skipped (content-addressed pack already exists).
-    pub packs_skipped: usize,
     /// Total bytes uploaded to S3.
     pub bytes_uploaded: u64,
     /// Chunk indices that gained a pack this flush cycle (i.e. were written).
@@ -134,7 +132,6 @@ impl FlushStats {
             crc_unique_blocks,
             blocks_cross_deduped,
             packs_uploaded,
-            packs_skipped,
             bytes_uploaded,
             touched_chunks,
             rotation_blocked,
@@ -148,7 +145,6 @@ impl FlushStats {
         self.crc_unique_blocks += crc_unique_blocks;
         self.blocks_cross_deduped += blocks_cross_deduped;
         self.packs_uploaded += packs_uploaded;
-        self.packs_skipped += packs_skipped;
         self.bytes_uploaded += bytes_uploaded;
         self.touched_chunks.extend(touched_chunks);
         self.rotation_blocked |= rotation_blocked;

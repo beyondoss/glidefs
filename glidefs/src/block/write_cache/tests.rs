@@ -4192,6 +4192,30 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     }
 }
 
+/// A pack is named by its content and by the slot of the commit that follows, and while commits fail the slot stays: a block that goes back to
+/// the bytes it had two passes ago gets a name the manifest already holds, under the pack of the pass between. The newest bytes win
+/// (`mut_repeated_pack_not_named`: the write is lost).
+#[tokio::test]
+async fn a_block_that_returns_to_earlier_bytes_while_commits_fail_is_not_lost() {
+    for back in [0x00u8, 0xAA] {
+        let toggle = Arc::new(toggle::ToggleStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false), heads_only: true });
+        let h = V2Harness::with_store(1024 * 1024, 4096, toggle.clone()).await;
+        h.cache.write(0, &[0x11; 4096]).unwrap();
+        h.flush().await;
+        toggle.fail.store(true, Ordering::Relaxed);
+        for byte in [back, 0x22] {
+            h.cache.write(0, &[byte; 4096]).unwrap();
+            h.try_flush().await.expect_err("the commit fails");
+        }
+        h.cache.write(0, &[back; 4096]).unwrap();
+        toggle.fail.store(false, Ordering::Relaxed);
+        h.flush().await;
+        assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 0, "the block was uploaded and evicted");
+        let got = h.read(0, 4096).await;
+        assert!(got.iter().all(|&b| b == back), "wrote {back:#x} last, read {:#x}", got[0]);
+    }
+}
+
 /// The store of the failed-flush tests.
 mod toggle {
     use async_trait::async_trait;
@@ -4202,11 +4226,12 @@ mod toggle {
     use std::sync::atomic::{AtomicBool, Ordering};
     use object_store::memory::InMemory;
 
-    /// An object store whose writes fail while `fail` is set.
+    /// An object store whose writes (`heads_only`: only those of a volume's head, so packs go through) fail while `fail` is set.
     #[derive(Debug)]
     pub(super) struct ToggleStore {
         pub(super) inner: InMemory,
         pub(super) fail: AtomicBool,
+        pub(super) heads_only: bool,
     }
     impl std::fmt::Display for ToggleStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4216,14 +4241,14 @@ mod toggle {
     #[async_trait]
     impl ObjStore for ToggleStore {
         async fn put_opts(&self, p: &object_store::path::Path, d: PutPayload, o: PutOptions) -> ObjectStoreResult<PutResult> {
-            if self.fail.load(Ordering::Relaxed) {
+            if self.fail.load(Ordering::Relaxed) && (!self.heads_only || p.as_ref().contains("/h/")) {
                 Err(object_store::Error::Generic { store: "ToggleStore", source: "fail".into() })
             } else {
                 self.inner.put_opts(p, d, o).await
             }
         }
         async fn put_multipart_opts(&self, p: &object_store::path::Path, o: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
-            if self.fail.load(Ordering::Relaxed) {
+            if self.fail.load(Ordering::Relaxed) && !self.heads_only {
                 Err(object_store::Error::Generic { store: "ToggleStore", source: "fail".into() })
             } else {
                 self.inner.put_multipart_opts(p, o).await
@@ -4262,7 +4287,7 @@ async fn a_write_after_a_block_is_given_back_survives_a_restart() {
     for skipped in [true, false] {
         let dir = TempDir::new().unwrap();
         let config = bottomless_config(dir.path());
-        let toggle = Arc::new(ToggleStore { inner: object_store::memory::InMemory::new(), fail: AtomicBool::new(false) });
+        let toggle = Arc::new(ToggleStore { inner: object_store::memory::InMemory::new(), fail: AtomicBool::new(false), heads_only: false });
         let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
         let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
@@ -4311,7 +4336,7 @@ async fn a_failed_flush_gives_its_blocks_back_beside_a_write_in_flight() {
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
-    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
+    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false), heads_only: false });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
     let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
@@ -4368,7 +4393,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
-    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
+    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false), heads_only: false });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
     let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
@@ -4552,7 +4577,6 @@ async fn test_content_addressed_pack_id_dedup() {
     let stats2 = h.flush().await;
     assert_eq!(stats2.blocks_cross_deduped, 1);
     assert_eq!(stats2.packs_uploaded, 0);
-    assert_eq!(stats2.packs_skipped, 0, "no pack built → nothing to skip at pack level");
 }
 
 /// Three sequential flushes: verify dedup state propagates across
