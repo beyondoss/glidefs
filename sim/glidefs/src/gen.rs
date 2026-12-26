@@ -1445,10 +1445,11 @@ impl Gen {
             }
             // Published blocks are deleted one after another while a new daemon takes over: some of the deletes arrive as the old one hands over.
             Shape::TrimHandoff => {
-                let n = 4 + self.below(5);
+                // Many, spread over the second a handoff takes: the moment it is for is a few milliseconds of it.
+                let n = 8 + self.below(25);
                 let at = self.region(n);
                 for b in 0..n {
-                    self.put(vol, at + b * BLOCK_PAGES, BLOCK_PAGES);
+                    self.put(vol, at + b * BLOCK_PAGES, 1);
                 }
                 self.call(vol, Control::Drain);
                 self.after(vol);
@@ -1456,7 +1457,7 @@ impl Gen {
                 let takeover = self.emit(Act::Chaos(fault));
                 for b in 0..n {
                     let when = if b == 0 { When::Began(takeover) } else { self.last() };
-                    let gap = self.below(30);
+                    let gap = self.below(70);
                     self.upon(when, gap, Act::Guest(vol, Io::Zero { page: at + b * BLOCK_PAGES, pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] }));
                 }
                 self.now += 3500;
