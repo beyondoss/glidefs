@@ -89,6 +89,9 @@ pub struct PackIndexCache {
     inner: HybridCache<u128, CachedPackIndex>,
     /// `Some` until `Drop` hands it to the closing thread.
     runtime: Option<OwnedRuntime>,
+    /// The simulator: nothing is kept, as in a cache whose every entry is evicted before it is read again.
+    #[cfg(feature = "test-utils")]
+    keeps_nothing: bool,
     /// Tests: while set, every read answers an error, as a failing disk tier does.
     #[cfg(test)]
     read_fails: std::sync::atomic::AtomicBool,
@@ -232,6 +235,8 @@ impl PackIndexCache {
         Ok(Self {
             inner,
             runtime: Some(runtime),
+            #[cfg(feature = "test-utils")]
+            keeps_nothing: false,
             #[cfg(test)]
             read_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -269,7 +274,18 @@ impl PackIndexCache {
         self.inner.remove(&pack.cache_key());
     }
 
+    /// The simulator: this cache, keeping nothing.
+    #[cfg(feature = "test-utils")]
+    pub fn keeping_nothing(mut self) -> Self {
+        self.keeps_nothing = true;
+        self
+    }
+
     pub fn insert_entries(&self, pack: PackRef, entries: &[PackIndexEntry]) {
+        #[cfg(feature = "test-utils")]
+        if self.keeps_nothing {
+            return;
+        }
         self.inner
             .insert(pack.cache_key(), CachedPackIndex(Arc::from(entries)));
     }

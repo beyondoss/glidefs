@@ -31,6 +31,9 @@ pub struct Setup {
     pub path: GuestPath,
     /// `flush_threshold`, in blocks. `None`: production's default, which only a long story reaches.
     pub flush_blocks: Option<u16>,
+    /// The pack-index cache keeps nothing: every index is asked of the store each time, and may answer after a later one.
+    #[serde(default)]
+    pub forgets_indexes: bool,
 }
 
 /// `[metastore] backend`.

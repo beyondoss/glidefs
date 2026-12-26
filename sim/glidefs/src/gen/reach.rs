@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 102] = [
+const SITUATIONS: [(&str, &str); 103] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -45,6 +45,7 @@ const SITUATIONS: [(&str, &str); 102] = [
     // Two head stores, which fail apart from the objects.
     ("story with DynamoDB heads", ""),
     ("story with S3 heads", "s3 heads"),
+    ("story whose pack-index cache keeps nothing", "no indexes kept"),
     ("one store's link failed", "one store's link"),
     // Blessed bases.
     ("base blessed", ""),
@@ -157,7 +158,10 @@ pub fn unbuilt(plan: &Plan, history: &[Event]) -> BTreeSet<&'static str> {
                 }
             }
             What::Built(built) => {
-                let Setup { heads, path, flush_blocks } = plan.setup;
+                let Setup { heads, path, flush_blocks, forgets_indexes } = plan.setup;
+                if built.forgets_indexes != forgets_indexes {
+                    parts.insert("no indexes kept");
+                }
                 if built.heads != heads {
                     parts.insert("s3 heads");
                 }
@@ -659,6 +663,9 @@ impl Seen {
                     Heads::Dynamo => "story with DynamoDB heads",
                     Heads::S3 => "story with S3 heads",
                 });
+                if setup.forgets_indexes {
+                    self.hit("story whose pack-index cache keeps nothing");
+                }
             }
             What::Io { step, vol, on, io } => {
                 if matches!(io, Io::Zero { trim: true, .. }) && self.handing.contains(&on.node) {
@@ -845,7 +852,7 @@ mod tests {
 
     #[test]
     fn what_was_asked_and_not_built_is_named() {
-        let setup = Setup { heads: Heads::S3, path: GuestPath::ZeroCopy, flush_blocks: Some(2) };
+        let setup = Setup { heads: Heads::S3, path: GuestPath::ZeroCopy, flush_blocks: Some(2), forgets_indexes: false };
         let acts = [Act::Gc { grace_ms: 0 }, Act::Chaos(Fault::Kill { node: 1, down_ms: 1 }), Act::Chaos(Fault::Handoff { node: 0 })];
         let steps = acts.into_iter().zip(1..).map(|(act, id)| Step { id, gap_ms: 0, act, when: None }).collect();
         let plan = Plan { seed: 0, nodes: 1, setup, steps };
@@ -863,7 +870,7 @@ mod tests {
     fn every_part_a_situation_waits_for_can_be_named() {
         let parts = [
             "", "stale", "handoff", "stop", "failed reads", "flipped bits", "damaged replies", "one store's link", "collector kill", "s3 heads",
-            "zero copy", "flush threshold", "gc grace",
+            "zero copy", "flush threshold", "gc grace", "no indexes kept",
         ];
         for (what, part) in SITUATIONS {
             assert!(parts.contains(&part), "{what} waits for {part}");

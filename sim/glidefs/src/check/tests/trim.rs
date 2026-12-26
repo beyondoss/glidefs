@@ -98,6 +98,11 @@ fn a_full_disk_refuses_no_trim_of_whole_blocks() {
         h.answer(t, Answer::IoError("NoSpace".into()));
         if ok { legal(&h) } else { illegal(&h, "trim_refused_full_disk") }
     }
+    // The flush of a durable trim needs the disk.
+    let mut h = new();
+    let t = h.send(0, 0, Io::Zero { page: 0, pages: 2 * BLOCK_PAGES, trim: true, fua: true, cut: [0, 0] });
+    h.answer(t, Answer::IoError("NoSpace".into()));
+    legal(&h);
 }
 
 /// A volume with data in block 1 and a trimmed block 0, audited.

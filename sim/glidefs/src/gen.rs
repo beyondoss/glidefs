@@ -1204,34 +1204,73 @@ impl Gen {
                 let n = u32::from(threshold).max(2) + self.below(3);
                 let at = self.region(n + 3);
                 let block = |b: u32| at + b * BLOCK_PAGES;
-                for b in 0..n {
-                    self.put(vol, block(b), BLOCK_PAGES);
-                }
-                self.call(vol, Control::Drain);
-                self.after(vol);
-                for _ in 0..self.below(3) {
-                    let b = self.below(n as usize);
-                    let pages = 1 + self.below(8);
-                    self.put(vol, block(b), pages);
-                    self.call(vol, Control::Drain);
-                    self.after(vol);
-                }
+                // Half of them on a node that holds none of the packs' indexes: the compaction asks the store for them, which answers in any order,
+                // and takes long enough to be raced also when nothing is left alive. For that the chunk has more than 16 packs (with fewer, the
+                // count of the dead blocks loads the indexes first), none of them from a background flush, which would compact; and the flush that
+                // brings the compaction is of the other chunk, as a flush loads the indexes of the chunks it writes.
+                let cold = self.chance(50);
                 // All of them, or all but some. A compaction with live blocks left reads and writes the store, and can be raced.
-                let keep = if self.chance(20) { 0 } else { 1 + self.below(n as usize / 2) };
-                self.trim(vol, block(keep), (n - keep) * BLOCK_PAGES);
-                if self.chance(30) {
+                let keep = if self.chance(if cold { 50 } else { 20 }) { 0 } else { 1 + self.below(n as usize / 2) };
+                let mut node = node;
+                if cold {
+                    let alone = |g: &mut Self, page: u32, pages: u32, gone: bool| {
+                        if gone {
+                            g.trim(vol, page, pages);
+                        } else {
+                            g.put(vol, page, pages);
+                        }
+                        g.call(vol, Control::Drain);
+                        g.after(vol);
+                    };
+                    for b in 0..n {
+                        alone(self, block(b), BLOCK_PAGES, false);
+                    }
+                    for _ in 0..16 + self.below(3) {
+                        let (b, pages) = (self.below(2), 1 + self.below(8));
+                        alone(self, block(b), pages, false);
+                    }
+                    for b in keep..n {
+                        alone(self, block(b), BLOCK_PAGES, true);
+                    }
+                    if let Some(to) = self.other_node(node).filter(|_| self.chance(70)) {
+                        self.call(vol, Control::Detach);
+                        self.after(vol);
+                        self.call(vol, Control::Attach { on: to });
+                        self.after(vol);
+                        node = to;
+                    } else {
+                        let down_ms = 10 + self.below(500);
+                        self.emit(Act::Chaos(Fault::Kill { node, down_ms }));
+                        self.now += down_ms + 3000;
+                    }
+                } else {
+                    for b in 0..n {
+                        self.put(vol, block(b), BLOCK_PAGES);
+                    }
                     self.call(vol, Control::Drain);
                     self.after(vol);
+                    for _ in 0..self.below(3) {
+                        let b = self.below(n as usize);
+                        let pages = 1 + self.below(8);
+                        self.put(vol, block(b), pages);
+                        self.call(vol, Control::Drain);
+                        self.after(vol);
+                    }
+                    self.trim(vol, block(keep), (n - keep) * BLOCK_PAGES);
+                    if self.chance(30) {
+                        self.call(vol, Control::Drain);
+                        self.after(vol);
+                    }
                 }
                 // Enough dirty blocks for the background flush, which compacts. In the other chunk, or beside.
-                let elsewhere = if self.chance(50) { (at + CHUNK_PAGES) % VOLUME_PAGES } else { block(n) };
+                let elsewhere = if cold || self.chance(50) { (at + CHUNK_PAGES) % VOLUME_PAGES } else { block(n) };
                 let mut trigger = 0;
                 for b in 0..u32::from(threshold) + 1 {
                     trigger = self.put(vol, elsewhere + (b % 3) * BLOCK_PAGES + b / 3, 1);
                 }
                 // Writes, zeros and deletes while it runs, and drains to upload them beside it: the flush's own requests come first, then its.
                 for _ in 0..1 + self.below(4) {
-                    let when = When::Asked { step: trigger, by: node, nth: 1 + self.below(12) };
+                    let when = When::Asked { step: trigger, by: node, nth: 1 + self.below(if cold { 30 } else { 12 }) };
                     let b = self.below(n as usize + 1);
                     let io = match self.below(5) {
                         0 => Io::Zero { page: block(b), pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] },
@@ -1248,7 +1287,7 @@ impl Gen {
                 self.now += 500 + self.below(3000);
                 self.read_around(vol, at, (n + 1) * BLOCK_PAGES);
                 // From another disk, which has only the store.
-                if self.chance(40) {
+                if cold || self.chance(40) {
                     self.call(vol, Control::Drain);
                     self.after(vol);
                     let to = self.other_node(node).unwrap_or(node);
@@ -1273,7 +1312,13 @@ impl Gen {
                 let when = When::Asked { step: drain, by: node, nth: 1 + self.below(5) };
                 let b = self.below(n as usize);
                 let many = 1 + self.below((n - b) as usize);
-                let trim = Io::Zero { page: at + b * BLOCK_PAGES, pages: many * BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] };
+                // Sometimes zeros over a part of one instead: its other bytes are only in the file on its way up.
+                let trim = if self.chance(25) {
+                    let from = self.below(BLOCK_PAGES as usize - 8);
+                    Io::Zero { page: at + b * BLOCK_PAGES + from, pages: 1 + self.below(8), trim: false, fua: false, cut: [0, 0] }
+                } else {
+                    Io::Zero { page: at + b * BLOCK_PAGES, pages: many * BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] }
+                };
                 self.upon(when, 0, Act::Guest(vol, trim));
                 if self.chance(40) {
                     let page = at + b * BLOCK_PAGES + self.below(BLOCK_PAGES as usize - 4);
@@ -1298,13 +1343,15 @@ impl Gen {
                     }
                     _ => {}
                 }
-                let trim = self.trim(vol, at, n * BLOCK_PAGES);
-                let flushed = self.chance(40);
+                // Some must be durable as they are answered: then the power goes with nothing flushed after.
+                let fua = self.on(3) && self.chance(50);
+                let trim = self.emit(Act::Guest(vol, Io::Zero { page: at, pages: n * BLOCK_PAGES, trim: true, fua, cut: [0, 0] }));
+                let flushed = !fua && self.chance(40);
                 if flushed {
                     self.flush(vol);
                 }
-                let kind = self.pick(&[Kind::Kill, Kind::PowerLoss, Kind::Handoff, Kind::Stop]).expect("four kinds");
-                if self.profile.faults.contains(&kind) || self.chance(40) {
+                let kind = if fua { Kind::PowerLoss } else { self.pick(&[Kind::Kill, Kind::PowerLoss, Kind::Handoff, Kind::Stop]).expect("four kinds") };
+                if fua || self.profile.faults.contains(&kind) || self.chance(40) {
                     let fault = self.fault(kind, node);
                     let when = match self.below(4) {
                         0 => When::Began(trim),
@@ -1660,6 +1707,7 @@ fn setup(rng: &mut Rng) -> Setup {
         heads: [Heads::Dynamo, Heads::S3][rng.below(2)],
         path: [GuestPath::Handler, GuestPath::ZeroCopy][rng.below(2)],
         flush_blocks: (rng.below(5) != 0).then(|| 1 + rng.below(8) as u16),
+        forgets_indexes: rng.below(8) == 0,
     }
 }
 

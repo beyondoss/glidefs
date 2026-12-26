@@ -35,6 +35,7 @@ use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use glidefs::block::api::handle_request_for_test;
 use glidefs::block::handler::BlockHandler;
+use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::write_cache::{WriteCacheConfig, set_successor_passive};
 use glidefs::handoff::predecessor::{HandoffOutcome, Successor, run_predecessor_on};
@@ -783,13 +784,17 @@ impl Node {
         let (objects, cond_delete, heads) = (self.link.objects(), self.link.cond_delete(), self.link.metastore().await);
         // The router, with the production defaults.
         let nbd = nbd_config();
+        let pack_index_cache = match self.setup.forgets_indexes {
+            true => Some(Arc::new(PackIndexCache::open(&self.dir).await?.keeping_nothing())),
+            false => None,
+        };
         let config = RouterConfig {
             object_store: objects,
             db_path: super::DB.into(),
             cache_dir: self.dir.clone(),
             block_size: nbd.block_size(),
             clean_cache: Arc::new(SimpleBlockCache::new(16 << 20)),
-            pack_index_cache: None,
+            pack_index_cache,
             max_s3_uploads: nbd.max_s3_uploads(),
             max_s3_downloads: nbd.max_s3_downloads(),
             default_flush_threshold: self.setup.flush_blocks.map_or_else(|| nbd.flush_threshold(), usize::from),

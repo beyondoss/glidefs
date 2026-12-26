@@ -6,7 +6,8 @@
 //! * **A write beside a trim is not torn by it** (`trim_tore_a_write`): the pages a write and a trim of one block share all show the write, or all
 //!   show the trim.
 //! * **A trim asks the store for nothing** (`trim_asked_the_store`).
-//! * **A full disk refuses no trim of whole blocks** (`trim_refused_full_disk`).
+//! * **A full disk refuses no trim of whole blocks** (`trim_refused_full_disk`), except one that must be durable when it is answered (FUA): its
+//!   flush writes to the disk, and fails there as any flush does.
 //! * **What is stored is what is there**, of a drained and quiet volume: `stored_bytes` counts exactly the blocks that hold data
 //!   (`stored_bytes_counts_empty`, `stored_bytes_misses_data`), and once a compaction has looked at every chunk, a chunk with no data names no
 //!   pack (`empty_chunk_has_pack`).
@@ -28,8 +29,8 @@ struct Op {
     /// What a write's pages hold; `None` for a trim or a write of zeros.
     value: Option<Page>,
     trim: bool,
-    /// A trim of whole blocks and nothing else.
-    aligned: bool,
+    /// A trim of whole blocks and nothing else, that is not also a flush (FUA).
+    needs_no_room: bool,
     sent: Time,
     /// Answered, or its process died with it.
     ended: Option<Time>,
@@ -133,14 +134,14 @@ impl Trim {
             }
             Io::Flush => return,
         };
-        let aligned = match io {
-            Io::Zero { page, pages, trim: true, cut, .. } => {
+        let needs_no_room = match io {
+            Io::Zero { page, pages, trim: true, fua: false, cut } => {
                 let (offset, length) = zero_bytes(page, pages, cut);
                 offset % BLOCK_BYTES == 0 && u64::from(length) % BLOCK_BYTES == 0
             }
             _ => false,
         };
-        self.ops.insert(step, Op { on, value, trim, aligned, sent: self.now, ended: None, ok: false });
+        self.ops.insert(step, Op { on, value, trim, needs_no_room, sent: self.now, ended: None, ok: false });
         if let Some(value) = value {
             *self.values.entry(value).or_default() += 1;
         }
@@ -176,7 +177,7 @@ impl Trim {
             op.ok = *answer == Answer::Ok;
         }
         if let Answer::IoError(why) = answer
-            && op.aligned
+            && op.needs_no_room
             && (why.contains("NoSpace") || why.contains(&format!("errno {}", libc::ENOSPC)))
         {
             return Err(broken("trim_refused_full_disk", format!("step {step}: a trim of whole blocks was refused for want of room: {why}")));
