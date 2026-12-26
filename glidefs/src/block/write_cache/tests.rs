@@ -2500,6 +2500,21 @@ async fn test_bottomless_eviction_lifecycle() {
 
 /// Test 3: Re-dirty during flush.
 ///
+/// A block being flushed has its bytes in the flushing file and zeros in the active one: with no handle of that file a read fails, it does not
+/// answer the zeros.
+#[tokio::test]
+async fn a_block_being_flushed_from_a_file_that_is_not_open_is_an_error_not_zeros() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"acknowledged").unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(cache.inner.transition_dirty_to_syncing(0));
+    assert_eq!(&cache.read_local_block(0).unwrap()[..12], b"acknowledged", "read from the flushing file");
+    drop(cache.inner.flushing_file.lock().take());
+    assert!(cache.read_local_block(0).is_err(), "the active file has zeros there");
+}
+
 /// Write a block, manually rotate + CAS DIRTY->SYNCING, write the same block
 /// again (SYNCING->DIRTY via transition_to_dirty), verify the block stays DIRTY
 /// with the new data in the active file.
