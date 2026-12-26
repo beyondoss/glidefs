@@ -186,6 +186,8 @@ mut_export_leaves_before_the_final_sync = []
 mut_evict_before_manifest = []
 # A write to a SYNCING block leaves it SYNCING (the eviction drops the newer content): the same.
 mut_write_keeps_syncing = []
+# A zero block is left out of the pack although an older pack holds data for it: Verus red on `flush_kernel::already_stored`; `kernels/tests/trim_kernel.rs` `a_block_is_left_out_only_when_a_reader_finds_its_bytes`.
+mut_flush_leaves_an_emptied_block_out = []
 
 # An export whose definition is saved is kept whether or not its device is registered: Verus red on `attach_kernel::attach_fate`.
 mut_attach_keeps_deviceless = []
@@ -1079,6 +1081,16 @@ mut_zero_held_below_is_fenced = []
 
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []
+# An offset with a zero entry anywhere is left out, whatever was written since: Verus red on `compaction_kernel::plan`; `a_block_written_after_it_was_emptied_is_kept`.
+mut_compaction_zero_anywhere_drops = []
+# A newest zero entry is copied into the result: Verus red on `compaction_kernel::plan`; `a_newest_zero_entry_is_left_out`.
+mut_compaction_keeps_zero_entries = []
+# A chunk with no live entry still builds a pack: Verus red on `compaction_kernel::plan`; `a_chunk_with_nothing_left_builds_no_pack`.
+mut_compaction_empty_chunk_uploads = []
+# The oldest pack read stays named under the result, so a dropped zero entry uncovers it: Verus red on `compaction_kernel::swap_packs`; `a_swap_names_none_of_the_packs_it_replaced`.
+mut_compaction_swap_keeps_an_old_pack = []
+# A swap applies to a list that no longer starts with the packs read: Verus red on `compaction_kernel::swap_packs`; `a_swap_of_a_diverged_or_missing_list_aborts`.
+mut_compaction_swap_ignores_the_head = []
 # A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.
 mut_compaction_swap_drops_tail = []
 # A swap applies only to the exact list read (the liveness partner: a flush's append aborts it): Verus red on `compaction_kernel::swap_packs`; `a_swap_survives_an_append`.

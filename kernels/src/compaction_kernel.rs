@@ -4,47 +4,42 @@
 //! Compaction merges a chunk's delta packs into one base pack. The decisions in this module:
 //!
 //! * [`trigger`] / [`dead_exceeds`]: which chunks to compact (pack count over the threshold; or two packs or more, aged past the cooldown,
-//!   and a dead-entry ratio over the threshold). [`dead_entries`] counts the superseded entries.
-//! * [`merge_newest`], [`plan`]: which entries the result holds. The newest entry of every `chunk_offset` is in the result; a zero block
-//!   (`comp_length == 0`) is a tombstone that is kept, not fetched; an empty merge builds no pack.
+//!   and a dead-entry ratio over the threshold). [`dead_entries`] counts the entries no read needs: a newer entry has the offset, or the entry
+//!   is a zero block (`comp_length == 0`).
+//! * [`merge_newest`], [`plan`]: which entries the result holds: the newest entry of an offset, if it holds data. A newest entry that is a zero
+//!   block is left out: the result replaces every pack older than itself, so nothing is left for it to hide, and an offset no pack names
+//!   reads as zeros. A chunk with no live entry is [`Merged::Empty`]: no pack is built and the chunk leaves the manifest.
 //! * [`hash_matches`]: a fetched block is copied into the result only when its bytes hash to what the index says.
 //! * [`swap_packs`]: the manifest's compare-and-swap. The packs compaction read are replaced only when they are still the head of the chunk's
 //!   list; packs appended since stay named. [`released`]: the packs of the old list that the swapped list no longer names.
 //!
 //! What is proven (each `thm_` is a proof fn; the exec fns carry theirs in `ensures`), for every input and with no bound:
 //!
-//! * No live block is dropped. [`merge_newest`]: the winners are exactly the last occurrence of each offset, so every offset's newest entry
-//!   is in the result; [`plan`] puts each winner in exactly one of the tombstones and the fetches. [`swap_packs`] is `swap_spec`: the swapped
-//!   list is `new` then the packs appended since, so every pack the chunk names beyond the ones read stays named
-//!   ([`thm_a_swap_keeps_every_pack_appended_since`]).
+//! * No read changes. [`read`] is the lookup a reader does over a chunk's pack list (`read_locate`'s walk and its answer, over index entries).
+//!   [`thm_a_compaction_changes_no_read`]: it answers the same for every offset before and after the swap, over the whole list, packs
+//!   appended while the compaction ran included. It needs what [`plan`] ensures of the result ([`thm_the_planned_pack_holds_the_live_entries`])
+//!   and that a pack names an offset once (`pack_index::thm_an_admitted_index_is_ordered_and_tiles_the_data`).
+//! * Nothing dead is kept. [`thm_a_result_holds_no_dead_entry`]; and [`plan`] is `Empty` exactly when no entry is live.
+//! * It ends. A compacted chunk is not picked again until something is appended ([`thm_a_compacted_chunk_is_left_alone`]); an emptied one is
+//!   over every threshold ([`thm_an_emptied_chunk_is_over_every_threshold`]).
 //! * [`released`] is exactly the packs of the old list that the swapped list does not name (`released_spec`). A result may carry the content
-//!   id of an old pack (the merge of `[A, B]` where `B` rewrote every offset of `A` is `B`): that pack is in the swapped list and not in
-//!   `released`.
-//! * [`dead_entries`] is the number of entries a newer entry of the same offset supersedes (`dead_count`).
+//!   id of an old pack ([A, B] where B rewrote every offset of A merges to B): that pack stays named and is not released.
+//! * Liveness partners of the refusals: [`thm_a_skip_ends`], [`thm_an_append_never_aborts_a_swap`], [`thm_a_fresh_snapshot_swaps`].
 //!
-//! What is NOT proven here: when a pack may be deleted. The kernel names which packs this volume's manifest stops naming; whether a pack is
-//! still named by a snapshot, a fork child or a tag is decided by the collector from every root (`gc_liveness`), never by this module.
-//! Compaction itself deletes nothing.
+//! Not proven here: when a released pack may be deleted. The collector decides from every root; compaction deletes nothing.
 //!
-//! Liveness partners (each refusal has one). The fairness axioms are named; a ranking is the quantity that falls:
-//! * a chunk over the pack threshold is compacted, whatever the cooldown ([`thm_a_skip_ends`]); a chunk behind the cooldown is evaluated
-//!   once `cooldown - idle_age` cycles have passed. Axiom `A-cycles`: each flush cycle that does not write the chunk raises its `idle_age`
-//!   by one. Ranking: `cooldown - idle_age`.
-//! * a dead ratio over the threshold is compacted and one at or below it is not ([`dead_exceeds`] is an iff); a hash that is equal is
-//!   copied and one that differs is refused ([`hash_matches`] is an iff). These two verdicts are total functions of their inputs: no state to
-//!   rank.
-//! * a swap is refused only when the chunk's list no longer starts with the packs read (`swap_spec` is `None` exactly then). Appends never
-//!   refuse it ([`thm_an_append_never_aborts_a_swap`]) and a fresh snapshot of the list always applies ([`thm_a_fresh_snapshot_swaps`]).
-//!   Axiom `A-single-compactor`: one compaction of a chunk is in flight at a time (the flush scheduler awaits `compact_if_needed`, one
-//!   `compact_chunk` per chunk). Under it every refusal comes from the chunk having vanished and the retry reads a fresh snapshot; ranking:
-//!   the number of other swaps in flight, 0.
-//!
-//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `cargo test -p glidefs-kernels --features mut_x`):
-//! `mut_compaction_drops_newest` (the oldest entry of an offset wins the merge), `mut_compaction_swap_drops_tail` (a swap forgets the packs
-//! appended since), `mut_compaction_swap_needs_exact_list` (the liveness partner: a swap applies only to the exact list),
-//! `mut_compaction_dead_entries_zero` (no entry is ever dead), `mut_compaction_released_keeps_result` (a pack the result carries is released).
+//! Mutations (`scripts/verify-kernels.sh --features <m>` must go red; `kernels/tests/compaction_kernel.rs` too):
+//! `mut_compaction_drops_newest` (the oldest entry of an offset wins the merge), `mut_compaction_zero_anywhere_drops` (an offset with a zero
+//! entry anywhere is left out, whatever was written since), `mut_compaction_keeps_zero_entries` (a newest zero entry is kept),
+//! `mut_compaction_empty_chunk_uploads` (a chunk with nothing left still builds a pack), `mut_compaction_swap_drops_tail` (a swap forgets the packs
+//! appended since `old` was read), `mut_compaction_swap_keeps_an_old_pack` (the oldest pack stays named under the result),
+//! `mut_compaction_swap_ignores_the_head` (a swap applies to a list that no longer starts with `old`), `mut_compaction_swap_needs_exact_list`
+//! (a swap applies only to the exact list `old`, so a flush's append aborts it), `mut_compaction_dead_entries_zero` (no entry is ever dead),
+//! `mut_compaction_released_keeps_result` (a pack the result carries is released).
 
 use std::collections::HashMap;
+#[cfg(verus_only)]
+use crate::read_locate::{cold_location_spec, walk_spec, Cold, Index, Walk};
 use vstd::prelude::*;
 
 verus! {
@@ -284,132 +279,106 @@ pub fn merge_newest(offs: &[u32]) -> (w: Vec<usize>)
     w
 }
 
-/// The plan holds, at or after position `i`, the newest entry of `i`'s offset: a zero block among the tombstones, any other among the fetches.
-pub open spec fn planned(offs: Seq<u32>, comp: Seq<u32>, tomb: Seq<usize>, fetch: Seq<usize>, i: int) -> bool {
-    exists|j: int| #![trigger offs[j]] i <= j < offs.len() && offs[j] == offs[i]
-        && ((tomb.contains(j as usize) && comp[j] == 0) || (fetch.contains(j as usize) && comp[j] != 0))
+/// `i` is an entry a read needs: the newest of its offset, and it holds data (`comp[i] != 0`).
+pub open spec fn is_live(offs: Seq<u32>, comp: Seq<u32>, i: int) -> bool {
+    is_last(offs, i) && comp[i] != 0
 }
 
-/// A merge's plan: the winners that are zero blocks (kept as tombstones, nothing to fetch) and the winners to fetch from their source pack.
-/// Both hold positions into the flattened entries.
-pub struct Plan {
-    pub tombstones: Vec<usize>,
-    pub fetches: Vec<usize>,
+/// `w` lists, ascending, exactly the positions of the live entries.
+pub open spec fn lists_live(offs: Seq<u32>, comp: Seq<u32>, w: Seq<usize>) -> bool {
+    &&& forall|k: int| 0 <= k < w.len() ==> is_live(offs, comp, #[trigger] w[k] as int)
+    &&& forall|k: int, j: int| 0 <= k < j < w.len() ==> #[trigger] w[k] < #[trigger] w[j]
+    &&& forall|i: int| #[trigger] is_live(offs, comp, i) ==> w.contains(i as usize)
 }
 
-impl Plan {
-    /// Live blocks in the result.
-    pub fn live(&self) -> (n: usize)
-        requires
-            self.tombstones.len() + self.fetches.len() <= usize::MAX,
-        ensures
-            n == self.tombstones.len() + self.fetches.len(),
+/// What a merge leaves of a chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Merged {
+    /// No entry is live: the chunk leaves the manifest and no pack is built.
+    Empty,
+    /// The positions of the live entries, to copy into the new pack.
+    Pack(Vec<usize>),
+}
+
+#[cfg(feature = "mut_compaction_zero_anywhere_drops")]
+fn zero_anywhere(offs: &[u32], comp: &[u32], off: u32) -> bool
+    requires
+        offs.len() == comp.len(),
+{
+    let mut i: usize = 0;
+    while i < offs.len()
+        invariant
+            offs.len() == comp.len(),
+        decreases offs.len() - i,
     {
-        self.tombstones.len() + self.fetches.len()
+        if offs[i] == off && comp[i] == 0 {
+            return true;
+        }
+        i += 1;
     }
+    false
 }
 
-/// The plan of a chunk whose entries have the offsets `offs` and compressed lengths `comp` (`comp[i] == 0` is a zero block). Every offset's
-/// newest entry is in the plan exactly once: a zero block among the tombstones, any other among the fetches. A plan of nothing builds no pack.
-pub fn plan(offs: &[u32], comp: &[u32]) -> (p: Plan)
+/// The merge of a chunk whose entries have the offsets `offs` and compressed lengths `comp` (`comp[i] == 0` is a zero block), oldest pack first
+/// and in index order inside a pack.
+#[allow(clippy::len_zero)] // verus! exec code: the form Verus verifies
+pub fn plan(offs: &[u32], comp: &[u32]) -> (m: Merged)
     requires
         offs.len() == comp.len(),
     ensures
-        forall|k: int| 0 <= k < p.tombstones.len() ==> is_last(offs@, p.tombstones@[k] as int) && comp@[p.tombstones@[k] as int] == 0,
-        forall|k: int| 0 <= k < p.fetches.len() ==> is_last(offs@, p.fetches@[k] as int) && comp@[p.fetches@[k] as int] != 0,
-        forall|i: int| 0 <= i < offs.len() ==> #[trigger] planned(offs@, comp@, p.tombstones@, p.fetches@, i),
-        p.tombstones.len() + p.fetches.len() == 0 <==> offs.len() == 0,
-        p.tombstones.len() + p.fetches.len() <= offs.len(),
+        m is Empty <==> forall|i: int| !#[trigger] is_live(offs@, comp@, i),
+        m is Pack ==> lists_live(offs@, comp@, m->Pack_0@),
 {
-    let w = merge_newest(offs);
-    let mut tombstones: Vec<usize> = Vec::new();
-    let mut fetches: Vec<usize> = Vec::new();
+    let newest = merge_newest(offs);
+    let mut live: Vec<usize> = Vec::new();
     let mut k: usize = 0;
-    while k < w.len()
+    while k < newest.len()
         invariant
-            k <= w.len(),
+            k <= newest.len(),
             offs.len() == comp.len(),
-            forall|q: int| 0 <= q < w.len() ==> is_last(offs@, w@[q] as int),
-            forall|q: int| 0 <= q < w.len() - 1 ==> #[trigger] w@[q] < w@[q + 1],
-            forall|q: int| 0 <= q < tombstones.len() ==> is_last(offs@, tombstones@[q] as int) && comp@[tombstones@[q] as int] == 0,
-            forall|q: int| 0 <= q < fetches.len() ==> is_last(offs@, fetches@[q] as int) && comp@[fetches@[q] as int] != 0,
-            forall|q: int| 0 <= q < k ==> (tombstones@.contains(w@[q]) && comp@[w@[q] as int] == 0)
-                || (fetches@.contains(w@[q]) && comp@[w@[q] as int] != 0),
-            tombstones.len() + fetches.len() == k,
-        decreases w.len() - k,
+            forall|q: int| 0 <= q < newest.len() ==> is_last(offs@, #[trigger] newest@[q] as int),
+            forall|q: int| 0 <= q < newest.len() - 1 ==> #[trigger] newest@[q] < newest@[q + 1],
+            forall|q: int| 0 <= q < live.len() ==> is_live(offs@, comp@, #[trigger] live@[q] as int),
+            forall|q: int| 0 <= q < live.len() && k < newest.len() ==> #[trigger] live@[q] < newest@[k as int],
+            forall|q: int, j: int| 0 <= q < j < live.len() ==> #[trigger] live@[q] < #[trigger] live@[j],
+            forall|q: int| 0 <= q < k && comp@[newest@[q] as int] != 0 ==> live@.contains(#[trigger] newest@[q]),
+        decreases newest.len() - k,
     {
-        let i = w[k];
+        let i = newest[k];
         assert(is_last(offs@, i as int));
-        let ghost t0 = tombstones@;
-        let ghost f0 = fetches@;
-        if comp[i] == 0 {
-            tombstones.push(i);
+        let ghost before = live@;
+        let holds_data = comp[i] != 0 || cfg!(feature = "mut_compaction_keeps_zero_entries");
+        #[cfg(feature = "mut_compaction_zero_anywhere_drops")]
+        let holds_data = !zero_anywhere(offs, comp, offs[i]);
+        if holds_data {
+            live.push(i);
             proof {
-                lemma_push_contains(t0, i);
-                lemma_push_contains(f0, i);
-                assert(fetches@ == f0);
-                assert forall|q: int| 0 <= q < k + 1 implies (tombstones@.contains(w@[q]) && comp@[w@[q] as int] == 0)
-                    || (fetches@.contains(w@[q]) && comp@[w@[q] as int] != 0) by {
-                    if q == k {
-                        assert(w@[q] == i);
-                        assert(tombstones@ == t0.push(i));
-                        lemma_push_has(t0, i);
-                        assert(t0.push(i).contains(i));
-                    } else {
-                        assert(q < k);
-                        assert((t0.contains(w@[q]) && comp@[w@[q] as int] == 0) || (f0.contains(w@[q]) && comp@[w@[q] as int] != 0));
-                    }
-                }
+                lemma_push_contains(before, i);
+                assert(live@[before.len() as int] == i);
             }
-        } else {
-            fetches.push(i);
-            proof {
-                lemma_push_contains(t0, i);
-                lemma_push_contains(f0, i);
-                assert(tombstones@ == t0);
-                assert forall|q: int| 0 <= q < k + 1 implies (tombstones@.contains(w@[q]) && comp@[w@[q] as int] == 0)
-                    || (fetches@.contains(w@[q]) && comp@[w@[q] as int] != 0) by {
-                    if q == k {
-                        assert(w@[q] == i);
-                        assert(fetches@ == f0.push(i));
-                        lemma_push_has(f0, i);
-                        assert(f0.push(i).contains(i));
-                    } else {
-                        assert(q < k);
-                        assert((t0.contains(w@[q]) && comp@[w@[q] as int] == 0) || (f0.contains(w@[q]) && comp@[w@[q] as int] != 0));
-                    }
-                }
+        }
+        proof {
+            if k + 1 < newest.len() {
+                assert(newest@[k as int] < newest@[k as int + 1]);
             }
         }
         k += 1;
     }
     proof {
-        assert forall|i: int| 0 <= i < offs.len() implies #[trigger] planned(offs@, comp@, tombstones@, fetches@, i) by {
-            assert(newest_in(offs@, w@, i));
-            let q = choose|q: int| 0 <= q < w.len() && #[trigger] w@[q] >= i && offs@[w@[q] as int] == offs@[i];
-            let j = w@[q] as int;
-            assert(is_last(offs@, j));
-            assert(offs@[j] == offs@[i]);
-            assert(w@.contains(j as usize) || true);
+        assert forall|i: int| #[trigger] is_live(offs@, comp@, i) implies live@.contains(i as usize) by {
+            assert(newest@.contains(i as usize));
+            let q = choose|q: int| 0 <= q < newest.len() && newest@[q] == i as usize;
+            assert(live@.contains(newest@[q]));
         }
-        if offs.len() == 0 {
-            if w.len() > 0 {
-                assert(is_last(offs@, w@[0] as int));
-            }
-            assert(w.len() == 0);
-        } else {
-            assert(w.len() > 0) by {
-                if w.len() == 0 {
-                    assert(newest_in(offs@, w@, 0));
-                    let q = choose|q: int| 0 <= q < w.len() && #[trigger] w@[q] >= 0 && offs@[w@[q] as int] == offs@[0];
-                    assert(false);
-                }
-            }
-        }
-        // Winners have distinct, ascending positions below `offs.len()`: there are at most that many.
-        lemma_ascending_len(w@, offs.len() as int);
     }
-    Plan { tombstones, fetches }
+    if live.len() == 0 && !cfg!(feature = "mut_compaction_empty_chunk_uploads") {
+        Merged::Empty
+    } else {
+        proof {
+            assert(is_live(offs@, comp@, live@[0] as int));
+        }
+        Merged::Pack(live)
+    }
 }
 
 /// What a push adds to a sequence's members.
@@ -434,64 +403,24 @@ proof fn lemma_push_contains(s: Seq<usize>, a: usize)
     }
 }
 
-/// In an ascending sequence of naturals each member is at least its position.
-proof fn lemma_ascending_ge(s: Seq<usize>, k: int)
-    requires
-        forall|k: int| 0 <= k < s.len() - 1 ==> #[trigger] s[k] < s[k + 1],
-        0 <= k < s.len(),
-    ensures
-        s[k] >= k,
-    decreases k,
-{
-    if k > 0 {
-        lemma_ascending_ge(s, k - 1);
-        assert(s[k - 1] < s[k]);
-    }
-}
-
-/// A pushed member is a member.
-proof fn lemma_push_has(s: Seq<usize>, a: usize)
-    ensures
-        s.push(a).contains(a),
-{
-    let n = s.len() as int;
-    assert(s.push(a)[n] == a);
-    assert(0 <= n < s.push(a).len());
-}
-
-/// An ascending sequence of naturals below `n` has at most `n` of them.
-proof fn lemma_ascending_len(s: Seq<usize>, n: int)
-    requires
-        0 <= n,
-        forall|k: int| 0 <= k < s.len() ==> s[k] < n,
-        forall|k: int| 0 <= k < s.len() - 1 ==> #[trigger] s[k] < s[k + 1],
-    ensures
-        s.len() <= n,
-{
-    if s.len() > 0 {
-        let m = s.len() - 1;
-        lemma_ascending_ge(s, m);
-        assert(s[m] >= m);
-        assert(s[m] < n);
-    }
-}
-
-/// The entries among the first `k` that a newer entry of the same offset supersedes (every entry that is not the newest of its offset).
-pub open spec fn dead_count(offs: Seq<u32>, k: int) -> int
+/// The entries among the first `k` that no read needs (every entry that is not live).
+pub open spec fn dead_count(offs: Seq<u32>, comp: Seq<u32>, k: int) -> int
     decreases k,
 {
     if k <= 0 {
         0
     } else {
-        dead_count(offs, k - 1) + if is_last(offs, k - 1) { 0int } else { 1int }
+        dead_count(offs, comp, k - 1) + if is_live(offs, comp, k - 1) { 0int } else { 1int }
     }
 }
 
-/// Entries of the chunk's packs that a newer entry of the same offset supersedes.
+/// Entries of the chunk's packs that no read needs: superseded, or a zero block.
 #[cfg(not(feature = "mut_compaction_dead_entries_zero"))]
-pub fn dead_entries(offs: &[u32]) -> (n: usize)
+pub fn dead_entries(offs: &[u32], comp: &[u32]) -> (n: usize)
+    requires
+        offs.len() == comp.len(),
     ensures
-        n as int == dead_count(offs@, offs.len() as int),
+        n as int == dead_count(offs@, comp@, offs.len() as int),
         n <= offs.len(),
 {
     let last = last_map(offs);
@@ -500,8 +429,9 @@ pub fn dead_entries(offs: &[u32]) -> (n: usize)
     while i < offs.len()
         invariant
             i <= offs.len(),
+            offs.len() == comp.len(),
             n <= i,
-            n as int == dead_count(offs@, i as int),
+            n as int == dead_count(offs@, comp@, i as int),
             forall|k: u32| last@.contains_key(k) <==> exists|j: int| 0 <= j < offs.len() && offs@[j] == k,
             forall|k: u32| last@.contains_key(k) ==> {
                 let j = last@[k] as int;
@@ -516,7 +446,7 @@ pub fn dead_entries(offs: &[u32]) -> (n: usize)
             }
             lemma_last_iff(offs@, last@, i as int);
         }
-        if *last.get(&k).unwrap() != i {
+        if *last.get(&k).unwrap() != i || comp[i] == 0 {
             n += 1;
         }
         i += 1;
@@ -526,12 +456,46 @@ pub fn dead_entries(offs: &[u32]) -> (n: usize)
 
 /// Mutation: no entry is ever dead, so the dead-ratio trigger never fires.
 #[cfg(feature = "mut_compaction_dead_entries_zero")]
-pub fn dead_entries(offs: &[u32]) -> (n: usize)
+pub fn dead_entries(offs: &[u32], comp: &[u32]) -> (n: usize)
+    requires
+        offs.len() == comp.len(),
     ensures
-        n as int == dead_count(offs@, offs.len() as int),
+        n as int == dead_count(offs@, comp@, offs.len() as int),
         n <= offs.len(),
 {
     0
+}
+
+/// An emptied chunk (no entry is live) is over every threshold below the whole: written and then emptied, a chunk is compacted, whatever the
+/// count of each. With [`thm_a_skip_ends`] it is evaluated once it has two packs and is past the cooldown.
+pub proof fn thm_an_emptied_chunk_is_over_every_threshold(offs: Seq<u32>, comp: Seq<u32>, threshold_ppm: u32)
+    requires
+        offs.len() > 0,
+        forall|i: int| !#[trigger] is_live(offs, comp, i),
+        threshold_ppm < 1_000_000,
+    ensures
+        dead_count(offs, comp, offs.len() as int) * 1_000_000 > threshold_ppm as int * offs.len(),
+{
+    lemma_all_dead(offs, comp, offs.len() as int);
+    assert(offs.len() * 1_000_000 > threshold_ppm as int * offs.len()) by (nonlinear_arith)
+        requires
+            offs.len() > 0,
+            threshold_ppm < 1_000_000,
+    ;
+}
+
+proof fn lemma_all_dead(offs: Seq<u32>, comp: Seq<u32>, k: int)
+    requires
+        0 <= k,
+        forall|i: int| !#[trigger] is_live(offs, comp, i),
+    ensures
+        dead_count(offs, comp, k) == k,
+    decreases k,
+{
+    if k > 0 {
+        lemma_all_dead(offs, comp, k - 1);
+        assert(!is_live(offs, comp, k - 1));
+    }
 }
 
 // ---- a fetched block ----
@@ -622,10 +586,17 @@ pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Opti
     match current {
         None => None,
         Some(cur) => {
-            if !is_head(cur, old) {
+            let applies = is_head(cur, old) || cfg!(feature = "mut_compaction_swap_ignores_the_head") && old.len() <= cur.len();
+            if !applies {
                 return None;
             }
             let mut merged: Vec<u64> = Vec::new();
+            #[cfg(feature = "mut_compaction_swap_keeps_an_old_pack")]
+            {
+                if old.len() > 0 {
+                    merged.push(old[0]);
+                }
+            }
             let mut a: usize = 0;
             while a < new.len()
                 invariant
@@ -755,6 +726,434 @@ pub proof fn thm_a_swap_keeps_every_pack_appended_since(cur: Seq<u64>, old: Seq<
     let r = swap_spec(Some(cur), old, new).unwrap();
     let idx = new.len() + i - old.len();
     assert(r[idx] == cur[i]);
+}
+
+/// A compacted chunk is not picked again until something is appended to it: the swapped list holds at most the result.
+pub proof fn thm_a_compacted_chunk_is_left_alone(cur: Seq<u64>, new: Seq<u64>, threshold: int, cooldown: int, idle_age: int)
+    requires
+        new.len() <= 1,
+        threshold >= 1,
+    ensures
+        swap_spec(Some(cur), cur, new) is Some,
+        trigger_spec(swap_spec(Some(cur), cur, new).unwrap().len() as int, threshold, cooldown, idle_age) == Trigger::Skip,
+{
+    thm_a_fresh_snapshot_swaps(cur, new);
+}
+
+// ---- what a reader finds ----
+
+/// One entry of a pack's index, as a reader uses it: the block's offset in the chunk, its compressed length (0: a zero block) and its content.
+pub ghost struct Entry {
+    pub off: u32,
+    pub comp: u32,
+    pub hash: Seq<u8>,
+}
+
+/// The pack names an offset at most once (`pack_index::thm_an_admitted_index_is_ordered_and_tiles_the_data`: the offsets ascend strictly).
+pub open spec fn distinct(p: Seq<Entry>) -> bool {
+    forall|a: int, b: int| 0 <= a < p.len() && 0 <= b < p.len() && (#[trigger] p[a]).off == (#[trigger] p[b]).off ==> a == b
+}
+
+pub open spec fn names_off(p: Seq<Entry>, off: u32) -> bool {
+    exists|k: int| 0 <= k < p.len() && (#[trigger] p[k]).off == off
+}
+
+/// The pack's entry of `off`.
+pub open spec fn entry_of(p: Seq<Entry>, off: u32) -> Entry {
+    p[choose|k: int| 0 <= k < p.len() && (#[trigger] p[k]).off == off]
+}
+
+/// The content a read returns for what its walk found, `None` for zeros: `read_locate::cold_location` decides.
+pub open spec fn answer(resolved: bool, e: Entry) -> Option<Seq<u8>> {
+    if cold_location_spec(resolved, e.comp, false) == Cold::Zero { None } else { Some(e.hash) }
+}
+
+/// What a reader finds at `off` in a chunk whose packs, oldest first, hold `packs` (`WriteCache::locate_block`): `read_locate::walk_step`
+/// newest first, every index in hand, then `cold_location`.
+pub open spec fn read(packs: Seq<Seq<Entry>>, off: u32) -> Option<Seq<u8>>
+    decreases packs.len(),
+{
+    if packs.len() == 0 {
+        answer(false, arbitrary())
+    } else {
+        match walk_spec(if names_off(packs.last(), off) { Index::Names } else { Index::Lacks }) {
+            Walk::Answer => answer(true, entry_of(packs.last(), off)),
+            Walk::Older => read(packs.drop_last(), off),
+            Walk::Needed => arbitrary(),
+        }
+    }
+}
+
+/// The entries of the packs in one row, oldest pack first: what [`plan`] and [`dead_entries`] are given, as columns.
+pub open spec fn flat(packs: Seq<Seq<Entry>>) -> Seq<Entry>
+    decreases packs.len(),
+{
+    if packs.len() == 0 { Seq::empty() } else { flat(packs.drop_last()) + packs.last() }
+}
+
+pub open spec fn offs_of(f: Seq<Entry>) -> Seq<u32> {
+    Seq::new(f.len(), |i: int| f[i].off)
+}
+
+pub open spec fn comps_of(f: Seq<Entry>) -> Seq<u32> {
+    Seq::new(f.len(), |i: int| f[i].comp)
+}
+
+pub open spec fn live_in(f: Seq<Entry>, i: int) -> bool {
+    is_live(offs_of(f), comps_of(f), i)
+}
+
+/// `e` is one of the live entries of `f`.
+pub open spec fn is_live_entry(e: Entry, f: Seq<Entry>) -> bool {
+    exists|i: int| #[trigger] live_in(f, i) && f[i] == e
+}
+
+/// The pack `r` holds exactly the live entries of `f`, in any order.
+pub open spec fn holds_the_live(r: Seq<Entry>, f: Seq<Entry>) -> bool {
+    &&& forall|k: int| 0 <= k < r.len() ==> is_live_entry(#[trigger] r[k], f)
+    &&& forall|i: int| #[trigger] live_in(f, i) ==> exists|k: int| 0 <= k < r.len() && #[trigger] r[k] == f[i]
+}
+
+pub open spec fn packs_of(list: Seq<u64>, content: spec_fn(u64) -> Seq<Entry>) -> Seq<Seq<Entry>> {
+    Seq::new(list.len(), |i: int| content(list[i]))
+}
+
+/// The answer of the newest entry of `off` in `f`.
+spec fn newest(f: Seq<Entry>, off: u32) -> Option<Seq<u8>>
+    decreases f.len(),
+{
+    if f.len() == 0 {
+        None
+    } else if f.last().off == off {
+        answer(true, f.last())
+    } else {
+        newest(f.drop_last(), off)
+    }
+}
+
+proof fn lemma_entry_at(p: Seq<Entry>, k: int)
+    requires
+        distinct(p),
+        0 <= k < p.len(),
+    ensures
+        names_off(p, p[k].off),
+        entry_of(p, p[k].off) == p[k],
+{
+    let off = p[k].off;
+    let c = choose|c: int| 0 <= c < p.len() && (#[trigger] p[c]).off == off;
+    assert(p[c].off == p[k].off);
+}
+
+proof fn lemma_newest_past_a_pack(f: Seq<Entry>, p: Seq<Entry>, off: u32)
+    requires
+        distinct(p),
+    ensures
+        newest(f + p, off) == if names_off(p, off) { answer(true, entry_of(p, off)) } else { newest(f, off) },
+    decreases p.len(),
+{
+    if p.len() == 0 {
+        assert(f + p =~= f);
+    } else {
+        let q = p.drop_last();
+        let m = p.len() - 1;
+        assert((f + p).last() == p[m]);
+        assert((f + p).drop_last() =~= f + q);
+        if p[m].off == off {
+            lemma_entry_at(p, m);
+        } else {
+            assert(distinct(q)) by {
+                assert forall|a: int, b: int| 0 <= a < q.len() && 0 <= b < q.len() && (#[trigger] q[a]).off == (#[trigger] q[b]).off implies a == b by {
+                    assert(q[a] == p[a] && q[b] == p[b]);
+                }
+            }
+            lemma_newest_past_a_pack(f, q, off);
+            if names_off(p, off) {
+                let k = choose|k: int| 0 <= k < p.len() && (#[trigger] p[k]).off == off;
+                assert(q[k] == p[k]);
+                lemma_entry_at(p, k);
+                lemma_entry_at(q, k);
+            } else if names_off(q, off) {
+                let k = choose|k: int| 0 <= k < q.len() && (#[trigger] q[k]).off == off;
+                assert(p[k] == q[k]);
+            }
+        }
+    }
+}
+
+/// The reader's walk over the packs answers with the newest entry of the row.
+proof fn lemma_read_is_newest(packs: Seq<Seq<Entry>>, off: u32)
+    requires
+        forall|i: int| 0 <= i < packs.len() ==> distinct(#[trigger] packs[i]),
+    ensures
+        read(packs, off) == newest(flat(packs), off),
+    decreases packs.len(),
+{
+    if packs.len() > 0 {
+        let older = packs.drop_last();
+        assert forall|i: int| 0 <= i < older.len() implies distinct(#[trigger] older[i]) by {
+            assert(older[i] == packs[i]);
+        }
+        lemma_read_is_newest(older, off);
+        assert(distinct(packs[packs.len() - 1]));
+        lemma_newest_past_a_pack(flat(older), packs.last(), off);
+    }
+}
+
+proof fn lemma_newest_at(f: Seq<Entry>, i: int)
+    requires
+        is_last(offs_of(f), i),
+    ensures
+        newest(f, f[i].off) == answer(true, f[i]),
+    decreases f.len(),
+{
+    let m = f.len() - 1;
+    if i < m {
+        assert(offs_of(f)[m] != offs_of(f)[i]);
+        let g = f.drop_last();
+        assert forall|j: int| i < j < g.len() implies offs_of(g)[j] != offs_of(g)[i] by {
+            assert(offs_of(f)[j] != offs_of(f)[i]);
+        }
+        lemma_newest_at(g, i);
+    }
+}
+
+proof fn lemma_newest_of_an_absent_offset(f: Seq<Entry>, off: u32)
+    requires
+        !names_off(f, off),
+    ensures
+        newest(f, off) is None,
+    decreases f.len(),
+{
+    if f.len() > 0 {
+        assert(f[f.len() - 1].off != off);
+        let g = f.drop_last();
+        assert(!names_off(g, off)) by {
+            if names_off(g, off) {
+                let k = choose|k: int| 0 <= k < g.len() && (#[trigger] g[k]).off == off;
+                assert(f[k] == g[k]);
+            }
+        }
+        lemma_newest_of_an_absent_offset(g, off);
+    }
+}
+
+/// A pack of exactly the live entries reads, alone, as the packs it was made from.
+proof fn lemma_the_result_reads_the_same(r: Seq<Entry>, f: Seq<Entry>, off: u32)
+    requires
+        distinct(r),
+        holds_the_live(r, f),
+    ensures
+        read(seq![r], off) == newest(f, off),
+{
+    assert(seq![r].last() == r);
+    assert(seq![r].drop_last() =~= Seq::<Seq<Entry>>::empty());
+    assert(read(seq![r].drop_last(), off) is None);
+    if names_off(f, off) {
+        let i = choose|i: int| 0 <= i < f.len() && (#[trigger] f[i]).off == off;
+        lemma_last_exists(offs_of(f), i);
+        let j = choose|j: int| i <= j < f.len() && offs_of(f)[j] == offs_of(f)[i] && is_last(offs_of(f), j);
+        lemma_newest_at(f, j);
+        if live_in(f, j) {
+            let k = choose|k: int| 0 <= k < r.len() && #[trigger] r[k] == f[j];
+            lemma_entry_at(r, k);
+        } else if names_off(r, off) {
+            let k = choose|k: int| 0 <= k < r.len() && (#[trigger] r[k]).off == off;
+            let l = choose|l: int| #[trigger] live_in(f, l) && f[l] == r[k];
+            assert(offs_of(f)[l] == offs_of(f)[j]);
+            assert(l == j);
+        }
+    } else {
+        lemma_newest_of_an_absent_offset(f, off);
+        if names_off(r, off) {
+            let k = choose|k: int| 0 <= k < r.len() && (#[trigger] r[k]).off == off;
+            let l = choose|l: int| #[trigger] live_in(f, l) && f[l] == r[k];
+            assert(f[l].off == off);
+        }
+    }
+}
+
+/// Packs appended to two lists that read the same leave two lists that read the same.
+proof fn lemma_read_under_appended_packs(a: Seq<Seq<Entry>>, b: Seq<Seq<Entry>>, t: Seq<Seq<Entry>>, off: u32)
+    requires
+        read(a, off) == read(b, off),
+    ensures
+        read(a + t, off) == read(b + t, off),
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        assert(a + t =~= a);
+        assert(b + t =~= b);
+    } else {
+        lemma_read_under_appended_packs(a, b, t.drop_last(), off);
+        assert((a + t).drop_last() =~= a + t.drop_last());
+        assert((b + t).drop_last() =~= b + t.drop_last());
+        assert((a + t).last() == t.last());
+        assert((b + t).last() == t.last());
+    }
+}
+
+/// A compaction changes no read. `cur` is the chunk's list when the swap applies, `old` the list the compaction read (so `cur` is `old` and the packs
+/// appended while it ran), `new` what it leaves: nothing if no entry of `old` was live, else one pack of exactly the live ones. Whatever a
+/// pack's id stands for (`content`; a result may carry the id of an old pack), every offset reads the same before and after. So a flush that
+/// skipped a block because the list it read answers with that block's bytes (or with zeros, for a zero block) is right after the swap too.
+pub proof fn thm_a_compaction_changes_no_read(cur: Seq<u64>, old: Seq<u64>, new: Seq<u64>, content: spec_fn(u64) -> Seq<Entry>, off: u32)
+    requires
+        swap_spec(Some(cur), old, new) is Some,
+        forall|i: int| 0 <= i < old.len() ==> distinct(content(#[trigger] old[i])),
+        ({
+            ||| new.len() == 0 && forall|i: int| !#[trigger] live_in(flat(packs_of(old, content)), i)
+            ||| new.len() == 1 && distinct(content(new[0])) && holds_the_live(content(new[0]), flat(packs_of(old, content)))
+        }),
+    ensures
+        read(packs_of(swap_spec(Some(cur), old, new).unwrap(), content), off) == read(packs_of(cur, content), off),
+{
+    let (o, n) = (packs_of(old, content), packs_of(new, content));
+    let t = packs_of(cur.skip(old.len() as int), content);
+    let f = flat(o);
+    lemma_read_is_newest(o, off);
+    if new.len() == 1 {
+        assert(n =~= seq![content(new[0])]);
+        lemma_the_result_reads_the_same(content(new[0]), f, off);
+    } else {
+        assert(read(n, off) is None);
+        if names_off(f, off) {
+            let i = choose|i: int| 0 <= i < f.len() && (#[trigger] f[i]).off == off;
+            lemma_last_exists(offs_of(f), i);
+            let j = choose|j: int| i <= j < f.len() && offs_of(f)[j] == offs_of(f)[i] && is_last(offs_of(f), j);
+            lemma_newest_at(f, j);
+            assert(!live_in(f, j));
+        } else {
+            lemma_newest_of_an_absent_offset(f, off);
+        }
+    }
+    lemma_read_under_appended_packs(n, o, t, off);
+    assert(packs_of(cur, content) =~= o + t);
+    assert(packs_of(swap_spec(Some(cur), old, new).unwrap(), content) =~= n + t);
+}
+
+/// `r` is the row's entries at [`plan`]'s positions `w`, laid out in the order `order` (a permutation).
+#[verifier::opaque]
+pub open spec fn laid_out(f: Seq<Entry>, w: Seq<usize>, order: Seq<int>, r: Seq<Entry>) -> bool {
+    &&& order.len() == w.len()
+    &&& r.len() == w.len()
+    &&& forall|k: int| 0 <= k < order.len() ==> 0 <= #[trigger] order[k] < w.len()
+    &&& forall|a: int, b: int| 0 <= a < order.len() && 0 <= b < order.len() && #[trigger] order[a] == #[trigger] order[b] ==> a == b
+    &&& forall|q: int| 0 <= q < w.len() ==> #[trigger] order.contains(q)
+    &&& forall|k: int| 0 <= k < r.len() ==> #[trigger] r[k] == f[w[order[k]] as int]
+}
+
+proof fn lemma_laid_out_is_live(f: Seq<Entry>, w: Seq<usize>, order: Seq<int>, r: Seq<Entry>, k: int) -> (i: int)
+    requires
+        lists_live(offs_of(f), comps_of(f), w),
+        laid_out(f, w, order, r),
+        0 <= k < r.len(),
+    ensures
+        live_in(f, i),
+        f[i] == r[k],
+        0 <= order[k] < w.len(),
+        i == w[order[k]],
+{
+    reveal(laid_out);
+    w[order[k]] as int
+}
+
+proof fn lemma_live_is_laid_out(f: Seq<Entry>, w: Seq<usize>, order: Seq<int>, r: Seq<Entry>, i: int) -> (k: int)
+    requires
+        f.len() <= usize::MAX,
+        lists_live(offs_of(f), comps_of(f), w),
+        laid_out(f, w, order, r),
+        live_in(f, i),
+    ensures
+        0 <= k < r.len(),
+        r[k] == f[i],
+{
+    reveal(laid_out);
+    assert(w.contains(i as usize));
+    let q = choose|q: int| 0 <= q < w.len() && w[q] == i as usize;
+    assert(order.contains(q));
+    choose|k: int| 0 <= k < order.len() && order[k] == q
+}
+
+proof fn lemma_laid_out_once(f: Seq<Entry>, w: Seq<usize>, order: Seq<int>, r: Seq<Entry>, a: int, b: int)
+    requires
+        lists_live(offs_of(f), comps_of(f), w),
+        laid_out(f, w, order, r),
+        0 <= a < r.len(),
+        0 <= b < r.len(),
+        r[a].off == r[b].off,
+    ensures
+        a == b,
+{
+    let x = lemma_laid_out_is_live(f, w, order, r, a);
+    let y = lemma_laid_out_is_live(f, w, order, r, b);
+    assert(offs_of(f)[x] == offs_of(f)[y]);
+    assert(x == y);
+    let (qa, qb) = (order[a], order[b]);
+    if qa < qb {
+        assert(w[qa] < w[qb]);
+    } else if qb < qa {
+        assert(w[qb] < w[qa]);
+    }
+    reveal(laid_out);
+}
+
+/// The pack built from [`plan`]'s positions `w` over the row `f` holds exactly its live entries and names an offset once, in whatever order
+/// its writer lays them out.
+pub proof fn thm_the_planned_pack_holds_the_live_entries(f: Seq<Entry>, w: Seq<usize>, order: Seq<int>, r: Seq<Entry>)
+    requires
+        // The row is a slice in memory: a position is a `usize`.
+        f.len() <= usize::MAX,
+        lists_live(offs_of(f), comps_of(f), w),
+        laid_out(f, w, order, r),
+    ensures
+        distinct(r),
+        holds_the_live(r, f),
+{
+    hide(lists_live);
+    assert forall|k: int| 0 <= k < r.len() implies is_live_entry(#[trigger] r[k], f) by {
+        let i = lemma_laid_out_is_live(f, w, order, r, k);
+        assert(live_in(f, i) && f[i] == r[k]);
+    }
+    assert forall|i: int| #[trigger] live_in(f, i) implies exists|k: int| 0 <= k < r.len() && #[trigger] r[k] == f[i] by {
+        let k = lemma_live_is_laid_out(f, w, order, r, i);
+        assert(r[k] == f[i]);
+    }
+    assert forall|a: int, b: int| 0 <= a < r.len() && 0 <= b < r.len() && (#[trigger] r[a]).off == (#[trigger] r[b]).off implies a == b by {
+        lemma_laid_out_once(f, w, order, r, a, b);
+    }
+}
+
+/// Every entry of a result is live: a compaction of it would find nothing to drop.
+pub proof fn thm_a_result_holds_no_dead_entry(r: Seq<Entry>, f: Seq<Entry>)
+    requires
+        distinct(r),
+        holds_the_live(r, f),
+    ensures
+        dead_count(offs_of(r), comps_of(r), r.len() as int) == 0,
+{
+    assert forall|k: int| 0 <= k < r.len() implies #[trigger] is_live(offs_of(r), comps_of(r), k) by {
+        assert(is_live_entry(r[k], f));
+        let i = choose|i: int| #[trigger] live_in(f, i) && f[i] == r[k];
+        assert(comps_of(f)[i] != 0);
+        assert forall|j: int| k < j < r.len() implies offs_of(r)[j] != offs_of(r)[k] by {
+            assert(r[j].off == offs_of(r)[j] && r[k].off == offs_of(r)[k]);
+        }
+    }
+    lemma_none_dead(offs_of(r), comps_of(r), r.len() as int);
+}
+
+proof fn lemma_none_dead(offs: Seq<u32>, comp: Seq<u32>, k: int)
+    requires
+        0 <= k,
+        forall|i: int| 0 <= i < k ==> #[trigger] is_live(offs, comp, i),
+    ensures
+        dead_count(offs, comp, k) == 0,
+    decreases k,
+{
+    if k > 0 {
+        lemma_none_dead(offs, comp, k - 1);
+        assert(is_live(offs, comp, k - 1));
+    }
 }
 
 // ---- what the swapped list stops naming ----

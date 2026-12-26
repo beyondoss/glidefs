@@ -2322,11 +2322,8 @@ impl WriteCache<Active> {
                     // no prior entry exists (reads return zeros by default).
                     // Only safe when ALL pack indices are cached (Some map).
                     if let Some(ref existing) = existing_blocks {
-                        let dominated = match existing.get(&chunk_offset) {
-                            Some(&(existing_hash, _)) => existing_hash == hash,
-                            None => hash == zero_hash,
-                        };
-                        if dominated {
+                        let same = existing.get(&chunk_offset).map(|&(existing_hash, _)| existing_hash == hash);
+                        if glidefs_kernels::flush_kernel::already_stored(same, hash == zero_hash) {
                             total_stats.blocks_cross_deduped += 1;
                             // Add to packed_indices so the block gets evicted
                             // SYNCING→NP at the same time as uploaded blocks
