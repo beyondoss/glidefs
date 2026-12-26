@@ -39,6 +39,12 @@ pub enum SyncOf {
     Wal,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the syncs this thread asked for, in order.
+    pub(crate) static SYNCED: std::cell::RefCell<Vec<SyncOf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The one door to a cache's syncs, and its latch.
 #[derive(Debug)]
 pub struct LocalSync {
@@ -222,6 +228,8 @@ impl LocalSync {
         }
         {
             let _running = self.in_flight.read();
+            #[cfg(test)]
+            SYNCED.with_borrow_mut(|s| s.push(of));
             #[cfg(any(test, feature = "test-utils"))]
             let syscall = move || {
                 // Bound first: the seam's lock is not held across the syscall.

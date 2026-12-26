@@ -2389,15 +2389,13 @@ impl WriteCache<Active> {
                 }
             }
 
-            // Per-export dedup: if this exact pack is already in the manifest
-            // (same content → same pack_id), skip upload entirely.
+            // The manifest may name this very pack already: the slot in the name stays while commits fail, so a chunk whose blocks went back to
+            // the bytes of an earlier uncommitted pass gets that pass's name. The pack is named again, as the newest: packs of the passes
+            // between override the earlier one (else its blocks were deduplicated above), and a skip would lose the write.
+            if cfg!(feature = "mut_repeated_pack_not_named")
+                && volume_manifest.read().chunk_pack_ids(chunk_idx).is_some_and(|ids| ids.contains(&pack_ref))
             {
-                let vm = volume_manifest.read();
-                if let Some(pack_ids) = vm.chunk_pack_ids(chunk_idx)
-                    && pack_ids.contains(&pack_ref) {
-                        total_stats.packs_skipped += 1;
-                        continue;
-                    }
+                continue;
             }
 
             // Cross-export dedup: content-addressed pack_id means identical
@@ -2637,7 +2635,6 @@ impl WriteCache<Active> {
             blocks_cas_failed = total_stats.blocks_cas_failed,
             blocks_crc_mismatched = total_stats.blocks_crc_mismatched,
             packs_uploaded = total_stats.packs_uploaded,
-            packs_skipped = total_stats.packs_skipped,
             bytes_uploaded = total_stats.bytes_uploaded,
             "flush complete"
         );
