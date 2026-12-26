@@ -115,8 +115,7 @@ async fn test_ssd_full_rejects_new_blocks() {
         "write to new block should return ENOSPC at 96%"
     );
 
-    // write_zeroes does NOT check SSD utilization — it uses fallocate(ZERO_RANGE)
-    // on Linux (no new SSD allocation needed), so it should always succeed.
+    // Whole blocks of zeros are holes in the data file: they need no room.
     assert!(
         handler
             .write_zeroes(5 * HANDLER_BLOCK_SIZE as u64, HANDLER_BLOCK_SIZE as u32, false)
@@ -124,6 +123,12 @@ async fn test_ssd_full_rejects_new_blocks() {
             .is_ok(),
         "write_zeroes should succeed even at 96% (no SSD allocation needed)"
     );
+    // Part of a block that is not on the SSD: the rest of it would be brought there.
+    let part = handler.write_zeroes(6 * HANDLER_BLOCK_SIZE as u64, 512, false).await;
+    assert!(matches!(part, Err(CommandError::NoSpace)), "zeroing part of a new block brings the rest of it: {part:?}");
+    assert!(handler.write_zeroes(512, 512, false).await.is_ok(), "part of a block that is there takes no more");
+    // A trim never takes room, whatever it covers.
+    handler.trim(512, 8 * HANDLER_BLOCK_SIZE as u32, false).await.expect("a trim is never refused for lack of room");
 }
 
 // =============================================================================

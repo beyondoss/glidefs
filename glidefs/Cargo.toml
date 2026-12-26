@@ -481,7 +481,18 @@ mut_f1_never_rotates = ["glidefs-kernels/mut_f1_never_rotates"]
 mut_socket_removes_anything = ["glidefs-kernels/mut_socket_removes_anything"]
 mut_owner_check_outside_lock = []
 mut_s9_live_by_delta = ["glidefs-kernels/mut_s9_live_by_delta"]
+mut_compaction_zero_anywhere_drops = ["glidefs-kernels/mut_compaction_zero_anywhere_drops"]
+mut_compaction_keeps_zero_entries = ["glidefs-kernels/mut_compaction_keeps_zero_entries"]
+mut_compaction_empty_chunk_uploads = ["glidefs-kernels/mut_compaction_empty_chunk_uploads"]
+mut_compaction_swap_keeps_an_old_pack = ["glidefs-kernels/mut_compaction_swap_keeps_an_old_pack"]
+mut_compaction_swap_ignores_the_head = ["glidefs-kernels/mut_compaction_swap_ignores_the_head"]
+mut_trim_rounds_outward = ["glidefs-kernels/mut_trim_rounds_outward"]
+mut_trim_skips_an_unknown_index = ["glidefs-kernels/mut_trim_skips_an_unknown_index"]
+mut_trim_skips_a_local_block = ["glidefs-kernels/mut_trim_skips_a_local_block"]
+mut_part_zeroed_block_needs_no_room = ["glidefs-kernels/mut_part_zeroed_block_needs_no_room"]
+mut_flush_leaves_an_emptied_block_out = ["glidefs-kernels/mut_flush_leaves_an_emptied_block_out"]
 mut_repeated_pack_not_named = []
+mut_zeroes_take_room = []
 mut_compaction_drops_newest = ["glidefs-kernels/mut_compaction_drops_newest"]
 mut_compaction_swap_drops_tail = ["glidefs-kernels/mut_compaction_swap_drops_tail"]
 mut_compaction_swap_needs_exact_list = ["glidefs-kernels/mut_compaction_swap_needs_exact_list"]
@@ -725,6 +736,10 @@ mut_attach_dir_ahead_refused = []
 mut_open_before_the_fence = []
 mut_crcs_before_the_rotation = []
 mut_failed_write_keeps_its_crc = []
+# A zeroing or a trim goes in beside a write of the same block: `a_zeroing_waits_for_the_write_inside_its_block` red.
+mut_zeroes_take_no_block_lock = []
+# A write's baselines are recorded after its bytes landed: `a_landing_leaves_no_baseline_of_bytes_another_replaced` red.
+mut_baseline_after_the_bytes = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
 g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
@@ -1033,6 +1048,11 @@ required-features = ["fio-bench"]
 [[test]]
 name = "ublk_add_bench"
 path = "tests/ublk_add_bench.rs"
+required-features = ["ublk", "test-utils"]
+
+[[test]]
+name = "ublk_discard"
+path = "tests/ublk_discard.rs"
 required-features = ["ublk", "test-utils"]
 
 [[test]]

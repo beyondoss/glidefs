@@ -856,8 +856,14 @@ pub(crate) struct CacheInner {
     /// Test-only: the next `write_data` lands this many bytes and fails; punching a failed write fails.
     #[cfg(test)]
     pub(super) write_fault: parking_lot::Mutex<Option<usize>>,
+    /// Test seam: runs once, right after the next write or zeroing has landed.
+    #[cfg(test)]
+    pub(super) beside_landing: parking_lot::Mutex<Option<Box<dyn FnOnce(&CacheInner) + Send>>>,
     #[cfg(test)]
     pub(super) punch_fault: AtomicBool,
+    /// Test-only: the disk has no room, so every `write_data` fails.
+    #[cfg(test)]
+    pub(super) disk_full: AtomicBool,
     /// Latched when a failed write's slot could not be emptied (`discard_failed_write`): writes are refused until a restart.
     pub(super) slot_unemptied: AtomicBool,
 
@@ -1516,10 +1522,55 @@ impl CacheInner {
         }
     }
 
+    /// Put a write's bytes in the active file, their baselines first: a zero-copy write beside this one lands and then clears the baselines
+    /// (`commit_after_zc_write_with`), so whichever lands last, no baseline is left of bytes that are gone.
+    pub(super) fn land_data(&self, df: &SyncFile, data: &[u8], offset: u64) -> std::io::Result<()> {
+        #[cfg(not(feature = "mut_baseline_after_the_bytes"))]
+        self.capture_page_crcs(offset, data);
+        self.write_data(df, data, offset)?;
+        #[cfg(test)]
+        self.landed_beside();
+        #[cfg(feature = "mut_baseline_after_the_bytes")]
+        self.capture_page_crcs(offset, data);
+        Ok(())
+    }
+
+    /// Punch a range out of the active file, in the order of [`Self::land_data`]. A punch that fails may have emptied part of the range.
+    pub(super) fn land_zeros(&self, df: &SyncFile, offset: u64, len: u64) -> std::io::Result<()> {
+        #[cfg(not(feature = "mut_baseline_after_the_bytes"))]
+        self.capture_zero_page_crcs(offset, len);
+        #[cfg(not(feature = "mut_zeroes_take_room"))]
+        self.punch_active(df, offset, len).inspect_err(|_| self.invalidate_page_crcs(offset, len))?;
+        #[cfg(feature = "mut_zeroes_take_room")]
+        df.write_all_at(&vec![0u8; len as usize], offset)?;
+        #[cfg(test)]
+        self.landed_beside();
+        #[cfg(feature = "mut_baseline_after_the_bytes")]
+        self.capture_zero_page_crcs(offset, len);
+        Ok(())
+    }
+
+    fn punch_active(&self, df: &SyncFile, offset: u64, len: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.punch_fault.load(Ordering::Acquire) {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        df.punch(offset, len)
+    }
+
+    /// Test seam: what another writer does once these bytes are in the file.
+    #[cfg(test)]
+    fn landed_beside(&self) {
+        let beside = self.beside_landing.lock().take();
+        if let Some(beside) = beside {
+            beside(self);
+        }
+    }
+
     /// Write `data` into the active file. A write that fails may have landed part of itself (`discard_failed_write`).
     pub(super) fn write_data(&self, df: &SyncFile, data: &[u8], offset: u64) -> std::io::Result<()> {
         #[cfg(test)]
-        if let Some(landed) = self.write_fault.lock().take() {
+        if let Some(landed) = self.write_fault.lock().take().or_else(|| self.disk_full.load(Ordering::Acquire).then_some(0)) {
             df.write_all_at(&data[..landed.min(data.len())], offset)?;
             self.discard_failed_write(df, offset, data.len() as u64);
             return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
@@ -1545,15 +1596,7 @@ impl CacheInner {
             }
             let from = offset.max(block * block_size);
             let to = end.min((block + 1) * block_size);
-            #[cfg(test)]
-            let punched = if self.punch_fault.load(Ordering::Relaxed) {
-                Err(std::io::Error::other("injected punch failure"))
-            } else {
-                df.punch(from, to - from)
-            };
-            #[cfg(not(test))]
-            let punched = df.punch(from, to - from);
-            if let Err(e) = punched {
+            if let Err(e) = self.punch_active(df, from, to - from) {
                 self.slot_unemptied.store(true, Ordering::Release);
                 super::SLOT_PUNCH_FAILURES.fetch_add(1, Ordering::Relaxed);
                 error!(block, error = %e, "cannot empty the slot of a failed write: refusing every further write until a restart");

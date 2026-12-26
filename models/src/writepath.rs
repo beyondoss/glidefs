@@ -2,13 +2,17 @@
 //!
 //! **The contract** (the guest's): a write acknowledged and then followed by a FLUSH the guest saw complete, and a write with FUA the guest
 //! saw acknowledged, is read back after any crash of the daemon and recovery (D1); a read returns a value some write to that block carried,
-//! and a block the guest was acknowledged for in this incarnation never reads older (D2); recovery ends (D3).
+//! and a block the guest was acknowledged for in this incarnation never reads older (D2); recovery ends (D3); a trim leaves a block alone only
+//! when it is empty (T1); a snapshot holds what was acknowledged before it (S1); a compaction writes no entry of an empty block (C1), and changes
+//! no read, which D1, D2 and S1 judge: they compare what a reader finds, through the packs, with a plain record of what the guest was told.
 //!
 //! **What is modelled.** One volume of [`NB`] blocks, each a whole-block atom (a write is one value; sector tearing inside a block is not
-//! modelled). The guest issues a scripted sequence of writes (each with or without FUA) and FLUSHes. The daemon is the production write
+//! modelled). The guest issues a scripted sequence of writes, zeroes and trims of a block (each with or without FUA), FLUSHes and snapshots. The daemon is the production write
 //! path as steps: admission and the FUA bit, promote, the data landing, marking DIRTY and taking the sequence, the WAL append, the group
 //! commit of FLUSHes, a FLUSH's syncs and marker, rotation, upload (pack PUT, head CAS), eviction, checkpoint (`.meta`, WAL truncate), the
-//! retirement of the flushing file; and its crash recovery: WAL replay, the plan, the copy back from the flushing file, the unlink. Every
+//! retirement of the flushing file; a trim's two reads (the block's state, then what the manifest names, the index in memory or not); a
+//! compaction beside all of it, its read of the list, its swap and its publish each a step; a snapshot's pass and cut; and recovery, from a power
+//! loss or a process death the machine survives: WAL replay, the plan, the copy back from the flushing file, the unlink. Every
 //! decision in them is a call into `glidefs_kernels`: the model restates none (`CORRESPONDENCE.md` ties each step to its production line).
 //!
 //! **The disk** (`Disk`) is what a power loss acts on. A data file's cell has the value a read sees now and the value an fsync made durable,
@@ -25,8 +29,9 @@
 //! returns, with success or an error), FA-store (a store call lands, is lost, or is dropped).
 //!
 //! **Not modelled on day one** (the PR body repeats this): a handoff (the WAL lock, freeze, successor passive mode) waits for #367; fencing and
-//! degraded exports; the SSD-full refusal; V1 WALs and their rewrite; CLEAN blocks (a block is NOT_PRESENT, DIRTY or SYNCING); sub-block
-//! writes (every write is a whole block); more than one volume, or more than one head incarnation; the head protocol's slots, DynamoDB
+//! degraded exports; the SSD-full refusal; V1 WALs and their rewrite; a CLEAN block but between its write's landing and its mark (fills from the store are `preimage`'s); sub-block
+//! writes and trims (every one is a whole block; the rounding is `trim_kernel`'s proof); the full disk; the collector; what a compaction's own
+//! upload meets (it lands or the compaction gives up); a process death beside a failed sync; more than one volume, or more than one head incarnation; the head protocol's slots, DynamoDB
 //! spills, SlotLost (its own model is `v51.rs`); the checkpoint timer, but for a checkpoint between a flush that stopped for an attach and the next (otherwise a
 //! checkpoint runs only as a flush cycle's step); stranded blocks (a
 //! failed copy-back); a WAL truncate that is lost by the crash (its records would all be at or below the `.meta`'s sequence); recovery's WAL
@@ -36,10 +41,14 @@ use glidefs_kernels::durability::{
     self as dur, Admit, Ckpt, Group, GroupState, Mark, Recover, RecoverFacts, Record, Tally, Transport, WriteFacts, checkpoint_data_plan, checkpoint_verdict,
     FlushPlan, FlushStep, decode_io, flush_marker, flush_next, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
 };
+use glidefs_kernels::compaction_kernel::{self, Merged, Trigger};
 use glidefs_kernels::flush_kernel::{self, Event, Phase};
 use glidefs_kernels::flushing_file::{self, Held, Presence, Recopy, Rotate, Unlink, held_claims, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
 use glidefs_kernels::manifest_cover;
+use glidefs_kernels::pack_put;
 use glidefs_kernels::promote::{self, CopyV, ReadV};
+use glidefs_kernels::read_locate::{self, Cold, Walk};
+use glidefs_kernels::trim_kernel::{self, Known, Stored};
 use glidefs_kernels::write_order::{self, ObEv};
 use stateright::{Model, Property};
 use std::collections::BTreeMap;
@@ -48,13 +57,27 @@ use std::hash::{Hash, Hasher};
 pub const NB: usize = 2;
 pub const MAXW: usize = 4;
 pub const MAXF: usize = 2;
-const MAXP: usize = 5;
+/// Pack ids are 1..MAXP: a manifest's list is written as four-bit ids ([`listed`]).
+const MAXP: usize = 7;
 const MARKER: u8 = 255;
 const NOPACK: u8 = 255;
 /// No flushing file was cloned.
 const NOFILE: u8 = 255;
 /// `UBLK_IO_OP_WRITE` (`ublk_cmd.h`).
 const OP_WRITE: u32 = 1;
+/// The dead share that starts a compaction (`compact::DEFAULT_DEAD_RATIO_THRESHOLD`), in millionths.
+const DEAD_PPM: u32 = 500_000;
+/// The pack count that starts one whatever its share is (`compact::DEFAULT_COMPACTION_THRESHOLD` is 16; this small model has fewer packs).
+const MANY_PACKS: usize = 3;
+
+/// A manifest's list of packs, oldest first.
+fn listed(packs: u16) -> Vec<u8> {
+    (0..4).map(|i| (packs >> (4 * i) & 15) as u8).take_while(|p| *p != 0).collect()
+}
+
+fn list_of(packs: &[u8]) -> Option<u16> {
+    (packs.len() <= 4).then(|| packs.iter().rev().fold(0, |l, p| l << 4 | *p as u16))
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Small types
@@ -192,12 +215,48 @@ fn apply(d: &mut Dir, op: DirOp) {
 pub enum GOp {
     /// A write of one block, with or without FUA.
     W { blk: u8, fua: bool },
+    /// The same, with bytes named by `body` (1 to 9): two writes of one body carry the same bytes.
+    Same { blk: u8, body: u8 },
+    /// WRITE_ZEROES of one block.
+    Zero { blk: u8, fua: bool },
+    /// A trim of one whole block.
+    Trim { blk: u8, fua: bool },
     Flush,
+    /// A snapshot (a fork copies the same manifest).
+    Cut,
+}
+
+/// What a script's operation does to a block.
+struct Op1 {
+    blk: u8,
+    fua: bool,
+    body: u8,
+    trim: bool,
+}
+
+impl GOp {
+    /// `at`: the operation's place in the script, which names the bytes of a plain write.
+    fn write(self, at: usize) -> Option<Op1> {
+        Some(match self {
+            GOp::W { blk, fua } => Op1 { blk, fua, body: 10 + at as u8, trim: false },
+            GOp::Same { blk, body } => Op1 { blk, fua: false, body, trim: false },
+            GOp::Zero { blk, fua } => Op1 { blk, fua, body: 0, trim: false },
+            GOp::Trim { blk, fua } => Op1 { blk, fua, body: 0, trim: true },
+            GOp::Flush | GOp::Cut => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WSt {
     Idle,
+    /// A trim, admitted: the block's local state is read next, then the manifest that names its stored copy.
+    Look,
+    LookStored,
+    /// The trim empties the block: it takes the rotation gate as a write does.
+    Enter,
+    /// The trim leaves the block, known to be empty.
+    Left,
     /// Admitted and holding the rotation gate; the flushing file's copy of its block is to be promoted.
     Promoting,
     /// Promoted a block: its record is to be appended.
@@ -242,6 +301,22 @@ struct Wr {
     /// The state of its block when the promote last read it, and the flushing file the promoter cloned at entry (`NOFILE`: none).
     seen: u8,
     ff: u8,
+    /// Its bytes (0: zeros).
+    body: u8,
+    trim: bool,
+    /// A trim: the newest value acknowledged when the guest sent it.
+    after: u8,
+}
+
+/// The guest's snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Snap {
+    No,
+    /// Asked for: per block, the newest value acknowledged by then.
+    Asked([u8; NB]),
+    /// The packs its manifest names.
+    Taken([u8; NB], u16),
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -272,6 +347,24 @@ struct Guest {
     /// Per block, the values that landed (a bit each): the values a read may return (D2).
     landed: [u8; NB],
     lctr: u8,
+    /// Per value, the bytes it carries (0: zeros, and value 0 is the unwritten block).
+    body: [u8; 8],
+    snap: Snap,
+    /// A trim left a block that held data written before it.
+    left_data: bool,
+}
+
+impl Guest {
+    /// Whether `v`, read from block `b`, is what some write no older than `least` put there. Values of equal bytes are one to a reader: a zero
+    /// entry a compaction dropped reads as value 0.
+    fn is_read_of(&self, b: usize, v: u8, least: u8) -> bool {
+        (least..8).any(|w| (w == 0 || self.landed[b] >> w & 1 == 1) && self.body[w as usize] == self.body[v as usize])
+    }
+
+    /// No write, trim or FLUSH waits for its answer.
+    fn answered(&self) -> bool {
+        self.ws.iter().all(|w| matches!(w.st, WSt::Idle | WSt::Acked | WSt::Old | WSt::Failed | WSt::Lost)) && self.gf.iter().all(|f| !matches!(f.st, GSt::Wait(_)))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -311,6 +404,8 @@ enum Bg {
     RotDir(u8),
     PackPut,
     WaitPack,
+    /// The packs are uploaded: the manifest in memory names them, and is PUT when the stored one lacks something.
+    Name,
     HeadPut,
     WaitHead,
     Evict(bool),
@@ -326,6 +421,28 @@ enum Bg {
     Retire,
     RetireSync,
     RetireDir(u8),
+    /// The pass of a snapshot is done: its manifest is written.
+    Cut,
+}
+
+/// The compaction that follows a flush, outside the flush lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Cp {
+    No,
+    /// A pass uploaded a pack: the chunk is looked at once the pass has let the flush lock go.
+    Owed,
+    Due,
+    /// The list it read, and the pack it built and uploaded (0: no block is live).
+    Swap { old: u16, new: u8 },
+    /// Swapped in memory: the manifest is to be published under the flush lock.
+    Publish,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CutPass {
+    No,
+    Running,
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -356,7 +473,13 @@ struct Dmn {
     pack_vals: [u8; NB],
     head_etag: u32,
     head_pub: u8,
+    /// The stored manifest's list as this daemon last read or wrote it, and the list in memory, which every read goes by.
     head_packs: u16,
+    list: u16,
+    cp: Cp,
+    /// The flush lock is a compaction's: the manifest is published, no block is claimed.
+    publish_only: bool,
+    cut: CutPass,
     ck_seq: u8,
     ck_evicted: u8,
     ck_meta: Option<Meta>,
@@ -381,6 +504,8 @@ enum Paused {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Rcv {
     stage: u8,
+    /// The machine kept running since the last open.
+    same_boot: bool,
     ph: [u8; NB],
     meta: Option<Meta>,
     persisted: u8,
@@ -391,6 +516,7 @@ struct Rcv {
     sync_dir: bool,
     unlink: bool,
     rewrite: bool,
+    sync_rotated: bool,
     boundary: u8,
     act: u8,
     flushing: Option<u8>,
@@ -400,6 +526,8 @@ struct Rcv {
 enum Up {
     Run(Box<Dmn>),
     Down,
+    /// The process died and the machine runs on: the page cache is whole.
+    Killed,
     Rcv(Box<Rcv>),
     /// Recovery refused to open the cache: the volume stays down (D3 is red when it is reached).
     Refused,
@@ -415,8 +543,11 @@ pub struct S {
     orphans: Vec<Op>,
     /// Ghost: the value each pack holds per block (`NOPACK`: not in it).
     packs: [[u8; NB]; MAXP],
+    /// The slot in each pack's name.
+    slots: [u8; MAXP],
     pk: u8,
     crashes: u8,
+    kills: u8,
     timeouts: u8,
     fails: u8,
     cycles: u8,
@@ -433,6 +564,8 @@ pub struct Wp {
     pub script: Vec<GOp>,
     pub transport: Transport,
     pub crashes: u8,
+    /// Process deaths the machine survives.
+    pub kills: u8,
     pub timeouts: u8,
     pub fails: u8,
     pub cycles: u8,
@@ -444,6 +577,35 @@ pub struct Wp {
     /// The directory fsync after retiring the flushing file may fail (finding F1: the next rotation used to go on and rewrite the marker; it now
     /// syncs the directory first, `flushing_file::rotate_verdict`, and `mut_f1_today` is the old behaviour).
     pub unlink_sync_fails: bool,
+    /// The guest sends a write or a trim only once every one before it is answered (a scenario too large with them all in flight together).
+    pub in_order: bool,
+    /// The interleavings the scenario must reach.
+    pub reaches: Vec<Reach>,
+}
+
+/// A dangerous moment of a trim or a compaction (each a `sometimes` property).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// A trim enters a block that is being uploaded.
+    TrimOfAnUploadingBlock,
+    /// A block a trim read as being uploaded is evicted before the trim reads the manifest.
+    EvictedBetweenTheTrimsReads,
+    /// A trim leaves a block known to be empty.
+    TrimLeavesAnEmptyBlock,
+    /// A chunk with no data has left the manifest in memory, and the stored one still names its old bytes.
+    EmptiedOnlyInMemory,
+    /// The chunk left the stored manifest.
+    EmptiedInTheStore,
+    /// A pack was appended after the compaction read the list.
+    AppendedBeforeTheSwap,
+    /// A flush pass left a block out of its pack before a swap, and evicts it after.
+    LeftOutBeforeTheSwap,
+    /// A flush pass with no pack of its own finds the swapped list unpublished.
+    NothingNewOverAnUnpublishedSwap,
+    /// One pack is named twice: the block went back to its bytes while commits failed.
+    NamedTwice,
+    /// A snapshot holds data the volume no longer names.
+    SnapshotOutlivesTheData,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -470,14 +632,39 @@ pub enum A {
     Attach,
     /// The checkpoint timer, between a stopped flush and the one that takes it up.
     Checkpoint,
+    /// A trim's two reads; `cold`: a pack index of the chunk is not in memory.
+    Look(u8),
+    LookStored { i: u8, cold: bool },
+    Enter(u8),
+    /// The process dies and starts again on the same machine.
+    Kill,
+    Rise,
+    CutIssue,
+    /// The pass of the snapshot asked for takes the flush lock.
+    CutPass,
+    Compact { fail: bool },
+    /// The compaction takes the flush lock to publish its swap.
+    Publish,
 }
 
 impl Wp {
     pub fn new(script: Vec<GOp>, transport: Transport) -> Wp {
-        Wp { script, transport, crashes: 0, timeouts: 0, fails: 0, cycles: 0, attaches: 0, liveness: true, unlink_sync_fails: true }
+        Wp { script, transport, crashes: 0, kills: 0, timeouts: 0, fails: 0, cycles: 0, attaches: 0, liveness: true, unlink_sync_fails: true, in_order: false, reaches: vec![] }
     }
     pub fn crashes(mut self, n: u8) -> Wp {
         self.crashes = n;
+        self
+    }
+    pub fn kills(mut self, n: u8) -> Wp {
+        self.kills = n;
+        self
+    }
+    pub fn in_order(mut self) -> Wp {
+        self.in_order = true;
+        self
+    }
+    pub fn reaches(mut self, r: &[Reach]) -> Wp {
+        self.reaches = r.to_vec();
         self
     }
     pub fn timeouts(mut self, n: u8) -> Wp {
@@ -506,7 +693,7 @@ impl Wp {
     }
 
     fn write_ord(&self, op: usize) -> usize {
-        self.script[..op].iter().filter(|o| matches!(o, GOp::W { .. })).count()
+        self.script[..op].iter().filter(|o| o.write(0).is_some()).count()
     }
     fn flush_ord(&self, op: usize) -> usize {
         self.script[..op].iter().filter(|o| matches!(o, GOp::Flush)).count()
@@ -520,28 +707,29 @@ fn head_key() -> Key {
 impl S {
     fn init(m: &Wp) -> S {
         let store = Store::with([(head_key(), Body::Head { packs: 0, inc: 1, tok: 1, published: 0, creating: false })]);
-        let blank = Wr { blk: 0, fua: false, st: WSt::Idle, val: 0, owes_rec: false, joined: false, sync_after: false, seq: 0, dur: false, seen: 0, ff: NOFILE };
+        let blank = Wr { blk: 0, fua: false, st: WSt::Idle, val: 0, owes_rec: false, joined: false, sync_after: false, seq: 0, dur: false, seen: 0, ff: NOFILE, body: 0, trim: false, after: 0 };
         let mut ws = [blank; MAXW];
         let mut i = 0;
-        for op in &m.script {
-            if let GOp::W { blk, fua } = op {
-                ws[i].blk = *blk;
-                ws[i].fua = *fua;
+        for (at, op) in m.script.iter().enumerate() {
+            if let Some(Op1 { blk, fua, body, trim }) = op.write(at) {
+                (ws[i].blk, ws[i].fua, ws[i].body, ws[i].trim) = (blk, fua, body, trim);
                 i += 1;
             }
         }
         let disk = Disk { ino: vec![[Cell::default(); NB]], dd: Dir { active: 0, flushing: None, meta: None }, pend: vec![], wal: vec![], wal_dur: 0, rot_marker: None };
-        let dmn = Dmn::fresh([0; NB], 0, 1, 1, 0);
+        let dmn = Dmn::fresh([0; NB], 0, 1, 1, 0, 0);
         S {
             disk,
             up: Up::Run(Box::new(dmn)),
-            g: Guest { next: 0, ws, gf: [Gf { st: GSt::Idle, cover: 0 }; MAXF], floor: [0; NB], acked: [0; NB], landed: [0; NB], lctr: 1 },
+            g: Guest { next: 0, ws, gf: [Gf { st: GSt::Idle, cover: 0 }; MAXF], floor: [0; NB], acked: [0; NB], landed: [0; NB], lctr: 1, body: [0; 8], snap: Snap::No, left_data: false },
             store,
             req: None,
             orphans: vec![],
             packs: [[NOPACK; NB]; MAXP],
+            slots: [0; MAXP],
             pk: 0,
             crashes: m.crashes,
+            kills: m.kills,
             timeouts: m.timeouts,
             fails: m.fails,
             cycles: m.cycles,
@@ -559,18 +747,53 @@ impl S {
                 Some(r) => self.disk.ino[r as usize][b].vol,
                 None => self.disk.ino[d.act as usize][b].vol,
             },
-            Phase::NotPresent => self.stored_value(b),
+            Phase::NotPresent => stored(&self.packs, &self.g.body, d.list, b),
         })
     }
 
-    fn stored_value(&self, b: usize) -> u8 {
-        let Some(Body::Head { packs, .. }) = self.store.get(&head_key()).map(|o| &o.body) else { return 0 };
-        (0..MAXP).rev().filter(|p| packs >> p & 1 == 1).map(|p| self.packs[p][b]).find(|v| *v != NOPACK).unwrap_or(0)
+    /// The list of the stored manifest.
+    fn stored_list(&self) -> u16 {
+        match self.store.get(&head_key()).map(|o| &o.body) {
+            Some(Body::Head { packs, .. }) => *packs,
+            _ => 0,
+        }
     }
 }
 
+/// What a reader finds for block `b` in the packs of `list`, every index in hand: the newest entry (Site::WpWalk), and zeros for a zero entry
+/// or none (Site::WpLocate).
+fn stored(packs: &[[u8; NB]; MAXP], body: &[u8; 8], list: u16, b: usize) -> u8 {
+    let newest = newest_entry(packs, list, b);
+    match read_locate::cold_location(newest.is_some(), newest.map_or(0, |v| body[v as usize] as u32), false) {
+        Cold::Zero => 0,
+        Cold::Cached | Cold::Fetch => newest.unwrap_or(0),
+    }
+}
+
+fn newest_entry(packs: &[[u8; NB]; MAXP], list: u16, b: usize) -> Option<u8> {
+    listed(list).into_iter().rev().map(|p| packs[p as usize][b]).find(|v| {
+        read_locate::walk_step(if *v == NOPACK { read_locate::Index::Lacks } else { read_locate::Index::Names }) == Walk::Answer
+    })
+}
+
+/// The pack of these blocks under the head's next slot: its name is the slot and its bytes, so the same bytes under one slot are one pack.
+fn name_pack(packs: &mut [[u8; NB]; MAXP], slots: &mut [u8; MAXP], pk: &mut u8, body: &[u8; 8], slot: u8, vals: [u8; NB]) -> Option<u8> {
+    // Site::WpNamePack
+    let bytes = |v: &u8| if *v == NOPACK { NOPACK } else { body[*v as usize] };
+    if let Some(p) = (1..=*pk).find(|p| slots[*p as usize] == slot && packs[*p as usize].iter().map(bytes).eq(vals.iter().map(bytes))) {
+        return Some(p);
+    }
+    *pk += 1;
+    let p = *pk as usize;
+    if p >= MAXP {
+        return None;
+    }
+    (packs[p], slots[p]) = (vals, slot);
+    Some(*pk)
+}
+
 impl Dmn {
-    fn fresh(ph: [u8; NB], seq: u8, dir_epoch: u8, sess: u8, act: u8) -> Dmn {
+    fn fresh(ph: [u8; NB], seq: u8, dir_epoch: u8, sess: u8, act: u8, list: u16) -> Dmn {
         Dmn {
             ph,
             seq,
@@ -597,7 +820,11 @@ impl Dmn {
             pack_vals: [NOPACK; NB],
             head_etag: 0,
             head_pub: 0,
-            head_packs: 0,
+            head_packs: list,
+            list,
+            cp: Cp::No,
+            publish_only: false,
+            cut: CutPass::No,
             ck_seq: 0,
             ck_evicted: 0,
             ck_meta: None,
@@ -642,6 +869,7 @@ impl Model for Wp {
                     out.push(A::Restart(i as u16));
                 }
             }
+            Up::Killed => out.push(A::Rise),
             Up::Rcv(_) => {
                 out.push(A::Rc);
                 if s.crashes > 0 {
@@ -653,7 +881,11 @@ impl Model for Wp {
                 if s.crashes > 0 {
                     out.push(A::Crash);
                 }
+                if s.kills > 0 {
+                    out.push(A::Kill);
+                }
                 self.guest_actions(s, d, out);
+                self.compact_actions(s, d, out);
                 self.flush_actions(s, d, out);
                 self.bg_actions(s, d, out);
             }
@@ -690,7 +922,15 @@ impl Model for Wp {
                 let img = crash_images(&n.disk).into_iter().nth(i as usize)?;
                 n.disk = img;
                 n.sess += 1;
-                n.start_recovery();
+                n.start_recovery(false);
+            }
+            A::Kill => {
+                n.kills = n.kills.checked_sub(1)?;
+                n.kill();
+            }
+            A::Rise => {
+                n.sess += 1;
+                n.start_recovery(true);
             }
             A::Attach => {
                 // Site::WpAttachStops: nothing names the pack yet; the claimed blocks stay SYNCING in the flushing file.
@@ -708,18 +948,35 @@ impl Model for Wp {
             A::Rc => n.recover_step(self)?,
             a => n.run_step(self, a)?,
         }
+        n.unlock();
         Some(n)
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut p = vec![
             Property::always("D1 an acknowledged FLUSH's writes and an acknowledged FUA write are read back, after any crash and recovery", |_, s: &S| {
-                (0..NB).all(|b| s.readable(b).is_none_or(|v| v >= s.g.floor[b]))
+                (0..NB).all(|b| s.readable(b).is_none_or(|v| s.g.is_read_of(b, v, s.g.floor[b])))
             }),
             Property::always("D2 a read returns a value some write to its block carried, and never one older than an acknowledged write of this incarnation", |_, s: &S| {
-                (0..NB).all(|b| s.readable(b).is_none_or(|v| (v == 0 || s.g.landed[b] >> v & 1 == 1) && v >= s.g.acked[b]))
+                (0..NB).all(|b| s.readable(b).is_none_or(|v| s.g.is_read_of(b, v, s.g.acked[b])))
+            }),
+            Property::always("T1 a trim leaves a block only when it is empty", |_, s: &S| !s.g.left_data),
+            Property::always("S1 a snapshot holds every write acknowledged before it was asked for, whatever the volume does after", |_, s: &S| match s.g.snap {
+                Snap::Taken(least, list) => (0..NB).all(|b| s.g.is_read_of(b, stored(&s.packs, &s.g.body, list, b), least[b])),
+                _ => true,
+            }),
+            Property::always("C1 a compaction writes no entry of an empty block, and no pack for a chunk with no data", |_, s: &S| match &s.up {
+                Up::Run(d) => match d.cp {
+                    Cp::Swap { new, .. } if new != 0 => {
+                        let mut entries = s.packs[new as usize].iter().filter(|v| **v != NOPACK).peekable();
+                        entries.peek().is_some() && entries.all(|v| s.g.body[*v as usize] != 0)
+                    }
+                    _ => true,
+                },
+                _ => true,
             }),
         ];
+        p.extend(self.reaches.iter().map(|r| r.property()));
         if self.liveness {
             p.push(Property::eventually("D3 recovery ends and every guest operation is answered", |m: &Wp, s: &S| m.settled(s)));
         }
@@ -727,12 +984,59 @@ impl Model for Wp {
     }
 }
 
+impl Reach {
+    fn property(self) -> Property<Wp> {
+        /// The daemon is up and `f` holds.
+        fn up(s: &S, f: impl Fn(&Dmn) -> bool) -> bool {
+            matches!(&s.up, Up::Run(d) if f(d))
+        }
+        fn trims(s: &S, f: impl Fn(&Wr) -> bool) -> bool {
+            s.g.ws.iter().any(|w| w.trim && f(w))
+        }
+        fn data(s: &S, list: u16) -> bool {
+            (0..NB).any(|b| stored(&s.packs, &s.g.body, list, b) != 0)
+        }
+        match self {
+            Reach::TrimOfAnUploadingBlock => Property::sometimes("a trim enters a block that is being uploaded", |_, s: &S| {
+                trims(s, |w| w.st == WSt::Promoting && ph(w.seen) == Phase::Syncing)
+            }),
+            Reach::EvictedBetweenTheTrimsReads => Property::sometimes("a block is evicted between a trim's two reads", |_, s: &S| {
+                up(s, |d| trims(s, |w| w.st == WSt::LookStored && ph(w.seen) == Phase::Syncing && ph(d.ph[w.blk as usize]) == Phase::NotPresent))
+            }),
+            Reach::TrimLeavesAnEmptyBlock => Property::sometimes("a trim leaves an empty block", |_, s: &S| trims(s, |w| w.st == WSt::Left)),
+            Reach::EmptiedOnlyInMemory => Property::sometimes("a chunk has left the manifest in memory and not the stored one", |_, s: &S| {
+                up(s, |d| d.list == 0 && listed(s.stored_list()).iter().any(|p| data(s, *p as u16)))
+            }),
+            Reach::EmptiedInTheStore => Property::sometimes("a chunk has left the stored manifest", |_, s: &S| s.pk > 0 && s.stored_list() == 0 && up(s, |d| d.head_pub > 1)),
+            Reach::AppendedBeforeTheSwap => Property::sometimes("a pack was appended after the compaction read the list", |_, s: &S| {
+                up(s, |d| matches!(d.cp, Cp::Swap { old, .. } if old != d.list))
+            }),
+            Reach::LeftOutBeforeTheSwap => Property::sometimes("a pass has left a block out of its pack and a swap comes next", |_, s: &S| {
+                up(s, |d| matches!(d.cp, Cp::Swap { .. }) && matches!(d.bg, Bg::Name | Bg::Evict(_)) && (0..NB).any(|b| d.snap >> b & 1 == 1 && d.pack_vals[b] == NOPACK))
+            }),
+            Reach::NothingNewOverAnUnpublishedSwap => Property::sometimes("a pass with no pack of its own finds the swapped list unpublished", |_, s: &S| {
+                up(s, |d| d.bg == Bg::Name && d.pack_id == 0 && d.cp == Cp::Publish && d.list != d.head_packs)
+            }),
+            Reach::NamedTwice => Property::sometimes("a pack is named twice", |_, s: &S| {
+                up(s, |d| {
+                    let l = listed(d.list);
+                    l.iter().enumerate().any(|(i, p)| l[..i].contains(p))
+                })
+            }),
+            Reach::SnapshotOutlivesTheData => Property::sometimes("a snapshot holds data the volume no longer names", |_, s: &S| {
+                matches!(s.g.snap, Snap::Taken(_, list) if data(s, list)) && s.pk > 0 && s.stored_list() == 0
+            }),
+        }
+    }
+}
+
 impl Wp {
     /// One line of a state for a counterexample: the directory, the files' cells, the WAL, the daemon's view of block 0, what a read returns.
     pub fn brief(&self, s: &S) -> String {
         let up = match &s.up {
-            Up::Run(d) => format!("run act={} rot={:?} ph={:?} bg={:?} seq={} ep={}/{}", d.act, d.rot, d.ph, d.bg, d.seq, d.dir_epoch, d.dir_synced),
+            Up::Run(d) => format!("run act={} rot={:?} ph={:?} bg={:?} seq={} ep={}/{} list={:x} cp={:?}", d.act, d.rot, d.ph, d.bg, d.seq, d.dir_epoch, d.dir_synced, d.list, d.cp),
             Up::Down => "down".into(),
+            Up::Killed => "killed".into(),
             Up::Rcv(r) => format!("rcv stage={} ph={:?}", r.stage, r.ph),
             Up::Refused => "refused".into(),
         };
@@ -742,23 +1046,32 @@ impl Wp {
 
     /// The daemon is up and no guest operation is still waiting.
     pub fn settled(&self, s: &S) -> bool {
-        matches!(s.up, Up::Run(_))
-            && s.g.next as usize == self.script.len()
-            && s.g.ws.iter().all(|w| !matches!(w.st, WSt::Promoting | WSt::PromoAppend | WSt::Promoted | WSt::Landed | WSt::Marked | WSt::Wait(_)))
-            && s.g.gf.iter().all(|f| !matches!(f.st, GSt::Wait(_)))
+        matches!(s.up, Up::Run(_)) && s.g.next as usize == self.script.len() && s.g.answered()
     }
 
     fn guest_actions(&self, s: &S, d: &Dmn, out: &mut Vec<A>) {
-        if (s.g.next as usize) < self.script.len() {
+        if (s.g.next as usize) < self.script.len() && (!self.in_order || s.g.answered()) {
             match self.script[s.g.next as usize] {
-                GOp::W { .. } if !d.wlock => out.push(A::Issue(s.g.next)),
                 GOp::Flush => out.push(A::GfIssue(s.g.next)),
+                GOp::Cut => out.push(A::CutIssue),
+                // A write takes the rotation gate; a trim first reads what is known of its block, without it.
+                GOp::Trim { .. } => out.push(A::Issue(s.g.next)),
+                _ if !d.wlock => out.push(A::Issue(s.g.next)),
                 _ => {}
             }
         }
         for (i, w) in s.g.ws.iter().enumerate() {
             let i = i as u8;
             match w.st {
+                WSt::Look => out.push(A::Look(i)),
+                WSt::LookStored => {
+                    out.push(A::LookStored { i, cold: false });
+                    if d.list != 0 {
+                        out.push(A::LookStored { i, cold: true });
+                    }
+                }
+                WSt::Enter if !d.wlock => out.push(A::Enter(i)),
+                WSt::Left => out.push(A::Append(i)),
                 WSt::Promoting => out.push(A::Promote(i)),
                 WSt::PromoAppend => out.push(A::PromoAppend(i)),
                 WSt::Promoted => out.push(A::Land(i)),
@@ -795,6 +1108,25 @@ impl Wp {
         }
     }
 
+    /// The compaction runs beside the guest and beside a flush pass; only its publish takes the flush lock.
+    fn compact_actions(&self, s: &S, d: &Dmn, out: &mut Vec<A>) {
+        let locked = d.bg != Bg::Idle || s.req.is_some();
+        match d.cp {
+            Cp::Due => {
+                out.push(A::Compact { fail: false });
+                if s.timeouts > 0 {
+                    out.push(A::Compact { fail: true });
+                }
+            }
+            Cp::Swap { .. } => out.push(A::Compact { fail: false }),
+            Cp::Publish if !locked => out.push(A::Publish),
+            _ => {}
+        }
+        if matches!(s.g.snap, Snap::Asked(_)) && !locked {
+            out.push(A::CutPass);
+        }
+    }
+
     fn bg_actions(&self, s: &S, d: &Dmn, out: &mut Vec<A>) {
         let readers = s.g.ws.iter().any(|w| w.st.holds_gate()) || d.fl.as_ref().is_some_and(|r| r.stage > 0);
         let go = |out: &mut Vec<A>| out.push(A::Bg { fail: false });
@@ -822,7 +1154,7 @@ impl Wp {
                     go(out);
                 }
             }
-            Bg::Got | Bg::RotB | Bg::CkSnap | Bg::CkData | Bg::CkRename | Bg::CkTrunc | Bg::Retire | Bg::RetireSync | Bg::Fail | Bg::FailLog(_) => go(out),
+            Bg::Got | Bg::RotB | Bg::Name | Bg::Cut | Bg::CkSnap | Bg::CkData | Bg::CkRename | Bg::CkTrunc | Bg::Retire | Bg::RetireSync | Bg::Fail | Bg::FailLog(_) => go(out),
             Bg::RotA | Bg::Evict(_) => {
                 if !readers {
                     go(out);
@@ -865,6 +1197,11 @@ impl S {
             return Some(());
         }
         let bg = self.dmn()?.bg;
+        // Site::WpPackExists: the name is taken by the same bytes (an earlier pass uploaded them), so the pack is there.
+        let reply = match reply {
+            Reply::Refused if bg == Bg::WaitPack && pack_put::after_exists(pack_put::Probe::Present { size_matches: true }, 0) == pack_put::Verdict::Stored => Reply::PutOk { etag: 0 },
+            r => r,
+        };
         match (bg, &op, reply) {
             (Bg::WaitGet, Op::Get { .. }, Reply::Got { etag, body: Body::Head { packs, published, .. } }) => {
                 let d = self.dmn()?;
@@ -873,12 +1210,12 @@ impl S {
                 d.head_packs = packs;
                 d.bg = Bg::Got;
             }
-            (Bg::WaitPack, Op::Put { .. }, Reply::PutOk { .. }) => self.dmn()?.bg = Bg::HeadPut,
-            (Bg::WaitHead, Op::Put { .. }, Reply::PutOk { .. }) => {
-                // Site::WpNeedsPut, Site::WpCovered: the manifest the flush put names the packs it evicts for.
-                let needs = manifest_cover::needs_put(true, false);
-                let covered = manifest_cover::covered(needs, true);
-                self.dmn()?.bg = Bg::Evict(covered);
+            (Bg::WaitPack, Op::Put { .. }, Reply::PutOk { .. }) => self.dmn()?.bg = Bg::Name,
+            (Bg::WaitHead, Op::Put { body: Body::Head { packs, published, .. }, .. }, Reply::PutOk { .. }) => {
+                // Site::WpCovered: the manifest the flush put names the packs it evicts for.
+                let d = self.dmn()?;
+                (d.head_packs, d.head_pub) = (*packs, *published);
+                d.bg = Bg::Evict(manifest_cover::covered(true, true));
             }
             // A refused CAS or create (`Refused`), or an answer the flush cannot use: the flush gives its blocks back.
             _ => self.dmn()?.bg = if matches!(bg, Bg::WaitGet) { Bg::Idle } else { Bg::Fail },
@@ -890,13 +1227,34 @@ impl S {
     /// may still land.
     fn crash(&mut self) {
         // Site::WpCrash
-        if let Some(op) = self.req.take() {
-            self.orphans.push(op);
-        }
+        self.end_incarnation();
         for w in &mut self.g.ws {
             if w.st == WSt::Acked && !w.dur {
                 w.st = WSt::Old;
-            } else if !matches!(w.st, WSt::Idle | WSt::Acked | WSt::Old | WSt::Failed | WSt::Lost) {
+            }
+        }
+        self.up = Up::Down;
+        // What the guest was acknowledged for in the incarnation that ended is promised only as far as the durable floor.
+        self.g.acked = self.g.floor;
+    }
+
+    /// The process dies and the machine runs on: every byte it wrote to a file is there for the next one (E-page-cache), so what the guest was
+    /// acknowledged for stays promised.
+    fn kill(&mut self) {
+        // Site::WpKill
+        self.end_incarnation();
+        self.up = Up::Killed;
+        // The next open counts its directory changes from 1, those the dead process left unsynced among them.
+        for (e, _) in &mut self.disk.pend {
+            *e = 1;
+        }
+    }
+
+    /// What was in flight is answered by nobody; a store call may still land.
+    fn end_incarnation(&mut self) {
+        self.orphans.extend(self.req.take());
+        for w in &mut self.g.ws {
+            if !matches!(w.st, WSt::Idle | WSt::Acked | WSt::Old | WSt::Failed | WSt::Lost) {
                 w.st = WSt::Lost;
             }
         }
@@ -905,14 +1263,29 @@ impl S {
                 f.st = GSt::Lost;
             }
         }
-        self.up = Up::Down;
-        // What the guest was acknowledged for in the incarnation that ended is promised only as far as the durable floor.
-        self.g.acked = self.g.floor;
+        if matches!(self.g.snap, Snap::Asked(_)) {
+            self.g.snap = Snap::Failed;
+        }
     }
 
-    fn start_recovery(&mut self) {
+    /// The holder of the flush lock is done: a snapshot's pass goes on to its manifest under the same hold, or the snapshot starts over.
+    fn unlock(&mut self) {
+        let Up::Run(d) = &mut self.up else { return };
+        if d.bg == Bg::Idle {
+            d.publish_only = false;
+            if d.cp == Cp::Owed {
+                d.cp = Cp::Due;
+            }
+            if std::mem::replace(&mut d.cut, CutPass::No) == CutPass::Done {
+                d.bg = Bg::Cut;
+            }
+        }
+    }
+
+    fn start_recovery(&mut self, same_boot: bool) {
         self.up = Up::Rcv(Box::new(Rcv {
             stage: 0,
+            same_boot,
             ph: [0; NB],
             meta: None,
             persisted: 0,
@@ -923,6 +1296,7 @@ impl S {
             sync_dir: false,
             unlink: false,
             rewrite: false,
+            sync_rotated: false,
             boundary: 0,
             act: 0,
             flushing: None,
@@ -1050,6 +1424,25 @@ impl S {
             A::Resolve(i) => self.resolve_write(i),
             A::GfIssue(op) => self.gf_issue(m, op),
             A::GfResolve(k) => self.gf_resolve(k),
+            A::Look(i) => self.look(i),
+            A::LookStored { i, cold } => self.look_stored(i, cold),
+            A::Enter(i) => self.enter(i),
+            A::CutIssue => {
+                self.g.snap = Snap::Asked(self.g.acked);
+                self.g.next += 1;
+                Some(())
+            }
+            A::CutPass => {
+                self.dmn()?.cut = CutPass::Running;
+                self.get_head()
+            }
+            A::Publish => {
+                let d = self.dmn()?;
+                d.cp = Cp::No;
+                d.publish_only = true;
+                self.get_head()
+            }
+            A::Compact { fail } => self.compact(fail),
             A::Fl { fail } => self.fl_step(fail),
             A::Bg { fail } => self.bg_step(fail),
             _ => None,
@@ -1057,7 +1450,7 @@ impl S {
     }
 
     fn issue(&mut self, m: &Wp, op: u8) -> Option<()> {
-        let GOp::W { blk, fua } = m.script[op as usize] else { return None };
+        let Op1 { blk, fua, trim, .. } = m.script[op as usize].write(op as usize)?;
         let i = m.write_ord(op as usize);
         // Site::WpDecodeIo: the descriptor's FUA bit, as the transport decodes it.
         let flags = OP_WRITE | if fua { dur::UBLK_IO_F_FUA } else { 0 };
@@ -1065,19 +1458,65 @@ impl S {
         // Site::WpAdmit: the admission of the write, taken at the call.
         let facts = WriteFacts { readonly: false, in_bounds: true, empty: false, fenced: false, degraded: false, ssd_over_threshold: false, has_new_blocks: false, fua: io.fua };
         let Admit::Write { sync_after } = write_admit(facts) else { return None };
+        let (_, _, g) = parts!(self);
+        let w = &mut g.ws[i];
+        w.sync_after = sync_after;
+        g.next += 1;
+        if trim {
+            w.after = g.acked[blk as usize];
+            w.st = WSt::Look;
+            return Some(());
+        }
+        self.enter(i as u8)
+    }
+
+    /// Site::WpTrimLocal: the first of a trim's two reads, the block's state on this node.
+    fn look(&mut self, i: u8) -> Option<()> {
+        let (d, _, g) = parts!(self);
+        let w = &mut g.ws[i as usize];
+        w.seen = d.ph[w.blk as usize];
+        w.st = WSt::LookStored;
+        Some(())
+    }
+
+    /// Site::WpTrimStored: the second, what the manifest names for the block. Site::WpTrimRuns: the kernel's verdict over both.
+    fn look_stored(&mut self, i: u8, cold: bool) -> Option<()> {
+        let S { packs, .. } = self;
+        let packs = *packs;
+        let (d, _, g) = parts!(self);
+        let w = g.ws[i as usize];
+        let stored = match newest_entry(&packs, d.list, w.blk as usize) {
+            _ if cold => Stored::Unknown,
+            Some(v) if g.body[v as usize] != 0 => Stored::Data,
+            _ => Stored::Empty,
+        };
+        let (first, end) = trim_kernel::whole_blocks(w.blk as u64 * 8, 8, 8);
+        let known = vec![Known { local: ph(w.seen), stored }; (end - first) as usize];
+        if trim_kernel::trim_runs(first, &known).is_empty() {
+            // Answered as of the newest zeros: every write acknowledged before the trim must be no newer.
+            let zeros = (1..8).rev().find(|v| g.landed[w.blk as usize] >> v & 1 == 1 && g.body[*v as usize] == 0).unwrap_or(0);
+            g.left_data |= zeros < w.after;
+            g.ws[i as usize].val = zeros;
+            g.ws[i as usize].st = WSt::Left;
+        } else {
+            g.ws[i as usize].st = WSt::Enter;
+        }
+        Some(())
+    }
+
+    /// A write, or a trim that empties the block, takes the rotation gate.
+    fn enter(&mut self, i: u8) -> Option<()> {
         let (d, _, g) = parts!(self);
         if d.wlock {
             return None;
         }
-        let seen = ph(d.ph[blk as usize]);
+        let w = &mut g.ws[i as usize];
+        let seen = ph(d.ph[w.blk as usize]);
         // Site::WpReadVerdict: does the write promote the flushing file's copy of its block?
         let promotes = promote::read_verdict(d.rot.is_some(), seen, false, false, false) == ReadV::Claim;
-        let w = &mut g.ws[i];
-        w.sync_after = sync_after;
         w.seen = pc(seen);
         w.ff = d.rot.unwrap_or(NOFILE);
         w.st = if promotes { WSt::Promoting } else { WSt::Promoted };
-        g.next += 1;
         Some(())
     }
 
@@ -1096,7 +1535,7 @@ impl S {
         }
         let seen = now;
         let ff = w.ff as usize;
-        let zero = disk.ino[ff][b].vol == 0;
+        let zero = g.body[disk.ino[ff][b].vol as usize] == 0;
         // Site::WpPromote: copy the flushing file's block into the active file, or leave it.
         match promote::copy_verdict(seen, zero, false, true) {
             CopyV::Copy | CopyV::CopyLocked => {
@@ -1126,13 +1565,18 @@ impl S {
     }
 
     fn land(&mut self, i: u8) -> Option<()> {
-        // Site::WpLand: the data lands in the active file.
+        // Site::WpLand: the data lands in the active file. Site::WpPresent: a block that is not present is made CLEAN before it, which a
+        // promoter that has not copied yet sees (or, had it claimed the block already, its claim is void: `preimage`'s proof, not this model's).
         let (d, disk, g) = parts!(self);
         let b = g.ws[i as usize].blk as usize;
+        if ph(d.ph[b]) == Phase::NotPresent {
+            d.ph[b] = pc(Phase::Clean);
+        }
         let v = g.lctr;
         g.lctr += 1;
         put(&mut disk.ino[d.act as usize][b], v);
         g.landed[b] |= 1 << v;
+        g.body[v as usize] = g.ws[i as usize].body;
         let w = &mut g.ws[i as usize];
         w.val = v;
         w.st = WSt::Landed;
@@ -1330,22 +1774,84 @@ impl S {
         Some(())
     }
 
+    /// Site::WpGetHead: the head is read before anything is named (`resolve_head`).
+    fn get_head(&mut self) -> Option<()> {
+        self.req = Some(Op::Get { key: head_key() });
+        let d = self.dmn()?;
+        d.bg = Bg::WaitGet;
+        d.ck_done = false;
+        d.snap = 0;
+        Some(())
+    }
+
+    /// One step of the compaction. The chunk's pack indexes are immutable, so what it decides over them is one step with its read of the list.
+    fn compact(&mut self, fail: bool) -> Option<()> {
+        if fail {
+            self.timeouts = self.timeouts.checked_sub(1)?;
+        }
+        let S { up, g, packs, slots, pk, .. } = self;
+        let Up::Run(d) = up else { return None };
+        match d.cp {
+            Cp::Due => {
+                let list = listed(d.list);
+                let row: Vec<(u32, u8)> = list.iter().flat_map(|p| (0..NB).map(move |b| (b as u32, *p))).filter(|(b, p)| packs[*p as usize][*b as usize] != NOPACK).collect();
+                let offs: Vec<u32> = row.iter().map(|(b, _)| *b).collect();
+                let vals: Vec<u8> = row.iter().map(|(b, p)| packs[*p as usize][*b as usize]).collect();
+                let comp: Vec<u32> = vals.iter().map(|v| g.body[*v as usize] as u32).collect();
+                // Site::WpCompactTrigger, Site::WpCompactDead
+                let due = match compaction_kernel::trigger(list.len(), MANY_PACKS, 0, 0) {
+                    Trigger::Compact => true,
+                    Trigger::EvalDeadRatio => compaction_kernel::dead_exceeds(compaction_kernel::dead_entries(&offs, &comp), offs.len(), DEAD_PPM),
+                    Trigger::Skip => false,
+                };
+                // A failed fetch or upload: the chunk stays as it is, and the next flush that uploads looks again.
+                if !due || fail {
+                    d.cp = Cp::No;
+                    return Some(());
+                }
+                // Site::WpCompactPlan
+                let new = match compaction_kernel::plan(&offs, &comp) {
+                    Merged::Empty => 0,
+                    Merged::Pack(live) => {
+                        let mut base = [NOPACK; NB];
+                        for i in live {
+                            base[offs[i] as usize] = vals[i];
+                        }
+                        name_pack(packs, slots, pk, &g.body, d.head_pub + 1, base)?
+                    }
+                };
+                d.cp = Cp::Swap { old: d.list, new };
+            }
+            Cp::Swap { old, new } => {
+                let ids = |l: u16| listed(l).into_iter().map(u64::from).collect::<Vec<u64>>();
+                let current = (d.list != 0).then(|| ids(d.list));
+                // Site::WpCompactSwap: over the list as it is now.
+                d.cp = match compaction_kernel::swap_packs(current.as_deref(), &ids(old), &ids(new as u16)) {
+                    Some(swapped) => {
+                        d.list = list_of(&swapped.iter().map(|p| *p as u8).collect::<Vec<u8>>())?;
+                        Cp::Publish
+                    }
+                    None => Cp::No,
+                };
+            }
+            Cp::No | Cp::Owed | Cp::Publish => return None,
+        }
+        Some(())
+    }
+
     /// One step of the background flush cycle.
     fn bg_step(&mut self, fail: bool) -> Option<()> {
         if fail {
             self.fails = self.fails.checked_sub(1)?;
         }
-        let S { up, disk, g, store, req, packs, pk, cycles, .. } = self;
+        if self.dmn()?.bg == Bg::Idle {
+            self.cycles = self.cycles.checked_sub(1)?;
+            return self.get_head();
+        }
+        let S { up, disk, g, req, packs, slots, pk, .. } = self;
         let Up::Run(d) = up else { return None };
         match d.bg {
-            Bg::Idle => {
-                // Site::WpGetHead: the head is read before anything is named (`resolve_head`).
-                *cycles = cycles.checked_sub(1)?;
-                *req = Some(Op::Get { key: head_key() });
-                d.bg = Bg::WaitGet;
-                d.ck_done = false;
-                d.snap = 0;
-            }
+            Bg::Got if d.publish_only => d.bg = Bg::HeadPut,
             Bg::Got => {
                 // Site::WpHeldClaims: what a flush that stopped for an attach left claimed is uploaded from the flushing file, with no rotation.
                 let kept = std::mem::replace(&mut d.paused, Paused::No) != Paused::No;
@@ -1410,30 +1916,53 @@ impl S {
                 if !fail {
                     sync_dir(d, disk, e);
                 }
+                if d.snap == 0 && d.cut == CutPass::Running {
+                    d.cut = CutPass::Done;
+                }
                 d.bg = if d.snap == 0 { Bg::Retire } else { Bg::PackPut };
             }
             Bg::PackPut => {
                 // Site::V51AdderPackPut: the pack of the claimed blocks (read from the flushing file), create-only.
                 let rot = d.rot?;
-                *pk += 1;
-                let id = *pk as usize;
-                if id >= MAXP {
-                    return None;
-                }
-                let mut vals = [NOPACK; NB];
-                for (b, v) in vals.iter_mut().enumerate() {
-                    if d.snap >> b & 1 == 1 {
-                        *v = disk.ino[rot as usize][b].vol;
+                d.pack_vals = [NOPACK; NB];
+                for b in (0..NB).filter(|b| d.snap >> b & 1 == 1) {
+                    let v = disk.ino[rot as usize][b].vol;
+                    // Site::WpLeftOut
+                    let bytes = g.body[v as usize];
+                    let same = newest_entry(packs, d.list, b).map(|e| g.body[e as usize] == bytes);
+                    if !flush_kernel::already_stored(same, bytes == 0) {
+                        d.pack_vals[b] = v;
                     }
                 }
-                packs[id] = vals;
-                d.pack_id = id as u8;
-                *req = Some(Op::Put { key: Key::pack(id as u8), body: Body::Pack, cond: Cond::Create });
-                d.bg = Bg::WaitPack;
+                if d.pack_vals == [NOPACK; NB] {
+                    d.pack_id = 0;
+                    d.bg = Bg::Name;
+                } else {
+                    d.pack_id = name_pack(packs, slots, pk, &g.body, d.head_pub + 1, d.pack_vals)?;
+                    *req = Some(Op::Put { key: Key::pack(d.pack_id), body: Body::Pack, cond: Cond::Create });
+                    d.bg = Bg::WaitPack;
+                }
+            }
+            Bg::Name => {
+                // Site::WpName: the manifest in memory names the pack, as the newest, whether or not it names it already.
+                if d.pack_id != 0 {
+                    let mut l = listed(d.list);
+                    l.push(d.pack_id);
+                    d.list = list_of(&l)?;
+                }
+                // Site::WpNeedsPut: something new to name, or the manifest in memory is ahead of the stored one.
+                d.bg = if manifest_cover::needs_put(d.pack_id != 0, d.list != d.head_packs) { Bg::HeadPut } else { Bg::Evict(manifest_cover::covered(false, false)) };
+            }
+            Bg::Cut => {
+                // Site::WpCutManifest: the snapshot's manifest is the one in memory, under the flush lock of its pass.
+                if let Snap::Asked(least) = g.snap {
+                    g.snap = Snap::Taken(least, d.list);
+                }
+                d.bg = Bg::Idle;
             }
             Bg::HeadPut => {
                 // Site::V51AdderCommit: the head CAS naming the pack, If-Match the version read.
-                let body = Body::Head { packs: d.head_packs | 1 << d.pack_id, inc: 1, tok: 1, published: d.head_pub + 1, creating: false };
+                let body = Body::Head { packs: d.list, inc: 1, tok: 1, published: d.head_pub + 1, creating: false };
                 *req = Some(Op::Put { key: head_key(), body, cond: Cond::IfMatch(d.head_etag) });
                 d.bg = Bg::WaitHead;
             }
@@ -1449,8 +1978,16 @@ impl S {
                         d.ph[b] = pc(np);
                     }
                 }
+                if d.pack_id != 0 && !d.publish_only && d.cp == Cp::No {
+                    d.cp = Cp::Owed;
+                }
+                if d.cut == CutPass::Running {
+                    d.cut = CutPass::Done;
+                }
                 d.bg = Bg::CkSnap;
             }
+            // The publish of a swap failed: the manifest in memory stays ahead, and the next pass publishes it.
+            Bg::Fail if d.publish_only => d.bg = Bg::Idle,
             Bg::Fail => {
                 // Site::WpRequeue: the next block still SYNCING is copied back to the active file and made DIRTY, beside guest writes, under the
                 // block's claim: a write that has read the state but not promoted yet finds it changed (`recheck_verdict`), as beside another write.
@@ -1574,9 +2111,8 @@ impl S {
                 }
                 d.bg = Bg::Idle;
             }
-            Bg::WaitGet | Bg::WaitPack | Bg::WaitHead => return None,
+            Bg::Idle | Bg::WaitGet | Bg::WaitPack | Bg::WaitHead => return None,
         }
-        let _ = (g, store);
         Some(())
     }
 }
@@ -1588,11 +2124,12 @@ impl S {
 impl S {
     fn recover_step(&mut self, _m: &Wp) -> Option<()> {
         let sess = self.sess;
-        let S { up, disk, .. } = self;
+        let list = self.stored_list();
+        let S { up, disk, orphans, .. } = self;
         let Up::Rcv(r) = up else { return None };
         match r.stage {
             0 => {
-                let dir = disk.dd;
+                let dir = disk.vdir();
                 r.meta = dir.meta;
                 r.persisted = dir.meta.map_or(0, |m| m.max_seq);
                 let rot_seq = dir.meta.map_or(0, |m| m.rot_seq);
@@ -1600,10 +2137,10 @@ impl S {
                 // Site::WpFloor
                 let min_seq = replay_floor(r.persisted as u64, rot_seq as u64) as u8;
                 // Site::WpReplay: every record judged as `Wal::replay_outcome` does, from the end.
-                let (entries, max_seen, corrupt) = replay(&disk.wal, min_seq);
+                let (entries, max_seen, corrupt) = replay(&disk.wal, min_seq, r.same_boot);
                 r.entries = entries;
                 // Site::WpRecoverPlan
-                let facts = RecoverFacts { flushing_exists: dir.flushing.is_some(), passive: false, wal_corrupt: corrupt > 0, wal_torn: false, trust: dur::Trust::DurableOnly, persisted_max_seq: r.persisted as u64, wal_max_seq: max_seen as u64 };
+                let facts = RecoverFacts { flushing_exists: dir.flushing.is_some(), passive: false, wal_corrupt: corrupt > 0, wal_torn: false, trust: dur::open_trust(false, r.same_boot, false), persisted_max_seq: r.persisted as u64, wal_max_seq: max_seen as u64 };
                 let Recover::Go(plan) = recover_plan(facts) else {
                     *up = Up::Refused;
                     return Some(());
@@ -1614,6 +2151,7 @@ impl S {
                 r.sync_dir = plan.sync_dir_before_unlink();
                 r.unlink = plan.unlink();
                 r.rewrite = plan.rewrite_wal();
+                r.sync_rotated = plan.sync_rotated_before_rewrite();
                 r.act = dir.active;
                 if r.act == NOFILE {
                     // A crash kept a rotation's rename and lost the file it created: the open creates an empty one.
@@ -1650,10 +2188,17 @@ impl S {
                     let mut recs: Vec<Rec> = r.entries.iter().map(|(b, s)| Rec { blk: *b, seq: *s, started: 0, done: 0, sess: 0, hole: false }).collect();
                     if let Some(km) = r.entries.iter().map(|(_, s)| *s).max() {
                         fsync(&mut disk.ino[r.act as usize]);
+                        if let (true, Some(f)) = (r.sync_rotated, r.flushing) {
+                            fsync(&mut disk.ino[f as usize]);
+                        }
                         recs.push(Rec { blk: MARKER, seq: km + 1, started: 0, done: 0, sess: 0, hole: false });
                     }
                     disk.wal = recs;
                     disk.wal_dur = disk.wal.len() as u8;
+                    // The directory fsync that makes the rename durable covers every change before it.
+                    for (_, op) in std::mem::take(&mut disk.pend) {
+                        apply(&mut disk.dd, op);
+                    }
                 }
             }
             3 => {
@@ -1711,7 +2256,9 @@ impl S {
                 }
             }
             _ => {
-                let d = Dmn::fresh(r.ph, r.initial_seq, 1, sess, r.act);
+                // Site::V51AttachSeize: the open reads the manifest and takes the head, so a commit an earlier process left in flight is refused.
+                orphans.retain(|op| !matches!(op, Op::Put { body: Body::Head { .. }, .. }));
+                let d = Dmn::fresh(r.ph, r.initial_seq, 1, sess, r.act, list);
                 *up = Up::Run(Box::new(d));
                 return Some(());
             }
@@ -1723,7 +2270,7 @@ impl S {
 }
 
 /// `Wal::replay_outcome` over the model's WAL: the records to replay as `(block, sequence)`, the highest sequence seen, the corrupt count.
-fn replay(wal: &[Rec], min_seq: u8) -> (Vec<(u8, u8)>, u8, u64) {
+fn replay(wal: &[Rec], min_seq: u8, same_boot: bool) -> (Vec<(u8, u8)>, u8, u64) {
     let mut tally = Tally::default();
     let mut verdicts = vec![Record::Accept; wal.len()];
     let mut best_done: BTreeMap<u8, u8> = BTreeMap::new();
@@ -1735,8 +2282,8 @@ fn replay(wal: &[Rec], min_seq: u8) -> (Vec<(u8, u8)>, u8, u64) {
             (false, Some((sess, started))) => (Some(started as u32), best_done.get(&sess).map(|d| *d as u32)),
         };
         // Site::WpRecordVerdict
-        // The model's recovery follows a power loss, so the file is never whole (`durability::wal_record_verdict`).
-        let j = wal_record_verdict(true, intact, false, ref_started, witness_done, tally);
+        // The file is whole while the machine has kept running since the last open.
+        let j = wal_record_verdict(true, intact, same_boot, ref_started, witness_done, tally);
         tally = j.tally;
         verdicts[i] = j.record;
         if intact {
@@ -1757,7 +2304,7 @@ fn replay(wal: &[Rec], min_seq: u8) -> (Vec<(u8, u8)>, u8, u64) {
             continue;
         }
         // Site::WpReplayAction: after a power loss a record marks its block only below a durable marker.
-        if replay_action(false, r.seq as u64, trusted as u64, true) == Mark::Dirty {
+        if replay_action(false, r.seq as u64, trusted as u64, !same_boot) == Mark::Dirty {
             entries.push((r.blk, r.seq));
         }
     }

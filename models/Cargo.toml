@@ -74,6 +74,18 @@ mut_f18_today = ["glidefs-kernels/mut_f18_today"]
 mut_f19_today = ["glidefs-kernels/mut_f19_today"]
 mut_handback_unlogged = ["glidefs-kernels/mut_handback_unlogged"]
 mut_f1_today = ["glidefs-kernels/mut_f1_today"]
+# Trims and compactions over the same model (tests/freed.rs).
+mut_compaction_zero_anywhere_drops = ["glidefs-kernels/mut_compaction_zero_anywhere_drops"]
+mut_compaction_drops_newest = ["glidefs-kernels/mut_compaction_drops_newest"]
+mut_compaction_keeps_zero_entries = ["glidefs-kernels/mut_compaction_keeps_zero_entries"]
+mut_compaction_empty_chunk_uploads = ["glidefs-kernels/mut_compaction_empty_chunk_uploads"]
+mut_compaction_swap_keeps_an_old_pack = ["glidefs-kernels/mut_compaction_swap_keeps_an_old_pack"]
+mut_compaction_swap_drops_tail = ["glidefs-kernels/mut_compaction_swap_drops_tail"]
+mut_trim_skips_an_unknown_index = ["glidefs-kernels/mut_trim_skips_an_unknown_index"]
+mut_trim_skips_a_local_block = ["glidefs-kernels/mut_trim_skips_a_local_block"]
+mut_flush_leaves_an_emptied_block_out = ["glidefs-kernels/mut_flush_leaves_an_emptied_block_out"]
+mut_new4_today = ["glidefs-kernels/mut_new4_today"]
+mut_recovery_leaves_the_rotated_file_unsynced = ["glidefs-kernels/mut_recovery_leaves_the_rotated_file_unsynced"]
 
 [lints]
 workspace = true

@@ -7286,6 +7286,25 @@ fn a_failed_write_leaves_no_bytes_in_the_block_it_gives_back() {
     assert!(zeros(&file_bytes(&cache, bs, 2 * PAGE as usize)));
 }
 
+/// A zero-copy write of the same page, which takes no block lock, lands between the bytes of a write (or a zeroing) and the end of it: no
+/// baseline of the bytes it replaced is left, or the flush would call the good block corrupt. Red under `mut_baseline_after_the_bytes`.
+#[test]
+fn a_landing_leaves_no_baseline_of_bytes_another_replaced() {
+    for zeroing in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let cache = open_slot(dir.path());
+        cache.write(4 * PAGE, &[0x22; PAGE as usize]).unwrap();
+        *cache.inner.beside_landing.lock() = Some(Box::new(|inner| {
+            inner.pwrite_data_file(&[0x33; PAGE as usize], 0).unwrap();
+            inner.invalidate_page_crcs(0, PAGE);
+        }));
+        if zeroing { cache.zero_range(0, 2 * PAGE).unwrap() } else { cache.write(0, &[0x11; 2 * PAGE as usize]).unwrap() }
+        let baselines = cache.inner.page_crcs.get(&0).unwrap();
+        assert_eq!(baselines[0], 0, "zeroing={zeroing}: a baseline of bytes that are gone");
+        assert_ne!(baselines[1], 0, "the page beside it keeps its own");
+    }
+}
+
 #[test]
 fn a_failed_materialization_leaves_no_bytes() {
     let dir = TempDir::new().unwrap();

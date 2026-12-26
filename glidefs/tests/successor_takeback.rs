@@ -14,15 +14,19 @@ fn config(dir: &std::path::Path) -> WriteCacheConfig {
     WriteCacheConfig { cache_dir: dir.to_path_buf(), device_name: "vol".to_string(), device_size: 1024 * 1024, block_size: BLOCK }
 }
 
-/// The predecessor: block 0 written and in the `.meta` as DIRTY, then rotated into the flushing file, which stays (a failed flush). With
-/// `write_after`, block 1 is written after the rotation.
+/// The predecessor: blocks 0, 2 and 3 written, block 2 trimmed, all in the `.meta` as DIRTY, then rotated into the flushing file, which stays (a
+/// failed flush). With `write_after`, block 1 is written and block 3 trimmed after the rotation.
 async fn predecessor(dir: &std::path::Path, write_after: bool) -> WriteCache<Active> {
     let cache = WriteCache::<Initializing>::open(config(dir)).unwrap().finish_recovery().await.unwrap();
-    cache.write(0, &[0x77; BLOCK]).unwrap();
+    for block in [0, 2, 3] {
+        cache.write(block * BLOCK as u64, &[0x77; BLOCK]).unwrap();
+    }
+    cache.zero_range(2 * BLOCK as u64, BLOCK as u64).unwrap();
     cache.checkpoint().await.unwrap();
     cache.test_rotate_and_snapshot().unwrap();
     if write_after {
         cache.write(BLOCK as u64, &[0x55; BLOCK]).unwrap();
+        cache.zero_range(3 * BLOCK as u64, BLOCK as u64).unwrap();
     }
     cache
 }
@@ -38,6 +42,9 @@ async fn takeover(dir: &std::path::Path, write_after: bool) {
     cache.recover_pending_flush_file().unwrap();
     set_successor_passive(false);
     assert_eq!(cache.read_local_only(0, BLOCK).unwrap()[..], [0x77; BLOCK], "the block whose bytes were only in the flushing file");
+    let block_3 = if write_after { 0 } else { 0x77 };
+    assert_eq!(cache.read_local_only(2 * BLOCK as u64, BLOCK).unwrap()[..], [0; BLOCK], "trimmed before the rotation");
+    assert_eq!(cache.read_local_only(3 * BLOCK as u64, BLOCK).unwrap()[..], [block_3; BLOCK], "in the flushing file, and trimmed after the rotation: {write_after}");
     if write_after {
         assert_eq!(cache.read_local_only(BLOCK as u64, BLOCK).unwrap()[..], [0x55; BLOCK], "the write after the rotation");
     }

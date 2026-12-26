@@ -10105,9 +10105,11 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let (router, handler) = opened(&dir, &s3).await;
             handler.write(0, &[0xAA; 4096], false).await.unwrap();
+            handler.write(256 * 1024, &[0xEE; 4096], false).await.unwrap();
             handler.flush().unwrap();
             let synced = image_of(&dir);
             handler.write(0, &[0xBB; 4096], false).await.unwrap();
+            handler.trim(256 * 1024, 128 * 1024, false).await.unwrap();
             let cache = Arc::clone(&router.exports_map().get("vol1").unwrap().cache);
             cache.fail_next_sync(of);
             // A FLUSH reaches a rotated file only when a rotation left one: the drain's own sync meets that fault.
@@ -10142,12 +10144,14 @@ mod tests {
 
             let (_back, handler) = opened(&after_loss, &s3).await;
             holds_at(&handler, 0, 0xBB, &what).await;
+            holds_at(&handler, 256 * 1024, 0, &format!("{what}: trimmed, and drained as empty")).await;
             handler.write(4096, &[0xDD; 4096], false).await.unwrap();
             handler.flush().expect("opened from the store, the cache flushes");
             let second = image_of(&after_loss);
             power_off(&second, "vol1");
             let (_second, handler) = opened(&second, &s3).await;
             holds_at(&handler, 0, 0xBB, &what).await;
+            holds_at(&handler, 256 * 1024, 0, &what).await;
             holds_at(&handler, 4096, 0xDD, &format!("{what}: a FLUSHed write survives the second loss")).await;
         }
     }

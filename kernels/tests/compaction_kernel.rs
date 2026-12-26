@@ -1,8 +1,7 @@
-//! `compaction_kernel`: what a compaction keeps, when its manifest swap applies, and which packs the swapped list stops naming. Red under
-//! `mut_compaction_drops_newest`, `mut_compaction_swap_drops_tail`, `mut_compaction_swap_needs_exact_list`,
-//! `mut_compaction_dead_entries_zero` and `mut_compaction_released_keeps_result`.
+//! `compaction_kernel`: what a compaction keeps, when its manifest swap applies, and which packs the swapped list stops naming. Each test is
+//! red under the mutants of `compaction_kernel`'s header that touch what it checks.
 use glidefs_kernels::compaction_kernel::{
-    dead_entries, dead_exceeds, hash_matches, merge_newest, plan, released, swap_packs, trigger, Trigger,
+    dead_entries, dead_exceeds, hash_matches, merge_newest, plan, released, swap_packs, trigger, Merged, Trigger,
 };
 
 #[test]
@@ -11,18 +10,23 @@ fn the_newest_entry_of_an_offset_wins() {
     assert_eq!(merge_newest(&[5, 7, 5, 5]), vec![1, 3], "positions 0 and 2 are superseded by 3");
     assert_eq!(merge_newest(&[]), Vec::<usize>::new());
     assert_eq!(merge_newest(&[1, 2, 3]), vec![0, 1, 2], "distinct offsets all survive");
-    assert_eq!(dead_entries(&[5, 7, 5, 5]), 2);
 }
 
 #[test]
-fn a_zero_block_is_a_kept_tombstone_and_the_rest_are_fetched() {
-    // Entry 2 (offset 5) zeroes what entry 0 wrote: the tombstone is kept, the older block is not fetched.
-    let p = plan(&[5, 7, 5], &[100, 200, 0]);
-    assert_eq!(p.tombstones, vec![2]);
-    assert_eq!(p.fetches, vec![1]);
-    assert_eq!(p.live(), 2);
-    let empty = plan(&[], &[]);
-    assert_eq!(empty.live(), 0, "an empty merge builds no pack");
+fn a_newest_zero_entry_is_left_out() {
+    // Entry 2 (offset 5) empties what entry 0 wrote: neither is in the result.
+    assert_eq!(plan(&[5, 7, 5], &[100, 200, 0]), Merged::Pack(vec![1]));
+}
+
+#[test]
+fn a_block_written_after_it_was_emptied_is_kept() {
+    assert_eq!(plan(&[5, 5, 5], &[100, 0, 300]), Merged::Pack(vec![2]));
+}
+
+#[test]
+fn a_chunk_with_nothing_left_builds_no_pack() {
+    assert_eq!(plan(&[5, 7, 5, 7], &[100, 200, 0, 0]), Merged::Empty);
+    assert_eq!(plan(&[], &[]), Merged::Empty);
 }
 
 #[test]
@@ -67,11 +71,31 @@ fn a_swap_of_a_diverged_or_missing_list_aborts() {
 }
 
 #[test]
+fn a_swap_names_none_of_the_packs_it_replaced() {
+    // The result left out a zero entry of pack 2: pack 1, which it was hiding, must be gone too.
+    assert_eq!(swap_packs(Some(&[1, 2, 9]), &[1, 2], &[3]), Some(vec![3, 9]));
+    assert_eq!(swap_packs(Some(&[1, 2, 9]), &[1, 2], &[]), Some(vec![9]));
+}
+
+#[test]
 fn the_dead_entries_are_counted() {
-    assert_eq!(dead_entries(&[5, 7, 5, 5]), 2);
-    assert_eq!(dead_entries(&[1, 2, 3]), 0);
-    assert_eq!(dead_entries(&[4, 4, 4, 4]), 3);
-    assert!(dead_exceeds(dead_entries(&[4, 4, 4, 4]), 4, 500_000), "a chunk rewritten four times over is compacted");
+    assert_eq!(dead_entries(&[5, 7, 5, 5], &[1; 4]), 2);
+    assert_eq!(dead_entries(&[1, 2, 3], &[1; 3]), 0);
+    assert_eq!(dead_entries(&[1, 2, 3], &[1, 0, 1]), 1, "a zero entry is dead though it is the newest");
+    assert_eq!(dead_entries(&[4, 4, 4, 4], &[1; 4]), 3);
+    assert!(dead_exceeds(dead_entries(&[4, 4, 4, 4], &[1; 4]), 4, 500_000), "a chunk rewritten four times over is compacted");
+}
+
+/// 1,000 blocks written, then the same 1,000 emptied: half the entries are superseded, all of them are dead.
+#[test]
+fn an_emptied_chunk_is_compacted_and_a_compacted_one_is_left_alone() {
+    let offs: Vec<u32> = (0..1000).chain(0..1000).collect();
+    let comp: Vec<u32> = std::iter::repeat_n(9, 1000).chain(std::iter::repeat_n(0, 1000)).collect();
+    assert_eq!(trigger(2, 16, 0, 0), Trigger::EvalDeadRatio);
+    assert!(dead_exceeds(dead_entries(&offs, &comp), offs.len(), 500_000));
+    assert_eq!(plan(&offs, &comp), Merged::Empty);
+    assert_eq!(swap_packs(Some(&[1, 2]), &[1, 2], &[]), Some(vec![]));
+    assert_eq!(trigger(1, 16, 0, u64::MAX), Trigger::Skip, "one pack, freshly compacted");
 }
 
 #[test]

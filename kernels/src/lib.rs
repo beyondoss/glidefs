@@ -78,6 +78,7 @@ pub mod ddb_meta;
 pub mod metastore_reply;
 pub mod stop_answer;
 pub mod store_probe;
+pub mod trim_kernel;
 pub mod wal_lock;
 pub mod write_guard;
 pub mod write_order;
