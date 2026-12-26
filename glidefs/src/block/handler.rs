@@ -1459,70 +1459,15 @@ impl BlockHandler {
         Ok(true)
     }
 
-    /// The guest says a range is free. The whole blocks in it that hold data become empty (zeros); the rest is ignored, because what a freed
-    /// range holds is undefined until it is written again. No block is fetched from the store for it.
+    /// Trim (discard) a range of blocks.
+    ///
+    /// Writes zeros to the specified range using optimized platform-specific
+    /// methods (fallocate on Linux, static buffer fallback elsewhere).
+    /// Returns error if the export is readonly.
     pub async fn trim(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
         let _panics = self.entered("trim");
-        self.ride_out("trim", offset, Instant::now(), |started| self.trim_once(offset, u64::from(length), fua, started)).await
-    }
-
-    /// One attempt of [`Self::trim`].
-    async fn trim_once(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<()> {
-        // The gate and the admission of every write (see `write_once`): a trim empties blocks.
-        let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
-            return Ok(());
-        };
-        let bs = self.cache.block_size() as u64;
-        let end = (offset + length) / bs;
-        let mut at = offset.div_ceil(bs);
-        while at < end {
-            let (chunk, per_chunk) = {
-                let vm = self.volume_manifest.read();
-                (vm.chunk_idx_for_block(at), u64::from(vm.blocks_per_chunk()))
-            };
-            let chunk_first = at - at % per_chunk;
-            let stop = end.min(chunk_first + per_chunk);
-            let holds = self.blocks_with_data(chunk, chunk_first, at..stop).await;
-            let mut from = None;
-            for block in at..=stop {
-                match (block < stop && holds[(block - at) as usize], from) {
-                    (true, None) => from = Some(block),
-                    (false, Some(first)) => {
-                        self.zero_filled(first * bs, (block - first) * bs, started).await?;
-                        from = None;
-                    }
-                    _ => {}
-                }
-            }
-            at = stop;
-        }
-        if let Some(ref tracer) = self.write_tracer {
-            tracer.record(offset, length, super::write_trace::TraceOp::Trim);
-        }
-        self.check_flush_threshold();
-        if sync_after {
-            self.flush_off_runtime().await?;
-        }
-        Ok(())
-    }
-
-    /// Which of `blocks` (all of chunk `chunk`) may hold data. A block whose pack index is not in memory may: the guest may never name it again.
-    /// The local states are read BEFORE the manifest: a flush names a block in the manifest before it evicts it, so a block seen evicted is
-    /// named in the manifest read after. The other order could miss a block in between.
-    async fn blocks_with_data(&self, chunk: u32, chunk_first: u64, blocks: std::ops::Range<u64>) -> Vec<bool> {
-        let mut holds: Vec<bool> = blocks.clone().map(|b| !self.cache.block_state(b as usize).is_not_present()).collect();
-        let packs = self.volume_manifest.read().chunk_pack_ids(chunk).map(<[_]>::to_vec).unwrap_or_default();
-        if packs.is_empty() {
-            return holds;
-        }
-        let stored = self.pack_index_cache.existing_blocks(&packs).await;
-        for (held, block) in holds.iter_mut().zip(blocks) {
-            #[allow(clippy::cast_possible_truncation)] // a block's place in its chunk
-            let place = (block - chunk_first) as u32;
-            *held |= stored.as_ref().is_none_or(|s| s.get(&place).is_some_and(|&(_, len)| len > 0));
-        }
-        holds
+        self.ride_out("trim", offset, Instant::now(), |started| self.zero_once(offset, u64::from(length), fua, super::write_trace::TraceOp::Trim, started))
+            .await
     }
 
     /// Write zeros to a range.
@@ -1540,7 +1485,7 @@ impl BlockHandler {
         .await
     }
 
-    /// One attempt of [`Self::write_zeroes`].
+    /// One attempt of [`Self::trim`] and [`Self::write_zeroes`].
     async fn zero_once(&self, offset: u64, length: u64, fua: bool, op: super::write_trace::TraceOp, started: Instant) -> CommandResult<()> {
         // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for

@@ -747,7 +747,7 @@ impl WriteCache<Active> {
     }
 
     /// The ref a pack of these blocks is named by, or `NoPackSlot`.
-    pub fn name_pack(&self, cid: crate::block::pack::PackId) -> Result<crate::block::pack_ref::PackRef, CacheError> {
+    pub(crate) fn name_pack(&self, cid: crate::block::pack::PackId) -> Result<crate::block::pack_ref::PackRef, CacheError> {
         if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(crate::block::pack_ref::PackRef::Chunk(cid));
         }
