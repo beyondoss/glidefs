@@ -889,6 +889,33 @@ async fn test_sync_fence_supersedes_incumbent() {
     }
 }
 
+/// Once another node owns the volume, the collector may delete the packs only the old writer named. The old writer's next flush cannot read them
+/// back, and still says it was fenced: a drain that hears so ends, one that hears of a missing pack answers 500 and is retried.
+#[tokio::test]
+async fn a_superseded_writer_whose_packs_are_collected_still_reads_as_fenced() {
+    use futures::TryStreamExt;
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let mut h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store)).await;
+    h.attach(5, 0).await;
+    h.cache.write(0, b"first").unwrap();
+    h.try_flush().await.expect("the first flush commits");
+    let _b = h.rival(6, 0).await;
+    h.cache.write(8192, b"second").unwrap();
+    assert!(matches!(h.try_flush().await, Err(CacheError::Fenced { .. })), "the takeover is seen");
+
+    let packs: Vec<_> = store.list(None).map_ok(|o| o.location).try_filter(|k| futures::future::ready(k.as_ref().contains("/p/"))).try_collect().await.unwrap();
+    assert!(!packs.is_empty(), "the old writer's packs are in the store");
+    for key in &packs {
+        store.delete(key).await.unwrap();
+    }
+    let empty = TempDir::new().unwrap();
+    h.pack_index_cache = Arc::new(PackIndexCache::open(empty.path()).await.unwrap());
+    match h.try_flush().await {
+        Err(CacheError::Fenced { newer_owner: true, .. }) => {}
+        other => panic!("expected Fenced, got {other:?}"),
+    }
+}
+
 /// A kill -9 and restart: the writer recovers the token the store carries (`<name>.token`, written when the token was installed), so its next
 /// manifest sync is stamped, not FENCED (before: it recovered `0/0` against a stored `1/0`, and every sync of every recovered export was
 /// refused). A volume a newer holder took while it was down still refuses it.
