@@ -841,6 +841,25 @@ impl WriteCache<Active> {
         }
     }
 
+    /// [`Self::publish_live`] outside a flush, with `change` made to the manifest first. A compaction may have left a name no commit may carry
+    /// ([`PUBLISH_FLUSH_PASSES`]): the refused commit wrote nothing and the manifest is the head's again, without `change`, so both are made again.
+    /// Not when blocks were given back to the flush: only a flush publishes those. Callers hold `flush_lock`.
+    pub(crate) async fn publish_change(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        change: impl Fn(&mut crate::block::volume_manifest::VolumeManifest),
+    ) -> Result<bool, CacheError> {
+        let mut starts = 1;
+        loop {
+            change(&mut volume_manifest.write());
+            match self.publish_live(content_store, volume_manifest).await {
+                Err(CacheError::SlotLost { restage }) if restage.is_empty() && starts < PUBLISH_FLUSH_PASSES => starts += 1,
+                published => return published,
+            }
+        }
+    }
+
     /// The question of a pass that wrote no commit (`manifest_cover::must_ask_owner`): one read of the head. Another owner's token latches this
     /// writer fenced, exactly as a refused commit does; a head that cannot be read fails the pass, which is retried. A base image's cache has no
     /// head to own.
@@ -2725,8 +2744,8 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
-        // The publish takes its ticket before it serializes and ends it once the manifest is in the store (`publish_live`), before the checkpoint.
-        self.publish_live(content_store, volume_manifest).await?;
+        // The publish takes its ticket before it serializes and ends it once the manifest is in the store (`publish_change`), before the checkpoint.
+        self.publish_change(content_store, volume_manifest, |_| ()).await?;
         // A cache whose local sync failed checkpoints nothing: the store is where the data is saved.
         if !self.local_sync_failed() {
             self.checkpoint_locked().await?;

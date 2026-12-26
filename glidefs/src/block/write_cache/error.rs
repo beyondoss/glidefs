@@ -3,9 +3,16 @@ use thiserror::Error;
 use crate::block::content_store::ContentStoreError;
 
 impl CacheError {
-    /// A block's bytes were not the ones its index names: the cached index has been dropped and the read is made once more.
+    /// A block's bytes were not the ones its index names: the cached index has been dropped.
     pub(super) fn is_damaged_block(&self) -> bool {
         matches!(self, Self::HashMismatch { .. } | Self::DecompressFailed(_))
+    }
+
+    /// Whether a read that failed so is made once more, from the manifest on. A damaged block is, and so is a pack that is not in the store: a
+    /// compaction replaced it and the collector deleted it after this read took the chunk's pack list. The manifest names the replacement
+    /// before the old pack can go, so the second read finds it. A pack the manifest still names fails that read too.
+    pub(super) fn read_again(&self) -> bool {
+        self.is_damaged_block() || matches!(self, Self::ContentStore(ContentStoreError::ObjectStore(object_store::Error::NotFound { .. })))
     }
 }
 

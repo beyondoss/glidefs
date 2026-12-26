@@ -109,7 +109,7 @@ async fn publish_self_tag(
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
 ) -> Result<(), RouterError> {
     let _flush_guard = cache.flush_lock().lock().await;
-    cache.publish_live(content_store, volume_manifest).await?;
+    cache.publish_change(content_store, volume_manifest, |_| ()).await?;
     Ok(())
 }
 
@@ -647,6 +647,7 @@ pub struct HeldHead {
     pub life: crate::head::HeadLife,
     pub holder: u128,
     pub class: crate::head::HeadClass,
+    /// Something was committed, cut or indexed under the head (`head::Read::never_written` is its negation).
     pub written: bool,
     /// How many cache losses an operator accepted (`HeadRegister::rollback`): the volume's identity for a consumer that must not trust older state.
     pub rollbacks: u64,
@@ -5005,7 +5006,7 @@ impl ExportRouter {
             let Some(r) = heads.read(&name).await.map_err(map)? else { continue };
             let h = r.head();
             if (h.holder >> 64) as u64 == node {
-                out.push(HeldHead { name, inc: h.inc, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: h.cut_hw > 0 || h.indexed, rollbacks: h.rollbacks });
+                out.push(HeldHead { name, inc: h.inc, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: !r.never_written(), rollbacks: h.rollbacks });
             }
         }
         Ok(out)
@@ -7003,8 +7004,7 @@ impl ExportRouter {
         // definition names it.
         {
             let _flush = cache.flush_lock().lock().await;
-            volume_manifest.write().size = new_size_bytes;
-            cache.publish_live(&content_store, &volume_manifest).await?;
+            cache.publish_change(&content_store, &volume_manifest, |vm| vm.size = new_size_bytes).await?;
             self.resize_step(1).await;
             handle.resize(token, def_bytes(&config)).await.map_err(|e| RouterError::ContentStore(e.into()))?;
         }
@@ -7356,13 +7356,13 @@ impl ExportRouter {
         };
         {
             let _flush = cache.flush_lock().lock().await;
-            {
-                let mut vm = volume_manifest.write();
-                if owed.iter().any(|c| c.nonce == vm.writer) {
-                    vm.writer = rand::random::<u128>().max(1);
-                }
-            }
-            cache.publish_live(&content_store, &volume_manifest).await?;
+            cache
+                .publish_change(&content_store, &volume_manifest, |vm| {
+                    if owed.iter().any(|c| c.nonce == vm.writer) {
+                        vm.writer = rand::random::<u128>().max(1);
+                    }
+                })
+                .await?;
         }
         for c in owed {
             self.retire_owed(&c, owed_fate(Owed::Live));

@@ -6609,6 +6609,40 @@ async fn a_cut_or_drain_starts_over_when_a_compaction_named_a_passed_slot() {
     }
 }
 
+/// The same race under a publish that is no flush (a tag of the volume under its own name, a detach's last sync, a resize): it starts over with its
+/// change, where it answered an error, and a detach was not reported (simulator story 985152).
+#[tokio::test]
+async fn a_publish_starts_over_when_a_compaction_named_a_passed_slot() {
+    use crate::block::pack_ref::PackRef;
+    for grow in [false, true] {
+        let h = V2Harness::new().await;
+        h.cache.write(4096, b"one").unwrap();
+        h.flush().await;
+        let old = h.manifest().chunks[&0].packs.clone();
+        let mut data = vec![0u8; 4096];
+        data[..3].copy_from_slice(b"one");
+        let blocks = vec![(crate::block::block_map::blake3_128(&data), 1u32, Bytes::from(crate::block::block_map::lz4_compress(&data)))];
+        let compacted = PackRef::vol("test", h.stored_head().await.head().inc, 0, 2, crate::block::pack::content_pack_id(&blocks));
+        h.content_store.put_volume_pack(compacted, &blocks, 4096).await.unwrap();
+        h.cache.write(2 * 4096, b"two").unwrap();
+        h.flush().await;
+        h.volume_manifest.write().replace_packs_cas_listing(0, &old, vec![compacted]).expect("the swap");
+        let size = h.manifest().size * if grow { 2 } else { 1 };
+        if grow {
+            let _flush = h.cache.flush_lock().lock().await;
+            h.cache.publish_change(&h.content_store, &h.volume_manifest, |vm| vm.size = size).await.expect("a resize");
+        } else {
+            h.cache.sync_manifest(&h.content_store, &h.volume_manifest).await.expect("a detach's last sync");
+        }
+        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&h.stored_head().await.body.manifest).unwrap();
+        assert_eq!(stored.size, size, "the change is in the head");
+        assert_eq!(stored.chunks[&0].packs, h.manifest().chunks[&0].packs);
+        assert!(!stored.chunks[&0].packs.contains(&compacted), "the passed name is in no head");
+        assert_eq!(h.read(4096, 3).await.as_ref(), b"one");
+        assert_eq!(h.read(2 * 4096, 3).await.as_ref(), b"two");
+    }
+}
+
 /// A block the stored head already names (the predecessor flushed the same bytes at the same slot: one key) is durable: `restage_plan` does not
 /// re-stage it (`mut_restage_everything` does), the failed pass gives back nothing, and the next pass settles the block without losing it.
 #[tokio::test]
@@ -6718,6 +6752,8 @@ struct PutCounter {
     deletes: std::sync::atomic::AtomicU64,
     gets: std::sync::atomic::AtomicU64,
     get_bytes: std::sync::atomic::AtomicU64,
+    /// The next GET says it has arrived, then waits to be let go.
+    hold_get: parking_lot::Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
 }
 
 impl std::fmt::Display for PutCounter {
@@ -6737,6 +6773,11 @@ impl object_store::ObjectStore for PutCounter {
         self.inner.put_multipart_opts(l, o).await
     }
     async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        let held = self.hold_get.lock().take();
+        if let Some(held) = held {
+            held.0.notify_one();
+            held.1.notified().await;
+        }
         let reply = self.inner.get_opts(l, o).await?;
         self.gets.fetch_add(1, Ordering::Relaxed);
         self.get_bytes.fetch_add(reply.range.end - reply.range.start, Ordering::Relaxed);
@@ -6823,6 +6864,85 @@ async fn a_compaction_reads_neighbouring_blocks_in_one_request() {
     assert!(bytes <= done.new_pack_size * 3, "{bytes} bytes read for {}", done.new_pack_size);
     for (b, hash) in newest {
         assert_eq!(crate::block::block_map::blake3_128(&h.read(b * BLOCK as u64, BLOCK).await), hash, "block {b}");
+    }
+}
+
+/// A read holds a chunk's pack list while a compaction replaces the packs and the collector deletes them: it is read again from the new list, not
+/// answered as an I/O error (simulator story 985007). A pack the manifest still names and the store does not hold is an error.
+#[tokio::test]
+async fn a_read_outlives_the_packs_it_was_reading() {
+    use object_store::ObjectStore as _;
+    const BLOCK: usize = 4096;
+    #[derive(Debug, Clone, Copy)]
+    enum Way {
+        One,
+        Many,
+        Backfill,
+        ColdIndex,
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        Plan,
+    }
+    let ways = [
+        Way::One,
+        Way::Many,
+        Way::Backfill,
+        Way::ColdIndex,
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        Way::Plan,
+    ];
+    for way in ways {
+        let store = Arc::new(PutCounter::default());
+        let mut h = V2Harness::with_store(1024 * 1024, BLOCK, store.clone()).await;
+        let data: Vec<u8> = (0..2 * BLOCK).map(|i| (i % 251) as u8 + 1).collect();
+        h.cache.write(BLOCK as u64, &data[..BLOCK]).unwrap();
+        h.flush().await;
+        h.cache.write(2 * BLOCK as u64, &data[BLOCK..]).unwrap();
+        h.flush().await;
+        let old = h.manifest().chunks[&0].packs.clone();
+        assert_eq!(old.len(), 2);
+        let cold = TempDir::new().unwrap();
+        let compactors = Arc::clone(&h.pack_index_cache);
+        if matches!(way, Way::ColdIndex) {
+            h.pack_index_cache = Arc::new(PackIndexCache::open(cold.path()).await.unwrap());
+        }
+        let metrics = crate::block::metrics::ExportMetrics::new();
+        let read = |clean: Arc<dyn crate::block::cache::BlockCache>| {
+            let (h, metrics) = (&h, &metrics);
+            async move {
+                let (index, vm, cs) = (&h.pack_index_cache, &h.volume_manifest, &h.content_store);
+                match way {
+                    Way::One | Way::ColdIndex => h.cache.read(BLOCK as u64, BLOCK, &clean, index, vm, cs, metrics).await,
+                    Way::Many => h.cache.read(BLOCK as u64, 2 * BLOCK, &clean, index, vm, cs, metrics).await,
+                    Way::Backfill => h.cache.resolve_block_unclaimed(1, &clean, index, vm, cs, Some(metrics)).await,
+                    #[cfg(all(target_os = "linux", feature = "ublk"))]
+                    Way::Plan => h.cache.resolve_read_plan(BLOCK as u64, BLOCK, &clean, index, vm, cs, metrics).await.map(|plan| {
+                        let super::read::ChunkSource::InMemory(got) = &plan.entries[0].source else { panic!("a stored block is read into memory") };
+                        got.clone()
+                    }),
+                }
+            }
+        };
+        let fresh = || -> Arc<dyn crate::block::cache::BlockCache> { Arc::new(crate::block::cache::SimpleBlockCache::new(1 << 20)) };
+        let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *store.hold_get.lock() = Some(Arc::clone(&hold));
+        let per_chunk = h.volume_manifest.read().blocks_per_chunk();
+        let collected = async {
+            hold.0.notified().await;
+            super::compact::compact_chunk(0, &old, per_chunk, &h.content_store, &compactors, &h.volume_manifest, &fresh(), &super::compact::test_namer("test")).await.unwrap();
+            for pack in &old {
+                store.inner.delete(&pack.key("test-bucket", 0).into()).await.unwrap();
+            }
+            hold.1.notify_one();
+        };
+        let (got, ()) = tokio::join!(read(fresh()), collected);
+        let got = got.unwrap_or_else(|e| panic!("{way:?}: {e}"));
+        assert_eq!(got.as_ref(), &data[..got.len()], "{way:?}");
+        assert!(got.len() >= BLOCK);
+
+        let new = h.manifest().chunks[&0].packs.clone();
+        assert_eq!(new.len(), 1);
+        store.inner.delete(&new[0].key("test-bucket", 0).into()).await.unwrap();
+        assert!(read(fresh()).await.is_err(), "{way:?}: a pack the manifest names is lost");
     }
 }
 
