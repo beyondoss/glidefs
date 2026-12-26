@@ -418,6 +418,15 @@ impl Control {
         self.state().vols.insert(vol, v.clone());
     }
 
+    /// The URI that names `vol` as the caller's next request would, once the create has given it a record.
+    pub(super) fn export_uri(&self, vol: Vol) -> Option<String> {
+        let state = self.state();
+        let v = state.vols.get(&vol)?;
+        let (pool, inc) = v.record.as_ref()?;
+        let Token { generation, lease } = v.token;
+        Some(format!("/api/exports/{}?pool={pool}&inc={inc}&generation={generation}&lease_revision={lease}", name(vol)))
+    }
+
     /// Where the volume's guest runs.
     pub fn attached(&self, vol: Vol) -> Option<NodeId> {
         match self.state().vols.get(&vol)?.life {

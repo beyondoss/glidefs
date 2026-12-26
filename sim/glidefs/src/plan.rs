@@ -129,7 +129,9 @@ impl Act {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Io {
     Write { page: u32, pages: u32, fua: bool, #[serde(default)] fill: Fill },
-    Zero { page: u32, pages: u32, trim: bool, #[serde(default)] fua: bool },
+    /// A write of zeros, or (`trim`) a discard. `cut` shaves bytes off the range's start and end, in multiples of 512 (the device's logical
+    /// block), of a trim only.
+    Zero { page: u32, pages: u32, trim: bool, #[serde(default)] fua: bool, #[serde(default, skip_serializing_if = "uncut")] cut: [u16; 2] },
     Read { page: u32, pages: u32 },
     Flush,
 }
@@ -139,6 +141,34 @@ impl Io {
     pub fn syncs(self) -> bool {
         matches!(self, Io::Flush | Io::Write { fua: true, .. } | Io::Zero { fua: true, .. })
     }
+}
+
+fn uncut(cut: &[u16; 2]) -> bool {
+    *cut == [0, 0]
+}
+
+/// The volumes' block, in pages: what a trim empties whole or not at all.
+pub const BLOCK_PAGES: u32 = 32;
+
+/// The bytes a zeroing request names.
+pub fn zero_bytes(page: u32, pages: u32, cut: [u16; 2]) -> (u64, u32) {
+    let offset = u64::from(page) * PAGE_BYTES + u64::from(cut[0]);
+    (offset, pages * PAGE_BYTES as u32 - u32::from(cut[0]) - u32::from(cut[1]))
+}
+
+const PAGE_BYTES: u64 = crate::history::PAGE as u64;
+
+/// The pages a zeroing request must leave reading zeros: all of a write of zeros, and of a trim those of the whole blocks inside it. Nothing
+/// else may change (`ARCHITECTURE.md`, "Trim").
+pub fn zeroed(page: u32, pages: u32, trim: bool, cut: [u16; 2]) -> std::ops::Range<u32> {
+    if !trim {
+        return page..page + pages;
+    }
+    let (offset, length) = zero_bytes(page, pages, cut);
+    let block = u64::from(BLOCK_PAGES) * PAGE_BYTES;
+    let (from, to) = (offset.div_ceil(block), (offset + u64::from(length)) / block);
+    let from = from as u32 * BLOCK_PAGES;
+    from..(to as u32 * BLOCK_PAGES).max(from)
 }
 
 /// What a write's pages hold ([`crate::history::fill`]).
@@ -262,4 +292,21 @@ pub enum LinkFault {
     /// Everything in flight on the link shares this rate, each way. It makes answers late and nothing else: GlideFS promises to work on a link that
     /// carries 1 MiB/s in all (`glidefs_kernels::request_bound`), so a rate below that is not drawn.
     Narrow { kib_s: u32 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trim_empties_the_whole_blocks_inside_it_and_nothing_else() {
+        assert_eq!(zeroed(32, 32, true, [0, 0]), 32..64);
+        assert_eq!(zeroed(32, 32, true, [512, 0]), 64..64);
+        assert_eq!(zeroed(32, 32, true, [0, 512]), 32..32);
+        assert_eq!(zeroed(31, 66, true, [0, 0]), 32..96);
+        assert_eq!(zeroed(31, 66, true, [4096 - 512, 512]), 32..96);
+        assert_eq!(zeroed(33, 62, true, [0, 0]), 64..64);
+        assert_eq!(zeroed(0, 1, true, [0, 0]), 0..0);
+        assert_eq!(zeroed(5, 3, false, [0, 0]), 5..8);
+    }
 }

@@ -423,11 +423,6 @@ impl Node {
         self.machine.lock().expect("no thread dies holding a machine")
     }
 
-    /// How this machine's guests reach their volumes.
-    pub fn guest_path(&self) -> GuestPath {
-        self.setup.path
-    }
-
     /// The process that takes requests: the newest one that is up.
     fn serving(&self) -> Option<Arc<Process>> {
         self.machine().procs.iter().rev().find(|p| p.up.load(Ordering::Relaxed)).cloned()

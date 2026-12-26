@@ -6,6 +6,7 @@ mod owners;
 mod ownership;
 pub(crate) mod progress;
 mod storage;
+mod trim;
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +43,7 @@ pub fn rules() -> Vec<Box<dyn Rule>> {
         Box::new(data::Data::default()),
         Box::new(owners::Owners::default()),
         Box::new(storage::Storage::default()),
+        Box::new(trim::Trim::default()),
         Box::new(progress::Progress::default()),
     ]
 }

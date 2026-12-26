@@ -4,15 +4,24 @@
 //! (`block/cache.rs`). So every read that judges the store is by a spare node whose disk and memory are new for that one volume.
 //!
 //! All of it goes through the caller and the guest as a plan's steps do, with step ids after the plan's, so the rules need no case for it.
-use super::{DEADLINE, World, gc};
-use crate::history::{DiskLeft, PAGE};
-use crate::plan::{Act, Control, Fill, Io, NodeId, Plan, Source, Step, StepId, VOLUME_PAGES, Vol};
+use super::{DB, DEADLINE, Reply, World, gc};
+use crate::history::{Answer, Boot, DiskLeft, PAGE, What};
+use crate::plan::{Act, Control, Fill, Io, NodeId, Plan, Source, Stale, Step, StepId, VOLUME_PAGES, Vol};
+use glidefs::block::pack::parse_pack_index;
+use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::config::NbdConfig;
+use glidefs::head::HeadRegister;
+use glidefs::metastore::Scoped;
+use hyper::Method;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The most one read asks for, and how much the write that shows a volume works writes.
 const LOOK_PAGES: u32 = 256;
 const LOOK_WRITE: u32 = 4;
+/// Longer than a background flush and the compaction after it take in a healed world.
+const COMPACTS_WITHIN: Duration = Duration::from_secs(60);
 /// The unit GlideFS stores, in pages. A write to any page of a block flushes the whole block anew from the writer's cache.
 const BLOCK_PAGES: u32 = (NbdConfig::DEFAULT_BLOCK_SIZE / PAGE) as u32;
 
@@ -72,9 +81,10 @@ impl<'a> Look<'a> {
             let Some(node) = self.world.control.attached(vol) else { continue };
             // An export no daemon serves has no size, and its guest still calls.
             let size = self.size(node, vol).unwrap_or(VOLUME_PAGES);
-            let wrote = written(self.plan, &[vol]);
-            self.work(node, vol, &wrote, size);
-            self.read(node, vol, &wrote, size);
+            let mut wrote = written(self.plan, &[vol]);
+            let worked_on = self.work(node, vol, &wrote, size);
+            wrote.push((worked_on, worked_on + LOOK_WRITE));
+            self.audit(node, vol, wrote, size);
             worked.insert(vol);
         }
         worked
@@ -86,13 +96,96 @@ impl<'a> Look<'a> {
 
     /// A write to a block the story wrote nothing in. In one it did, the flush would store the block's other pages again from this node's cache,
     /// and hide that the store had lost them.
-    fn work(&mut self, node: NodeId, vol: Vol, wrote: &[(u32, u32)], size: u32) {
+    /// Writes where nothing was written and reads it back; the first page of it.
+    fn work(&mut self, node: NodeId, vol: Vol, wrote: &[(u32, u32)], size: u32) -> u32 {
         let last = (size.saturating_sub(LOOK_WRITE), size);
         let untouched = |p: u32| wrote.iter().chain([&last]).all(|&(from, to)| p + BLOCK_PAGES <= from || p >= to);
         let page = (0..size / BLOCK_PAGES).map(|b| b * BLOCK_PAGES).find(|&p| untouched(p)).unwrap_or(0);
         self.guest(node, vol, Io::Write { page, pages: LOOK_WRITE, fua: false, fill: Fill::Own });
         self.guest(node, vol, Io::Flush);
         self.guest(node, vol, Io::Read { page, pages: LOOK_WRITE });
+        page
+    }
+
+    /// Read everything written of a volume that is drained and quiet, between what the node says is stored and the end of the reads
+    /// (`check/trim.rs`), in a story whose guest deletes. Where its flush threshold is small, a background flush is provoked first: every chunk is looked at by the
+    /// compaction after one, so what it was to drop is gone by then.
+    fn audit(&mut self, node: NodeId, vol: Vol, mut wrote: Vec<(u32, u32)>, size: u32) {
+        // It costs a second read of everything the story wrote, and is about what deletes leave behind.
+        let deletes = self.plan.steps.iter().any(|s| matches!(s.act, Act::Guest(_, Io::Zero { trim: true, .. }) | Act::Stale(_, Stale::Io(Io::Zero { trim: true, .. }))));
+        if !deletes {
+            return;
+        }
+        let mut drained = self.drained(vol);
+        let mut compacted = false;
+        if drained && let Some(threshold) = self.plan.setup.flush_blocks {
+            let free = (0..size / BLOCK_PAGES).rev().map(|b| b * BLOCK_PAGES).filter(|&p| wrote.iter().all(|&(from, to)| p + BLOCK_PAGES <= from || p >= to));
+            let provoke: Vec<u32> = free.take(usize::from(threshold) + 1).collect();
+            let before = self.world.history.events().len();
+            for &page in &provoke {
+                self.guest(node, vol, Io::Write { page, pages: 1, fua: false, fill: Fill::Own });
+                wrote.push((page, page + 1));
+            }
+            std::thread::sleep(COMPACTS_WITHIN);
+            let uploaded = self.world.history.events()[before..].iter().any(|e| matches!(e.what, What::Uploading { node: n, done: true } if n == node));
+            drained = self.drained(vol);
+            compacted = uploaded && drained;
+        }
+        let audit = drained.then(|| self.stored(node, vol)).flatten();
+        let Some((on, stored, chunks)) = audit else {
+            return self.read(node, vol, &wrote, size);
+        };
+        self.world.history.push(What::Audit { vol, on, stored, chunks, compacted });
+        self.read(node, vol, &wrote, size);
+        self.world.history.push(What::AuditEnd { vol });
+    }
+
+    fn drained(&mut self, vol: Vol) -> bool {
+        let before = self.world.history.events().len();
+        self.control(vol, Control::Drain);
+        let step = self.step;
+        self.world.history.events()[before..].iter().any(|e| matches!(&e.what, What::Answer { step: s, answer: Answer::Ok, .. } if *s == step))
+    }
+
+    /// The node's `stored_bytes` of the volume, and what each pack its stored head names holds, asked of the store itself. `None`: its process
+    /// is gone, or a named pack is. Anything else that keeps it from being read is the simulator's to hear of, never a check quietly left out.
+    #[allow(clippy::type_complexity)]
+    fn stored(&self, node: NodeId, vol: Vol) -> Option<(Boot, Option<u64>, Vec<(u32, Vec<Vec<(u32, bool)>>)>)> {
+        let node = self.world.node(node)?;
+        let on = node.boot()?;
+        let name = crate::world::node::name(vol);
+        let uri = self.world.control.export_uri(vol).expect("an attached volume has a record");
+        let (status, body) = match node.http(Method::GET, uri, Vec::new(), DEADLINE) {
+            Reply::Answered(status, body) => (status, body),
+            _ => return None,
+        };
+        assert_eq!(status, 200, "the audit's GET of {name}: {body}");
+        let info: serde_json::Value = serde_json::from_str(&body).expect("the export is told as JSON");
+        let stored = info.get("stored_bytes").and_then(serde_json::Value::as_u64);
+        let (objects, heads) = self.world.cloud.truth();
+        let mut found = Vec::new();
+        for pool in gc::pools(&self.world.cloud) {
+            let prefix = format!("{DB}/exports/{pool}");
+            let scoped = Arc::new(Scoped::new(Arc::clone(&heads), &format!("exports/{pool}")));
+            let register = HeadRegister::new(scoped).with_objects(Arc::clone(&objects), &prefix);
+            let Some(head) = gc::truth(register.read(&name)).expect("the true store answers") else { continue };
+            let manifest = VolumeManifest::deserialize(&head.body.manifest).expect("a head's manifest reads");
+            let mut chunks = Vec::new();
+            for (&chunk, entry) in &manifest.chunks {
+                let mut packs = Vec::new();
+                for pack in &entry.packs {
+                    let key = object_store::path::Path::from(pack.key(&prefix, chunk));
+                    // A pack that is gone or damaged is for the reads and `fsck` to tell; there is nothing to count here.
+                    let bytes = gc::truth(async { objects.get(&key).await?.bytes().await }).ok()?;
+                    let index = parse_pack_index(&bytes).ok()?;
+                    packs.push(index.entries.iter().map(|e| (e.chunk_offset, e.comp_length > 0)).collect());
+                }
+                chunks.push((chunk, packs));
+            }
+            found.push(chunks);
+        }
+        assert_eq!(found.len(), 1, "{name} has one head");
+        Some((on, stored, found.pop().expect("one")))
     }
 
     /// Each range the story wrote, and the last pages, which most plans leave untouched and which must still read zeros. The whole volume would
@@ -212,11 +305,12 @@ fn written(plan: &Plan, vols: &[Vol]) -> Vec<(u32, u32)> {
     let images = images.flat_map(crate::history::image_pages).map(|page| (page, page + 1));
     let writes = plan.steps.iter().filter_map(|s| {
         let (v, io) = match s.act {
-            Act::Guest(v, io) | Act::Stale(v, crate::plan::Stale::Io(io)) => (v, io),
+            Act::Guest(v, io) | Act::Stale(v, Stale::Io(io)) => (v, io),
             _ => return None,
         };
         match io {
-            Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } if all.contains(&v) => Some((page, page.saturating_add(pages))),
+            // A trim puts no data anywhere: what it must leave is under a write's range.
+            Io::Write { page, pages, .. } | Io::Zero { page, pages, trim: false, .. } if all.contains(&v) => Some((page, page.saturating_add(pages))),
             _ => None,
         }
     });

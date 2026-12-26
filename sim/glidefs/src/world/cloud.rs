@@ -491,6 +491,7 @@ impl HttpService for Wire {
             let cut = rng.below(r.body.len());
             (r, Some(cut))
         };
+        crate::world::guest::asked_by_a_trim(|| format!("{} {}", request.method, request.key));
         let to = (self.link.who, self.link.side(&request));
         let up = request.body.len() as u64;
         let land = |cloud: Arc<Cloud>, sent| async move {
@@ -539,6 +540,7 @@ impl DdbApi for Table {
         // DynamoDB is only reached over TLS (`HttpApi::new`), so a damaged reply never parses: the read of the body fails.
         let damaged = |_: &mut Rng, _| Err("connection closed before message completed".to_string());
         let target = target.to_string();
+        crate::world::guest::asked_by_a_trim(|| target.clone());
         let to = (self.link.who, Side::Heads);
         let up = body.to_string().len() as u64;
         let land = |cloud: Arc<Cloud>, _| async move { cloud.table.call(&target, body).await };

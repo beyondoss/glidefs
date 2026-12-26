@@ -109,9 +109,31 @@ enum Shape {
     CutInRotation,
     ForkInSweep,
     BlessInSweep,
+    TrimRewrite,
+    TrimWhole,
+    TrimCompact,
+    TrimUpload,
+    TrimCrash,
+    TrimCopies,
+    TrimFault,
+    TrimRace,
+    TrimCold,
 }
 
-const SHAPES: [Shape; 24] = [
+/// The shapes about deleted blocks, which a story whose guest deletes plays more often than the rest.
+const TRIM_SHAPES: [Shape; 9] = [
+    Shape::TrimRewrite,
+    Shape::TrimWhole,
+    Shape::TrimCompact,
+    Shape::TrimUpload,
+    Shape::TrimCrash,
+    Shape::TrimCopies,
+    Shape::TrimFault,
+    Shape::TrimRace,
+    Shape::TrimCold,
+];
+
+const SHAPES: [Shape; 33] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -136,6 +158,15 @@ const SHAPES: [Shape; 24] = [
     Shape::CutInRotation,
     Shape::ForkInSweep,
     Shape::BlessInSweep,
+    Shape::TrimRewrite,
+    Shape::TrimWhole,
+    Shape::TrimCompact,
+    Shape::TrimUpload,
+    Shape::TrimCrash,
+    Shape::TrimCopies,
+    Shape::TrimFault,
+    Shape::TrimRace,
+    Shape::TrimCold,
 ];
 
 /// What one story switches on.
@@ -241,7 +272,11 @@ impl Gen {
     /// Note what a later write may repeat, and which of those writes are garbage by now.
     fn remember(&mut self, step: StepId, act: &Act) {
         let (vol, page, pages) = match *act {
-            Act::Guest(v, Io::Write { page, pages, .. } | Io::Zero { page, pages, .. }) => (v, page, pages),
+            Act::Guest(v, Io::Write { page, pages, .. }) => (v, page, pages),
+            Act::Guest(v, Io::Zero { page, pages, trim, cut, .. }) => {
+                let gone = crate::plan::zeroed(page, pages, trim, cut);
+                (v, gone.start, gone.len() as u32)
+            }
             Act::Control(v, Control::Purge) => (v, 0, u32::MAX),
             _ => return,
         };
@@ -335,14 +370,53 @@ impl Gen {
         let (page, pages) = self.range(vol);
         match self.below(100) {
             0..12 if self.on(0) => Io::Flush,
-            12..20 if self.on(1) => Io::Zero { page, pages, trim: true, fua: self.on(3) && self.chance(10) },
-            20..25 if self.on(2) => Io::Zero { page, pages, trim: false, fua: self.on(3) && self.chance(10) },
-            25..55 => Io::Read { page, pages },
+            12..24 if self.on(1) => self.trim_io(vol),
+            24..29 if self.on(2) => Io::Zero { page, pages, trim: false, fua: self.on(3) && self.chance(10), cut: [0, 0] },
+            29..55 => Io::Read { page, pages },
             _ => {
                 let fua = self.on(3) && self.chance(10);
                 self.write_io(vol, page, pages, fua)
             }
         }
+    }
+
+    /// A discard as guests send them: whole blocks mostly, and the awkward ones: with partial edges, inside one block, across the chunk edge,
+    /// a whole chunk, the whole volume, and at 512-byte offsets.
+    fn trim_io(&mut self, vol: Vol) -> Io {
+        let end = VOLUME_PAGES + self.vols[usize::from(vol)].grown;
+        let block = self.pick(&self.profile.hot.clone()).expect("a hot block");
+        let (page, pages) = match self.below(32) {
+            0..10 => (block, BLOCK_PAGES * (1 + self.below(3))),
+            10..15 => (block.saturating_sub(1 + self.below(31)), BLOCK_PAGES + 2 + self.below(2 * BLOCK_PAGES as usize)),
+            15..18 => (block + self.below(16), 1 + self.below(16)),
+            18..21 => (CHUNK_PAGES - BLOCK_PAGES * (1 + self.below(2)), BLOCK_PAGES * (2 + self.below(3))),
+            21 => (self.below(2) * CHUNK_PAGES, CHUNK_PAGES),
+            22 if self.chance(30) => (0, end),
+            23..27 => (block, BLOCK_PAGES),
+            _ => self.range(vol),
+        };
+        let page = page.min(end - 1);
+        let pages = pages.min(end - page);
+        let cut = if pages >= 4 && self.chance(12) { [512 * self.below(8) as u16, 512 * self.below(8) as u16] } else { [0, 0] };
+        Io::Zero { page, pages, trim: true, fua: self.on(3) && self.chance(10), cut }
+    }
+
+    /// A discard of exactly these pages.
+    fn trim(&mut self, vol: Vol, page: u32, pages: u32) -> StepId {
+        self.emit(Act::Guest(vol, Io::Zero { page, pages, trim: true, fua: false, cut: [0, 0] }))
+    }
+
+    /// Read these pages, and a page on each side of them.
+    fn read_around(&mut self, vol: Vol, page: u32, pages: u32) {
+        let from = page.saturating_sub(1);
+        self.emit(Act::Guest(vol, Io::Read { page: from, pages: (page + pages + 1 - from).min(VOLUME_PAGES - from) }));
+    }
+
+    /// The first pages of `n` blocks in a row that hold a hot block, inside one chunk.
+    fn region(&mut self, n: u32) -> u32 {
+        let block = self.pick(&self.profile.hot.clone()).expect("a hot block");
+        let chunk = block / CHUNK_PAGES;
+        block.min((chunk + 1) * CHUNK_PAGES - n * BLOCK_PAGES)
     }
 
     /// A write, sometimes of bytes that do not compress or of bytes stored before. A repeat goes to the pages the first write went to.
@@ -1053,6 +1127,318 @@ impl Gen {
                 self.bases = self.bases.max(2);
                 self.upon(When::Ended(again), 0, Act::Gc { grace_ms: 0 });
             }
+            // Write, delete, read, write there again: from a disk that has not uploaded them, one that has, and after a restart of either.
+            Shape::TrimRewrite => {
+                let n = 1 + self.below(3);
+                let at = self.region(n + 1);
+                for _ in 0..=self.below(2) {
+                    for b in 0..n {
+                        self.put(vol, at + b * BLOCK_PAGES, BLOCK_PAGES);
+                    }
+                    match self.below(3) {
+                        0 => self.flush(vol),
+                        1 => {
+                            self.call(vol, Control::Drain);
+                            self.after(vol);
+                        }
+                        _ => {}
+                    }
+                    if self.chance(60) {
+                        self.trim(vol, at, n * BLOCK_PAGES);
+                    } else {
+                        // Partial edges over live data: they keep it.
+                        let cut = 1 + self.below(BLOCK_PAGES as usize - 1);
+                        self.trim(vol, at + cut, n * BLOCK_PAGES);
+                    }
+                    self.read_around(vol, at, n * BLOCK_PAGES);
+                    if self.chance(50) {
+                        self.flush(vol);
+                    }
+                    let (page, pages) = (at + self.below(n as usize * BLOCK_PAGES as usize - 4), 1 + self.below(4));
+                    self.put(vol, page, pages);
+                    self.read_around(vol, at, n * BLOCK_PAGES);
+                    if self.chance(50) {
+                        self.call(vol, Control::Drain);
+                        self.after(vol);
+                        self.read_around(vol, at, n * BLOCK_PAGES);
+                    }
+                }
+            }
+            // A whole chunk, or everything, is deleted: the chunk is to leave the manifest, and writes there afterwards to stay.
+            Shape::TrimWhole => {
+                let edge = CHUNK_PAGES - BLOCK_PAGES;
+                for page in [0, edge, CHUNK_PAGES, VOLUME_PAGES - BLOCK_PAGES] {
+                    self.put(vol, page, BLOCK_PAGES);
+                }
+                if self.chance(80) {
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                }
+                let (from, pages) = match self.below(8) {
+                    0 => (0, VOLUME_PAGES),
+                    1..4 => (CHUNK_PAGES, CHUNK_PAGES),
+                    _ => (0, CHUNK_PAGES),
+                };
+                self.trim(vol, from, pages);
+                for page in [0, edge, CHUNK_PAGES] {
+                    self.emit(Act::Guest(vol, Io::Read { page, pages: 2 }));
+                }
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                for page in [0, edge, CHUNK_PAGES, VOLUME_PAGES - BLOCK_PAGES] {
+                    self.emit(Act::Guest(vol, Io::Read { page, pages: 2 }));
+                }
+                if self.chance(50) {
+                    self.put(vol, from, 3);
+                    self.flush(vol);
+                    self.emit(Act::Guest(vol, Io::Read { page: from, pages: 8 }));
+                }
+            }
+            // Packs pile up in one chunk, blocks of it are deleted, and the upload of that brings a compaction: with deletes, zeros and writes
+            // of the same chunk aimed at its requests, between what it read and what it swaps. Then what it left is read.
+            Shape::TrimCompact => {
+                let Some(threshold) = self.setup.flush_blocks else { return };
+                let n = u32::from(threshold).max(2) + self.below(3);
+                let at = self.region(n + 3);
+                let block = |b: u32| at + b * BLOCK_PAGES;
+                for b in 0..n {
+                    self.put(vol, block(b), BLOCK_PAGES);
+                }
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                for _ in 0..self.below(3) {
+                    let b = self.below(n as usize);
+                    let pages = 1 + self.below(8);
+                    self.put(vol, block(b), pages);
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                }
+                // All of them, or all but some.
+                let keep = if self.chance(40) { 0 } else { 1 + self.below(n as usize / 2) };
+                self.trim(vol, block(keep), (n - keep) * BLOCK_PAGES);
+                if self.chance(30) {
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                }
+                // Enough dirty blocks for the background flush, which compacts. In the other chunk, or beside.
+                let elsewhere = if self.chance(50) { (at + CHUNK_PAGES) % VOLUME_PAGES } else { block(n) };
+                let mut trigger = 0;
+                for b in 0..u32::from(threshold) + 1 {
+                    trigger = self.put(vol, elsewhere + (b % 3) * BLOCK_PAGES + b / 3, 1);
+                }
+                for _ in 0..1 + self.below(4) {
+                    let when = When::Asked { step: trigger, by: node, nth: 1 + self.below(24) };
+                    let b = self.below(n as usize + 1);
+                    let io = match self.below(5) {
+                        0 => Io::Zero { page: block(b), pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] },
+                        1 => Io::Zero { page: block(b), pages: BLOCK_PAGES, trim: false, fua: false, cut: [0, 0] },
+                        _ => Io::Write { page: block(b), pages: 1 + self.below(8), fua: false, fill: Fill::Own },
+                    };
+                    self.upon(when, 0, Act::Guest(vol, io));
+                    // And up it goes, maybe before the compaction has swapped.
+                    if self.chance(50) {
+                        let gap = self.below(20);
+                        self.upon(self.last(), gap, Act::Control(vol, Control::Drain));
+                    }
+                }
+                self.now += 500 + self.below(3000);
+                self.read_around(vol, at, (n + 1) * BLOCK_PAGES);
+                // From another disk, which has only the store.
+                if self.chance(40) {
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                    let to = self.other_node(node).unwrap_or(node);
+                    self.call(vol, Control::Detach);
+                    self.after(vol);
+                    self.call(vol, Control::Attach { on: to });
+                    self.after(vol);
+                    self.read_around(vol, at, (n + 1) * BLOCK_PAGES);
+                }
+            }
+            // Blocks are deleted while they are on their way up, and written again, or not; then nothing may bring them back.
+            Shape::TrimUpload => {
+                let n = 2 + self.below(5);
+                let at = self.region(n);
+                for b in 0..n {
+                    self.put(vol, at + b * BLOCK_PAGES, BLOCK_PAGES);
+                }
+                if self.chance(50) {
+                    self.flush(vol);
+                }
+                let drain = self.order(self.last(), 0, vol, Control::Drain);
+                let when = When::Asked { step: drain, by: node, nth: 1 + self.below(5) };
+                let b = self.below(n as usize);
+                let many = 1 + self.below((n - b) as usize);
+                let trim = Io::Zero { page: at + b * BLOCK_PAGES, pages: many * BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] };
+                self.upon(when, 0, Act::Guest(vol, trim));
+                if self.chance(40) {
+                    let page = at + b * BLOCK_PAGES + self.below(BLOCK_PAGES as usize - 4);
+                    self.upon(self.last(), 0, Act::Guest(vol, Io::Write { page, pages: 2, fua: false, fill: Fill::Own }));
+                }
+                self.upon(When::Ended(drain), 1, Act::Guest(vol, Io::Read { page: at, pages: n * BLOCK_PAGES }));
+                self.now += 500;
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+            }
+            // A delete, and the daemon or the machine goes at any point of it, or after it, before or after a flush.
+            Shape::TrimCrash => {
+                let n = 1 + self.below(4);
+                let at = self.region(n);
+                self.put(vol, at, n * BLOCK_PAGES);
+                match self.below(4) {
+                    0 => self.flush(vol),
+                    1 | 2 => {
+                        self.call(vol, Control::Drain);
+                        self.after(vol);
+                    }
+                    _ => {}
+                }
+                let trim = self.trim(vol, at, n * BLOCK_PAGES);
+                let flushed = self.chance(40);
+                if flushed {
+                    self.flush(vol);
+                }
+                let kind = self.pick(&[Kind::Kill, Kind::PowerLoss, Kind::Handoff, Kind::Stop]).expect("four kinds");
+                if self.profile.faults.contains(&kind) || self.chance(40) {
+                    let fault = self.fault(kind, node);
+                    let when = match self.below(4) {
+                        0 => When::Began(trim),
+                        1 => When::Synced { step: trim, by: node, nth: 1 },
+                        _ => self.last(),
+                    };
+                    let gap = self.below(3);
+                    self.upon(when, gap, Act::Chaos(fault));
+                    if kind == Kind::Handoff {
+                        // Sent while the old process is handing over: it waits at the gate, or the successor gets it.
+                        self.now += 1 + self.below(60);
+                        self.trim(vol, at, BLOCK_PAGES);
+                        let page = at + self.below(BLOCK_PAGES as usize - 2);
+                        self.put(vol, page, 2);
+                    }
+                    self.now += 3500;
+                }
+                self.read_around(vol, at, n * BLOCK_PAGES);
+                self.flush(vol);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+            }
+            // A snapshot or a fork beside deletes holds those answered before it, and keeps what it holds when either side deletes more.
+            Shape::TrimCopies => {
+                if other == vol || self.vols[usize::from(other)].home != Home::Absent {
+                    return;
+                }
+                let n = 2 + self.below(3);
+                let at = self.region(n);
+                for b in 0..n {
+                    self.put(vol, at + b * BLOCK_PAGES, BLOCK_PAGES);
+                }
+                if self.chance(70) {
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                }
+                self.trim(vol, at, BLOCK_PAGES);
+                let cut = self.order(self.last(), 0, vol, Control::Snapshot);
+                if self.chance(60) {
+                    let when = When::Asked { step: cut, by: node, nth: 1 + self.below(8) };
+                    let racing = Io::Zero { page: at + BLOCK_PAGES, pages: (n - 1) * BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] };
+                    self.upon(when, 0, Act::Guest(vol, racing));
+                }
+                self.after(vol);
+                let from = if self.chance(60) { Source::Snapshot(vol, nth) } else { Source::Volume(vol) };
+                self.call(other, Control::Fork { on: node, from });
+                self.after(other);
+                self.read_around(other, at, n * BLOCK_PAGES);
+                // The fork deletes what it inherited; the source does not notice, and the other way round.
+                self.trim(other, at + BLOCK_PAGES, BLOCK_PAGES);
+                self.trim(vol, at, n * BLOCK_PAGES);
+                self.read_around(other, at, n * BLOCK_PAGES);
+                self.call(other, Control::Drain);
+                self.call(vol, Control::Drain);
+                self.after(other);
+                self.after(vol);
+                self.gc_at(self.now, 0);
+                self.gc_at(self.now + 500, 0);
+                self.read_around(other, at, n * BLOCK_PAGES);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+            }
+            // Deletes on a full disk, and around a sync that fails.
+            Shape::TrimFault => {
+                let n = 1 + self.below(4);
+                let at = self.region(n);
+                self.put(vol, at, n * BLOCK_PAGES);
+                if self.chance(60) {
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                } else {
+                    self.flush(vol);
+                }
+                let fault = if self.chance(50) { Fault::DiskFull { node, for_ms: 1000 + self.below(4000) } } else { Fault::FailSyncs { node, n: 1 } };
+                self.emit(Act::Chaos(fault));
+                self.now += 1 + self.below(5);
+                self.trim(vol, at, n * BLOCK_PAGES);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+                self.flush(vol);
+                self.now += 6000;
+                self.flush(vol);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+                if self.chance(40) {
+                    let down_ms = 10 + self.below(500);
+                    self.emit(Act::Chaos(Fault::PowerLoss { node, down_ms }));
+                    self.now += down_ms + 3000;
+                    self.read_around(vol, at, n * BLOCK_PAGES);
+                }
+            }
+            // A delete beside writes and zeros of the same block, several requests in flight at once.
+            Shape::TrimRace => {
+                let at = self.region(2);
+                if self.chance(70) {
+                    self.put(vol, at, 2 * BLOCK_PAGES);
+                    if self.chance(50) {
+                        self.call(vol, Control::Drain);
+                        self.after(vol);
+                    }
+                }
+                for _ in 0..2 + self.below(4) {
+                    let page = at + self.below(BLOCK_PAGES as usize - 8);
+                    let pages = 2 + self.below(8);
+                    if self.chance(50) {
+                        self.put(vol, page, pages);
+                        self.trim(vol, at, BLOCK_PAGES);
+                    } else {
+                        self.trim(vol, at, BLOCK_PAGES);
+                        self.put(vol, page, pages);
+                    }
+                    self.now += 5;
+                    self.read_around(vol, at, BLOCK_PAGES);
+                    self.now += 5;
+                }
+            }
+            // Published blocks are deleted by a node that has not looked at their packs: after a move, or a restart.
+            Shape::TrimCold => {
+                let n = 1 + self.below(4);
+                let at = self.region(n);
+                for b in 0..n {
+                    self.put(vol, at + b * BLOCK_PAGES, BLOCK_PAGES);
+                }
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                let to = self.other_node(node).filter(|_| self.chance(60));
+                if let Some(to) = to {
+                    self.call(vol, Control::Detach);
+                    self.after(vol);
+                    self.call(vol, Control::Attach { on: to });
+                    self.after(vol);
+                } else {
+                    let down_ms = 10 + self.below(500);
+                    self.emit(Act::Chaos(Fault::Kill { node, down_ms }));
+                    self.now += down_ms + 3000;
+                }
+                self.trim(vol, at, n * BLOCK_PAGES);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+            }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
             // log. More blocks than one sector of the log has records for (14), and a flush among them, so that the
             // records behind it say what a completed sync covered: a torn cut shows. Early flushes would leave nothing to checkpoint.
@@ -1089,7 +1475,8 @@ fn profile(rng: &mut Rng) -> Profile {
         3..6 => vec![KINDS[rng.below(KINDS.len())]],
         _ => KINDS.into_iter().filter(|_| rng.below(2) == 0).collect(),
     };
-    let shapes = SHAPES.into_iter().filter(|_| rng.below(3) == 0).collect();
+    // The shapes about deletes are played by their own draw, in the stories whose guest deletes.
+    let shapes = SHAPES.into_iter().filter(|s| rng.below(3) == 0 && !TRIM_SHAPES.contains(s)).collect();
     let mut hot = vec![0, BLOCK_PAGES, CHUNK_PAGES - BLOCK_PAGES, CHUNK_PAGES, VOLUME_PAGES - BLOCK_PAGES];
     hot.push(rng.below((VOLUME_PAGES / BLOCK_PAGES) as usize) as u32 * BLOCK_PAGES);
     while hot.len() > 2 + rng.below(3) {
@@ -1174,6 +1561,8 @@ fn story(seed: u64) -> Plan {
             4 => g.shape(Shape::ForkAgain),
             5 => g.shape(Shape::CutInRotation),
             6 => g.shape(Shape::ForkInSweep),
+            // It wants packs to pile up first.
+            7 if g.on(1) => g.shape(Shape::TrimCompact),
             _ => {}
         }
     }
@@ -1181,6 +1570,11 @@ fn story(seed: u64) -> Plan {
         // Nothing is drawn for this in a story that blesses nothing.
         if g.profile.bless > 0 && g.chance(g.profile.bless) {
             g.publish();
+        }
+        // Nor for this in a story whose guest never deletes.
+        if g.on(1) && g.chance(1) {
+            let shape = g.pick(&TRIM_SHAPES).expect("a shape");
+            g.shape(shape);
         }
         let roll = g.below(100) as usize;
         let p = &g.profile;
@@ -1441,7 +1835,10 @@ mod tests {
             for s in &p.steps {
                 // What must hold of a step whatever other steps are removed: nothing in it names another step, and its own values are in range.
                 match &s.act {
-                    Act::Guest(v, Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } | Io::Read { page, pages }) => {
+                    Act::Guest(v, Io::Zero { page, pages, .. }) => {
+                        assert!(*v < 4 && *pages > 0 && page + pages <= VOLUME_PAGES + 150 * 64 * BLOCK_PAGES, "{seed}: {s:?}");
+                    }
+                    Act::Guest(v, Io::Write { page, pages, .. } | Io::Read { page, pages }) => {
                         assert!(*v < 4 && *pages > 0 && *pages <= 24 * BLOCK_PAGES, "{seed}: {s:?}");
                         assert!(page + pages <= VOLUME_PAGES + 150 * 64 * BLOCK_PAGES, "{seed}: {s:?}");
                     }

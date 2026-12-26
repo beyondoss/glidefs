@@ -69,6 +69,7 @@ impl World {
         simos::on_run(node::runs);
         let cloud = Cloud::new(seed, setup.heads);
         let history = Arc::new(History::default());
+        crate::history::story(Arc::clone(&history));
         history.push(What::Built(setup));
         let dir = std::env::temp_dir().join("nodes");
         let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: Default::default() }).collect();
@@ -128,13 +129,16 @@ impl World {
         if node.succeeding() {
             node.wait_up(DEADLINE);
         }
-        let Some(on) = node.boot().filter(|_| guest::offered(node.guest_path(), io)) else {
-            let why = if node.boot().is_none() { "the daemon is down" } else { "this guest path does not send it" };
-            return self.history.push(What::Skipped { step, why: why.into() });
+        let Some(on) = node.boot() else {
+            return self.history.push(What::Skipped { step, why: "the daemon is down".into() });
         };
         // No hooked call between the boot read above and the call, so the event names the boot that gets it.
         self.history.push(What::Io { step, vol, on, io });
-        let answer = match node.io(vol, step, io, DEADLINE) {
+        let sent = node.io(vol, step, io, DEADLINE);
+        for (step, request) in guest::take_asked() {
+            self.history.push(What::TrimAsked { step, request });
+        }
+        let answer = match sent {
             Some(IoReply::Answered(answer)) => answer,
             Some(IoReply::TimedOut) => Answer::TimedOut,
             Some(IoReply::Died) => return,

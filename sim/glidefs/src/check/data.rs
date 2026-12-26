@@ -23,7 +23,7 @@ use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Mark, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Fault, Io, NodeId, READS_FAIL, Source, StepId, Store, Vol};
+use crate::plan::{Control, Fault, Io, NodeId, READS_FAIL, Source, StepId, Store, Vol, zeroed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -292,7 +292,14 @@ impl Data {
         self.calls.insert((step, 0), Call::Io { vol, on, disk, io, at: now, reign });
         let (page, pages, value) = match io {
             Io::Write { page, pages, fill, .. } => (page, pages, holds(step, fill)),
-            Io::Zero { page, pages, .. } => (page, pages, Page::Zero),
+            // Of a trim, only the whole blocks inside it: nothing is said of the rest, so whatever they held they must go on holding.
+            Io::Zero { page, pages, trim, cut, .. } => {
+                let empty = zeroed(page, pages, trim, cut);
+                if empty.is_empty() {
+                    return;
+                }
+                (empty.start, empty.len() as u32, Page::Zero)
+            }
             _ => return,
         };
         self.written.entry(value).or_default().push((vol, now));
@@ -346,12 +353,17 @@ impl Data {
                     }
                 }
             }
-            (Io::Zero { page, pages, fua, .. }, _) if *answer != Answer::TimedOut => {
+            (Io::Zero { page, pages, trim, fua, cut }, _) if *answer != Answer::TimedOut => {
                 let performed = ok && v.owner.reign == reign;
-                (page..page + pages).for_each(|p| v.page(p).answered(step, performed, now));
+                let empty = zeroed(page, pages, trim, cut);
+                empty.clone().for_each(|p| v.page(p).answered(step, performed, now));
                 if ok && fua && here {
-                    v.cover(at, false);
-                    (page..page + pages).for_each(|p| v.page(p).fua(step, at));
+                    if trim {
+                        empty.for_each(|p| v.page(p).durable(step));
+                    } else {
+                        v.cover(at, false);
+                        empty.for_each(|p| v.page(p).fua(step, at));
+                    }
                 }
             }
             (Io::Flush, Answer::Ok) if here => v.cover(at, false),

@@ -44,7 +44,7 @@ impl H {
         self.write_at(node, 0)
     }
     fn zero(&mut self) {
-        let s = self.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true, fua: false });
+        let s = self.send(0, 0, Io::Zero { page: 0, pages: 1, trim: false, fua: false, cut: [0, 0] });
         self.answer(s, Answer::Ok);
     }
     fn flush(&mut self, node: NodeId) {
@@ -655,7 +655,7 @@ fn a_replaced_disk_may_serve_while_its_attach_is_in_flight() {
 #[test]
 fn an_answer_of_the_machine_that_was_replaced_is_not_its_successors() {
     let mut h = H::new();
-    let s = h.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true, fua: false });
+    let s = h.send(0, 0, Io::Zero { page: 0, pages: 1, trim: false, fua: false, cut: [0, 0] });
     h.down(0, DiskLeft::Nothing);
     h.answer(s, Answer::Ok);
     h.legal();

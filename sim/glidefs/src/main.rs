@@ -307,7 +307,10 @@ fn io_text(step: StepId, io: Io) -> String {
             };
             format!("write {} [{what}]{}", pages(page, n), if fua { " fua" } else { "" })
         }
-        Io::Zero { page, pages: n, trim, fua } => format!("{} {}{}", if trim { "trim" } else { "write zeroes" }, pages(page, n), if fua { " fua" } else { "" }),
+        Io::Zero { page, pages: n, trim, fua, cut } => {
+            let cut = if cut == [0, 0] { String::new() } else { format!(" less {} bytes at the start and {} at the end", cut[0], cut[1]) };
+            format!("{} {}{cut}{}", if trim { "trim" } else { "write zeroes" }, pages(page, n), if fua { " fua" } else { "" })
+        }
         Io::Read { page, pages: n } => format!("read {}", pages(page, n)),
         Io::Flush => "flush".into(),
     }
@@ -530,6 +533,22 @@ pub fn tell(plan: &Plan, outcome: &Outcome, logs: bool) -> String {
             What::Files { on, vol, files } => line(boot(*on), None, None, format!("has of vol-{vol}: {}", files.join(", "))),
             What::Withheld { on, vol, why } => line(boot(*on), None, None, format!("withholds vol-{vol}: {why}")),
             What::Settled => line("", None, None, "---- settled: faults healed, nodes up, writers quiet ----".into()),
+            What::TrimAsked { step, request } => line("", None, Some(*step), format!("the discard asked the store: {request}")),
+            What::Compacting { node, chunk } => line(format!("node{node}"), None, None, format!("compacting chunk {chunk}")),
+            What::Compacted { node, chunk, done, emptied } => {
+                let how = match (done, emptied) {
+                    (false, _) => "gave up",
+                    (true, true) => "left nothing",
+                    (true, false) => "done",
+                };
+                line(format!("node{node}"), None, None, format!("compaction of chunk {chunk}: {how}"))
+            }
+            What::Uploading { node, done } => line(format!("node{node}"), None, None, if *done { "flush done".into() } else { "flush began".into() }),
+            What::Audit { vol, on, stored, chunks, compacted } => {
+                let packs: Vec<String> = chunks.iter().map(|(c, packs)| format!("chunk {c}: {packs:?}")).collect();
+                line(boot(*on), Some(*vol), None, format!("audit: stored_bytes {stored:?}, compacted {compacted}, {}", packs.join("; ")))
+            }
+            What::AuditEnd { vol } => line("", Some(*vol), None, "audit read back".into()),
         };
         let mark = if broke == Some(i) { ">>" } else if l.step.is_some_and(|s| marked.contains(&s)) { "*" } else { "" };
         out += &row(mark, format!("{:.6}", e.at.as_secs_f64()), l);

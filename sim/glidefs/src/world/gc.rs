@@ -130,7 +130,7 @@ impl Collector {
 }
 
 /// The simulator's own look at the true stores: no latency, no faults.
-fn truth<T>(f: impl Future<Output = T>) -> T {
+pub(super) fn truth<T>(f: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime").block_on(f)
 }
 
@@ -197,7 +197,7 @@ fn standing(cloud: &Arc<Cloud>) -> What {
     What::Standing { heads, indexed: indexed.collect() }
 }
 
-fn pools(cloud: &Arc<Cloud>) -> Vec<String> {
+pub(super) fn pools(cloud: &Arc<Cloud>) -> Vec<String> {
     let exports = object_store::path::Path::from(format!("{}/exports", super::DB));
     let objects = cloud.truth().0;
     let listed = truth(objects.list_with_delimiter(Some(&exports))).expect("the true store answers");

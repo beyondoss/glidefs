@@ -20,6 +20,7 @@ mod rng;
 mod sched;
 
 pub use disk::Disk;
+pub use hooks_fs::Writing;
 pub use proc::adopt;
 pub use rng::Rng;
 pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
@@ -61,6 +62,11 @@ pub fn fix_layout() {
 /// Run `f` on a new thread of `proc`. Threads it creates belong to `proc` too.
 pub fn spawn_in(proc: Proc, f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
     sched::with_proc(proc, || std::thread::spawn(f))
+}
+
+/// The lock a buffered write holds on the file `fd` names, for one written in more than one call. Nothing, of a file that is on no disk.
+pub fn writing(fd: std::os::fd::RawFd) -> Writing {
+    Writing::of(fd)
 }
 
 /// `SIGKILL`: no thread of `proc` runs again, and no destructor of it either. Killing the caller's own proc does not return.

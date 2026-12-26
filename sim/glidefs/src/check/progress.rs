@@ -947,6 +947,7 @@ impl Rule for Progress {
             }
             What::Abandon { .. } => {}
             What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::Withheld { .. } | What::Files { .. } | What::Standing { .. } | What::SyncFailed { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
+            What::TrimAsked { .. } | What::Compacting { .. } | What::Compacted { .. } | What::Uploading { .. } | What::Audit { .. } | What::AuditEnd { .. } => {}
             What::Rotted { node, file, vol, page } => self.rotted(at, *node, file, *vol, page.is_none()),
             What::Reissued { step, on } => {
                 if let Some(io) = self.ios.get_mut(step) {

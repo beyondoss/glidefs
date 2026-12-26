@@ -7,7 +7,7 @@
 //! The answer does not depend on how many run at once: of the trials of a round, the first that fails in their fixed order wins, and every trial
 //! before it has run.
 use crate::check::Violation;
-use crate::plan::{Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Step, When};
+use crate::plan::{BLOCK_PAGES, Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Step, When};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -251,7 +251,11 @@ fn smaller(act: &Act) -> Vec<Act> {
                     let plain = (fill != Fill::Own).then_some(Io::Write { page, pages, fua, fill: Fill::Own });
                     [fewer, fua.then_some(Io::Write { page, pages, fua: false, fill }), plain].into_iter().flatten().collect()
                 }
-                Io::Zero { page, pages, trim, fua } => one(pages).map(|pages| Io::Zero { page, pages, trim, fua }).into_iter().collect(),
+                Io::Zero { page, pages, trim, fua, cut } => {
+                    let fewer = [one(pages), (pages > 2 * BLOCK_PAGES).then_some(2 * BLOCK_PAGES)].into_iter().flatten();
+                    let plain = (cut != [0, 0]).then_some(Io::Zero { page, pages, trim, fua, cut: [0, 0] });
+                    fewer.map(|pages| Io::Zero { page, pages, trim, fua, cut }).chain(plain).collect()
+                }
                 Io::Read { page, pages } => one(pages).map(|pages| Io::Read { page, pages }).into_iter().collect(),
                 Io::Flush => Vec::new(),
             };

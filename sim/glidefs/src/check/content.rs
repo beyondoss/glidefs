@@ -301,6 +301,15 @@ impl Content {
         self.0.iter_mut().for_each(|w| w.cover(before, publish, None));
     }
 
+    /// The trim of `step` carried FUA and was answered Ok: it holds, and says nothing of anything else (the contract's rule 6).
+    pub fn durable(&mut self, step: StepId) {
+        for w in &mut self.0 {
+            if let Some(i) = w.clusters.iter().position(|c| c.step == Some(step) && c.place == Place::Write) {
+                w.supersede(i, false);
+            }
+        }
+    }
+
     /// The write of `step`, sent at `before`, carried FUA and was answered Ok: a flush that covers itself too.
     pub fn fua(&mut self, step: StepId, before: Time) {
         self.0.iter_mut().for_each(|w| w.cover(before, false, Some(step)));

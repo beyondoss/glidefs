@@ -2,6 +2,7 @@
 //! store whose histories must pass and whose broken variants must not.
 mod stories;
 mod store;
+mod trim;
 mod untidy;
 
 use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};

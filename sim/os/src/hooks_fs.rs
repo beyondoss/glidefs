@@ -9,7 +9,7 @@
 #![allow(clippy::missing_safety_doc)]
 use crate::disk::{At, Change, DirChange, Numbered, Open, PAGE, state};
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
+use crate::sched::{Ctx, Event, Proc, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -708,6 +708,14 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
         if !(punch || zero || mode & !libc::FALLOC_FL_KEEP_SIZE == 0) {
             refuse("this fallocate mode");
         }
+        // A punch or a zeroing waits for the writes in the file, as they exclude each other under the inode's lock.
+        // The wait doubles, so that a writer stalled for minutes does not cost a step of the schedule for each microsecond of them.
+        let mut wait_ns = 1_000;
+        while (punch || zero) && state().writing.iter().any(|&(_, w)| w == at) {
+            let until = c.now() + wait_ns;
+            c.block(Wait::Sleep, Some(until));
+            wait_ns = (wait_ns * 2).min(10_000_000);
+        }
         let (from, to) = (off as u64, (off + len) as u64);
         if !punch && state().is_full(at.disk) && allocates(fd, from, to) {
             return i64::from(-libc::ENOSPC);
@@ -1043,5 +1051,32 @@ pub(crate) fn assert_linked() {
     std::hint::black_box([stat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), opendir as *const (), fopen as *const (), fopen64 as *const ()]);
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the disk would not see it");
+    }
+}
+
+/// One buffered write made of several hooked calls, until dropped: the kernel holds the inode's lock over all of it, so no punch and no
+/// zeroing lands between two of its pages. Reads do, as they take no such lock.
+pub struct Writing(Option<(Proc, At)>);
+
+impl Writing {
+    pub(crate) fn of(fd: c_int) -> Writing {
+        let proc = crate::current();
+        let mut held = None;
+        on_fd(fd, |_, at| {
+            state().writing.push((proc, at));
+            held = Some((proc, at));
+            0
+        });
+        Writing(held)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let Some(held) = self.0 else { return };
+        let writing = &mut state().writing;
+        if let Some(i) = writing.iter().position(|&w| w == held) {
+            writing.swap_remove(i);
+        }
     }
 }

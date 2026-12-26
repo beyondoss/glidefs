@@ -192,7 +192,7 @@ fn inside<R>(f: impl FnOnce() -> R) -> R {
 
 /// Every disk, and what the running processes hold open on them. Locked only between hooked calls: a thread parked or killed never holds it.
 static STATE: Mutex<State> =
-    Mutex::new(State { volumes: Vec::new(), dirs: Numbered::new(), fds: BTreeMap::new(), locks: Vec::new(), seq: 0, descriptions: 0, told: BTreeMap::new() });
+    Mutex::new(State { volumes: Vec::new(), dirs: Numbered::new(), fds: BTreeMap::new(), locks: Vec::new(), writing: Vec::new(), seq: 0, descriptions: 0, told: BTreeMap::new() });
 
 pub(crate) fn state() -> MutexGuard<'static, State> {
     STATE.lock().expect("the disk's state is whole")
@@ -200,7 +200,9 @@ pub(crate) fn state() -> MutexGuard<'static, State> {
 
 /// The locks of a killed process are free: the kernel closes what a dead process held, but ours keeps its descriptors open.
 pub(crate) fn release(proc: Proc) {
-    state().locks.retain(|l| l.proc != proc);
+    let mut state = state();
+    state.locks.retain(|l| l.proc != proc);
+    state.writing.retain(|&(p, _)| p != proc);
 }
 
 pub(crate) struct State {
@@ -209,6 +211,8 @@ pub(crate) struct State {
     pub dirs: Numbered<At>,
     pub fds: BTreeMap<i32, Open>,
     locks: Vec<Lock>,
+    /// The files a buffered write of several hooked calls is in, and whose it is ([`crate::writing`]).
+    pub writing: Vec<(Proc, At)>,
     /// Orders changes, so a sync covers what was written before it began and nothing later.
     seq: u64,
     descriptions: u64,

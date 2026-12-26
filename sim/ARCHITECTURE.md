@@ -75,6 +75,9 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
   `dispatch` needs a queue only a ublk worker can make, so its arms are walked again in `guest.rs`, naming the line of each: a change to an arm is made in both.
   Across a handoff the kernel keeps what a guest asked and was not answered and gives it to the successor (`UBLK_F_USER_RECOVERY_REISSUE`,
   `block/ublk/device.rs`), so such a request is sent again, once the successor serves, until a daemon answers or dies other than by handing off.
+  A guest discards on both paths (`BlockHandler::trim`), split as the block layer splits it for the device (at block boundaries, 128 MiB at most),
+  from 512-byte offsets. A `WRITE_FIXED` lands a page at a time, and holds the file's write lock meanwhile (`simos::writing`): a read may see part
+  of it, a punch or a zeroing waits for all of it, as under the inode's lock.
 * **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
   orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug. Honest is not tidy, and each of these is a plan's step:
   * The network keeps a request (`Hold`): its caller stops waiting (instd's client gives up, `command_timeout_secs`), and it may arrive much later (`Deliver`).
@@ -112,6 +115,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 | Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes. A retried fork may adopt the child its first attempt stored, so the window starts at the first send |
 | Published bases | `check/data.rs` | A bless or promote answered Ok fixes what the name holds: its forks read that content, and no later Ok of the name is for other content (`base_replaced`; `../ARCHITECTURE.md`, "A bless never replaces another writer's base"). A bless refused, killed or unanswered promises nothing. What it left in the store is the Storage rule's: gone once abandoned |
 | Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always (one documented leftover: the index entry of a snapshot whose delete was never answered Ok). Everything else is gone after settle, but a pack its volume's writer may still name (the slot rule, `../ARCHITECTURE.md`). Judged by `glidefs::fsck`, which shares no code with GC. A node that answered a purge Ok does not withhold the volume at settle (`withholds_a_purged_volume`) and keeps none of its files (`files_of_a_purged_volume`; an empty lock file may return after a power cut). What was answered as deleted is not in the store: no head of a purged volume (`head_of_a_purged_volume`), no index entry of a deleted snapshot (`lists_a_deleted_snapshot`) |
+| Trim | `check/data.rs`, `check/trim.rs` | A trim answered Ok empties the whole 128 KiB blocks in its range, which then read zeros under every rule above (crashes, handoff, forks, snapshots); the rest of the range and everything outside it does not change. Unanswered, or unflushed at a power loss, each block (each sector after a power loss) is old or empty. A block of an unanswered trim is emptied whole or not at all, and a write beside a trim is not torn (`trim_half_applied`, `trim_tore_a_write`: only where one write is certainly the newest, the same machine took and answers it, and nothing has let a block be a mix). The discard itself asks the store for nothing. A full disk refuses no trim of whole blocks. Of a drained volume `stored_bytes` counts exactly the blocks a read finds data in, and after a compaction has looked at every chunk, a chunk with no data names no pack |
 | Progress | `check/progress.rs` | Every operation answers by its deadline; after settle every volume attaches, writes and reads. Every refusal is one the contract names. A handoff may delay a guest's request, never fail it; a slow or cut store link excuses no guest flush; a refused attach or promote excuses no later guest error; a damaged device map excuses nothing before the next start |
 
 Every 4 KiB page written carries its write's id, so the history holds ids and a read says exactly which write it saw.
@@ -136,6 +140,7 @@ that a small, polite story would not. `gen::reach` counts each one in every run,
 | Uploads many parts at once over a slow uplink (the lab, v0.12.0) | Send a big volume's first snapshot over a narrow link shared by all its parts | cloud, progress rule |
 | Uses DynamoDB heads on AWS and S3 heads elsewhere | Draw the head store. S3 and DynamoDB fail separately | cloud |
 | Forks blessed bases | Bless a base and fork it | control |
+| Frees what a guest deletes, and compacts it away | Discard aligned and not, inside one block, across the chunk edge, whole chunks and volumes; over blocks never written, inherited, being uploaded and just evicted; delete and write again; aim deletes and writes at a compaction's requests, a cut, a handoff, a kill, a power loss, a failed sync and a full disk (`gen.rs`, the `Trim*` shapes) | generator, look |
 | Reads what disks and networks damage | Flip bits, fail reads, cut bodies short: the answer is an error, never wrong bytes (but the local rot the data rules allow) | disk, cloud |
 | Keeps data for years | At settle, read every volume, snapshot and base on a node with an empty disk | node, copies rule |
 
@@ -162,6 +167,14 @@ happened (`.txt`), and its events (`.events.jsonl`). A seed alone replays only o
 the situations below are the ones somebody thought of, this list is the code's own. `run --calm` plays the same stories with no fault, no second
 holder and no late request, and lists every warning and error GlideFS gave all the same: each is a stand-in's fault, GlideFS's, or no warning at all.
 On 12-25, 1,400 stories reached 252 of 888 statements; the startup, the real devices and the container images are most of the rest.
+
+**The audit** (`world/look.rs`) is what judges stored bytes. At settle each attached volume of a story that deletes is drained; where its flush threshold is small, a background
+flush is provoked, for the compaction that follows it, and drained again. Then `stored_bytes` is asked of the node and every pack index its head names
+is read from the true store, and every range the story wrote is read. What may differ legally, and so is not judged: a bit flipped anywhere (a block of
+zeros may no longer be one), a read that failed, and a lost or damaged pack (the reads and `fsck` tell that).
+
+Not covered by the trim rules: a store request a discard makes from a task it spawns (only its own task is watched); whether the disk gets emptier;
+a sector of an unflushed write or trim holding a mix of two older values; atomicity across machines.
 
 A green run says only that what was tried held, so a run also says what it tried: for each kind of step how many found something to act on and why the
 others did not (a step that did nothing says why in the story), and which situations of the table above never came up. A run of 1,000 stories or more in

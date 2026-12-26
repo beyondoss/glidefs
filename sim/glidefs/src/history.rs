@@ -90,6 +90,19 @@ pub enum What {
     Withheld { on: Boot, vol: Vol, why: String },
     /// At settle, the files of `vol` in node `on`'s cache directory, if any.
     Files { on: Boot, vol: Vol, files: Vec<String> },
+    /// While the trim of `step` ran, its own task sent the store `request`.
+    TrimAsked { step: StepId, request: String },
+    /// A compaction of chunk `chunk` of some volume `node` serves began, or ended: `done` it replaced the chunk's packs, `emptied` it left none.
+    /// Read off GlideFS's log ([`note`]), for what a story reached; no rule judges by it.
+    Compacting { node: NodeId, chunk: u32 },
+    Compacted { node: NodeId, chunk: u32, done: bool, emptied: bool },
+    /// `node` rotated a data file to upload it, or ended that upload. Read off the log as [`What::Compacting`].
+    Uploading { node: NodeId, done: bool },
+    /// The look at a drained, quiet volume: what `GET` answered as `stored_bytes`, and the packs its stored head names, chunk by chunk, oldest
+    /// first, each as `(block of the chunk, holds data)`. `compacted`: a background flush was provoked after the last write, so every chunk has
+    /// been looked at by a compaction. Reads of everything written follow, up to [`What::AuditEnd`].
+    Audit { vol: Vol, on: Boot, stored: Option<u64>, chunks: Vec<(u32, Vec<Vec<(u32, bool)>>)>, compacted: bool },
+    AuditEnd { vol: Vol },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
 }
@@ -152,6 +165,20 @@ static TAP: OnceLock<fn(&Event)> = OnceLock::new();
 
 pub fn tap(f: fn(&Event)) {
     TAP.set(f).expect("one listener");
+}
+
+/// The history of the story this process plays, for what is only learned from GlideFS's log ([`note`]).
+static STORY: OnceLock<std::sync::Arc<History>> = OnceLock::new();
+
+pub fn story(history: std::sync::Arc<History>) {
+    let _ = STORY.set(history);
+}
+
+/// Add to the story what a line of GlideFS's log says happened.
+pub fn note(what: What) {
+    if let Some(history) = STORY.get() {
+        history.push(what);
+    }
 }
 
 #[derive(Default)]

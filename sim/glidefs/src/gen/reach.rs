@@ -1,12 +1,14 @@
 //! How often each rare situation truly happened in a story, from its history alone. One that stays at zero over many seeds is a hole in the
 //! simulator, and says more than line coverage. The list follows "What a story must reach" in `sim/ARCHITECTURE.md`, line by line.
 use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};
-use crate::plan::{Act, Control, Fault, Fill, GuestPath, Heads, Io, LinkFault, NodeId, Plan, Setup, Source, StepId, Store, Vol};
+use crate::plan::{
+    Act, Control, Fault, Fill, GuestPath, Heads, Io, LinkFault, NodeId, Plan, Setup, Source, StepId, Store, VOLUME_PAGES, Vol, zero_bytes, zeroed,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 65] = [
+const SITUATIONS: [(&str, &str); 101] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -84,6 +86,43 @@ const SITUATIONS: [(&str, &str); 65] = [
     ("two attaches of a volume in flight on two nodes", ""),
     ("two attaches of a volume in flight on one node", ""),
     ("fork sent again by a node that lost its cache and kept its name", ""),
+    // Guests delete, and compaction drops what they deleted.
+    ("trim through the handler", ""),
+    ("trim through zero-copy", "zero copy"),
+    ("trim of whole blocks only", ""),
+    ("trim with partial edges", ""),
+    ("trim that covers no whole block", ""),
+    ("trim at a 512-byte offset", ""),
+    ("trim across chunks", ""),
+    ("trim of a whole chunk", ""),
+    ("trim of the whole volume", ""),
+    ("trim of never-written blocks", ""),
+    ("trim of a fork's inherited blocks", ""),
+    ("trim of published blocks", ""),
+    ("trim just after an upload ended", ""),
+    ("trim while an upload was under way", ""),
+    ("trim while its chunk was compacted", ""),
+    ("trim while a snapshot was cut", ""),
+    ("trim while a drain or detach was under way", ""),
+    ("trim of blocks another boot published", ""),
+    ("trim racing a write of its block", ""),
+    ("trim racing write zeroes of its block", ""),
+    ("trim on a full disk", ""),
+    ("trim after a failed sync", ""),
+    ("crash during a trim", ""),
+    ("handoff with a trim in flight", "handoff"),
+    ("process death after an unflushed trim", ""),
+    ("power loss after an unflushed trim", ""),
+    ("power loss after a flushed trim", ""),
+    ("handoff after a trim", "handoff"),
+    ("trimmed block written again", ""),
+    ("trimmed block read back", ""),
+    ("snapshot cut after a trim", ""),
+    ("fork taken after a trim", ""),
+    ("compaction of a chunk with an emptied block", ""),
+    ("compaction emptied a chunk", ""),
+    ("stored bytes audited after a trim", ""),
+    ("audit after compaction of a trimmed volume", ""),
 ];
 
 /// The part a situation that never happened may be waiting for.
@@ -171,6 +210,35 @@ struct Seen {
     /// The nodes whose disk was emptied, or which first came up, after settle; and the volumes forked since.
     empty: BTreeSet<NodeId>,
     forked_late: BTreeSet<Vol>,
+    deletes: Deletes,
+}
+
+/// What the story knows of each block (`(volume, block)`), for the trim situations.
+#[derive(Default)]
+struct Deletes {
+    at: Duration,
+    /// Written and answered Ok since the last trim of it.
+    written: BTreeSet<(Vol, u32)>,
+    /// Held by a fork from its source.
+    inherited: BTreeSet<(Vol, u32)>,
+    /// Written and since uploaded, by the boot that did.
+    published: BTreeMap<(Vol, u32), Boot>,
+    /// Emptied by an answered trim and not written since; `true`: an upload has ended since, so the store may name it empty.
+    trimmed: BTreeMap<(Vol, u32), bool>,
+    /// Answered trims no flush covers, by boot; and those one does.
+    unflushed: BTreeSet<(Boot, Vol)>,
+    flushed: BTreeSet<(Boot, Vol)>,
+    uploading: BTreeSet<NodeId>,
+    uploaded_at: BTreeMap<NodeId, Duration>,
+    compacting: BTreeSet<(NodeId, u32)>,
+    full_until: BTreeMap<NodeId, Duration>,
+    sync_failed: BTreeSet<NodeId>,
+}
+
+const CHUNK_BLOCKS: u32 = 1024;
+
+fn blocks(pages: std::ops::Range<u32>) -> std::ops::Range<u32> {
+    if pages.is_empty() { 0..0 } else { pages.start / BLOCK_PAGES..(pages.end - 1) / BLOCK_PAGES + 1 }
 }
 
 /// Blocks of a volume, as the daemon counts them against its flush threshold (128 KiB).
@@ -196,6 +264,28 @@ impl Seen {
             self.hit("crash with unflushed writes");
         }
         let ios: Vec<Io> = self.ios.values().filter(|i| i.0 == boot).map(|i| i.2).collect();
+        if ios.iter().any(|io| matches!(io, Io::Zero { trim: true, .. })) {
+            self.hit("crash during a trim");
+        }
+        let (unflushed, flushed) = (self.deletes.unflushed.iter().any(|k| k.0 == boot), self.deletes.flushed.iter().any(|k| k.0 == boot));
+        match disk {
+            DiskLeft::Whole if unflushed => self.hit("process death after an unflushed trim"),
+            DiskLeft::SyncedAtLeast => {
+                if unflushed {
+                    self.hit("power loss after an unflushed trim");
+                }
+                if flushed {
+                    self.hit("power loss after a flushed trim");
+                }
+            }
+            _ => {}
+        }
+        // A handoff's successor, or a restart, takes what the process left: its trims count against the next death only once.
+        self.deletes.unflushed.retain(|k| k.0 != boot);
+        self.deletes.flushed.retain(|k| k.0 != boot);
+        self.deletes.uploading.remove(&boot.node);
+        self.deletes.compacting.retain(|k| k.0 != boot.node);
+        self.deletes.sync_failed.remove(&boot.node);
         if ios.iter().any(|io| matches!(io, Io::Write { .. } | Io::Zero { .. })) {
             self.hit("crash during a write");
         }
@@ -215,6 +305,60 @@ impl Seen {
         self.ios.retain(|_, i| i.0 != boot);
         self.calls.retain(|_, c| c.0 != boot);
         self.dirty.retain(|(b, _), _| *b != boot);
+    }
+
+    /// What has been written of `vol` is in the store.
+    fn publish(&mut self, vol: Vol, by: Boot) {
+        let d = &mut self.deletes;
+        for &k in d.written.iter().filter(|k| k.0 == vol) {
+            d.published.insert(k, by);
+        }
+        d.trimmed.iter_mut().filter(|(k, _)| k.0 == vol).for_each(|(_, up)| *up = true);
+    }
+
+    /// The situations a trim is in as it is sent.
+    fn trim(&mut self, vol: Vol, on: Boot, page: u32, pages: u32, cut: [u16; 2]) {
+        let (offset, length) = zero_bytes(page, pages, cut);
+        let block = u64::from(BLOCK_PAGES) * crate::history::PAGE as u64;
+        let whole = blocks(zeroed(page, pages, true, cut));
+        if cut != [0, 0] {
+            self.hit("trim at a 512-byte offset");
+        }
+        if whole.is_empty() {
+            self.hit("trim that covers no whole block");
+            return;
+        }
+        let aligned = offset % block == 0 && u64::from(length) % block == 0;
+        self.hit(if aligned { "trim of whole blocks only" } else { "trim with partial edges" });
+        if whole.start / CHUNK_BLOCKS != (whole.end - 1) / CHUNK_BLOCKS {
+            self.hit("trim across chunks");
+        }
+        if whole.start.next_multiple_of(CHUNK_BLOCKS) + CHUNK_BLOCKS <= whole.end {
+            self.hit("trim of a whole chunk");
+        }
+        if whole.start == 0 && whole.end >= VOLUME_PAGES / BLOCK_PAGES {
+            self.hit("trim of the whole volume");
+        }
+        let d = &self.deletes;
+        let any = |f: &dyn Fn((Vol, u32)) -> bool| whole.clone().any(|b| f((vol, b)));
+        let ios = || self.ios.values().filter(|i| i.1 == vol);
+        let overlaps = |page: u32, pages: u32| blocks(page..page + pages).any(|b| whole.contains(&b));
+        let found = [
+            ("trim of never-written blocks", any(&|k| !d.written.contains(&k) && !d.inherited.contains(&k) && !d.published.contains_key(&k))),
+            ("trim of a fork's inherited blocks", any(&|k| d.inherited.contains(&k) && !d.written.contains(&k))),
+            ("trim of published blocks", any(&|k| d.published.contains_key(&k))),
+            ("trim of blocks another boot published", any(&|k| d.published.get(&k).is_some_and(|&by| by != on))),
+            ("trim just after an upload ended", d.uploaded_at.get(&on.node).is_some_and(|&t| d.at - t < Duration::from_millis(20))),
+            ("trim while an upload was under way", d.uploading.contains(&on.node)),
+            ("trim while its chunk was compacted", d.compacting.iter().any(|&(n, c)| n == on.node && whole.start / CHUNK_BLOCKS <= c && c <= (whole.end - 1) / CHUNK_BLOCKS)),
+            ("trim while a snapshot was cut", self.calls.values().any(|c| c.1 == vol && c.3 == Request::Snapshot)),
+            ("trim while a drain or detach was under way", self.calls.values().any(|c| c.1 == vol && matches!(c.3, Request::Drain | Request::Detach))),
+            ("trim racing a write of its block", ios().any(|i| matches!(i.2, Io::Write { page, pages, .. } if overlaps(page, pages)))),
+            ("trim racing write zeroes of its block", ios().any(|i| matches!(i.2, Io::Zero { page, pages, trim: false, .. } if overlaps(page, pages)))),
+            ("trim on a full disk", d.full_until.get(&on.node).is_some_and(|&t| d.at < t)),
+            ("trim after a failed sync", d.sync_failed.contains(&on.node)),
+        ];
+        found.into_iter().filter(|f| f.1).for_each(|f| self.hit(f.0));
     }
 
     fn superseded(&self, vol: Vol, on: Boot) -> bool {
@@ -262,11 +406,22 @@ impl Seen {
                     if request == Request::Attach && elsewhere && self.held.get(&vol).is_some_and(|h| h.contains(&boot.node)) {
                         self.hit("attached back to an earlier holder");
                     }
+                    if let (Request::Create, Control::Fork { from, .. }) = (request, op)
+                        && let Source::Volume(of) | Source::Snapshot(of, _) = from
+                    {
+                        let of_it = |k: &&(Vol, u32)| k.0 == of;
+                        let held: Vec<u32> = self.deletes.written.iter().chain(&self.deletes.inherited).filter(of_it).map(|k| k.1).collect();
+                        self.deletes.inherited.extend(held.into_iter().map(|b| (vol, b)));
+                        if self.deletes.trimmed.keys().any(|k| k.0 == of) {
+                            self.hit("fork taken after a trim");
+                        }
+                    }
                     self.held.entry(vol).or_default().insert(boot.node);
                     self.owner.insert(vol, (boot, token));
                 }
                 // The owner stays on record: an attach after a detach may still go back to an earlier holder.
                 Request::Detach => {
+                    self.publish(vol, boot);
                     self.dirty.remove(&(boot, vol));
                 }
                 Request::Purge => {
@@ -275,6 +430,13 @@ impl Seen {
                     self.dirty.remove(&(boot, vol));
                     self.purged.insert(vol);
                 }
+                Request::Snapshot => {
+                    self.publish(vol, boot);
+                    if self.deletes.trimmed.keys().any(|k| k.0 == vol) {
+                        self.hit("snapshot cut after a trim");
+                    }
+                }
+                Request::Drain => self.publish(vol, boot),
                 Request::Rollback => self.hit("loss accepted"),
                 Request::Promote => self.hit("base blessed"),
                 _ => {}
@@ -288,6 +450,12 @@ impl Seen {
             }
             match io {
                 Io::Write { page, pages, fua, fill } => {
+                    for b in blocks(page..page + pages) {
+                        if self.deletes.trimmed.remove(&(vol, b)).is_some() {
+                            self.hit("trimmed block written again");
+                        }
+                        self.deletes.written.insert((vol, b));
+                    }
                     self.hit(match self.built.path {
                         GuestPath::Handler => "guest write through the handler",
                         GuestPath::ZeroCopy => "guest write through zero-copy",
@@ -299,8 +467,32 @@ impl Seen {
                     }
                     self.wrote(boot, vol, page, pages, fua);
                 }
-                Io::Zero { page, pages, fua, .. } => self.wrote(boot, vol, page, pages, fua),
+                Io::Zero { page, pages, trim, fua, cut } => {
+                    let empty = zeroed(page, pages, trim, cut);
+                    if !empty.is_empty() {
+                        self.wrote(boot, vol, empty.start, empty.len() as u32, fua);
+                    }
+                    if trim {
+                        self.hit(match self.built.path {
+                            GuestPath::Handler => "trim through the handler",
+                            GuestPath::ZeroCopy => "trim through zero-copy",
+                        });
+                        for b in blocks(empty) {
+                            self.deletes.written.remove(&(vol, b));
+                            self.deletes.inherited.remove(&(vol, b));
+                            self.deletes.trimmed.insert((vol, b), false);
+                        }
+                        if fua {
+                            self.deletes.flushed.insert((boot, vol));
+                        } else {
+                            self.deletes.unflushed.insert((boot, vol));
+                        }
+                    }
+                }
                 Io::Flush => {
+                    if self.deletes.unflushed.remove(&(boot, vol)) {
+                        self.deletes.flushed.insert((boot, vol));
+                    }
                     if self.failed_flush.remove(&vol) {
                         self.hit("flush answered after a failed one");
                     }
@@ -309,7 +501,10 @@ impl Seen {
                     }
                     self.dirty.remove(&(boot, vol));
                 }
-                Io::Read { .. } => {
+                Io::Read { page, pages } => {
+                    if blocks(page..page + pages).any(|b| self.deletes.trimmed.contains_key(&(vol, b))) {
+                        self.hit("trimmed block read back");
+                    }
                     if self.settled && self.empty.contains(&boot.node) {
                         self.hit("read on an empty disk at the end");
                         if self.forked_late.contains(&vol) {
@@ -338,6 +533,9 @@ impl Seen {
     }
 
     fn io(&mut self, step: StepId, vol: Vol, on: Boot, io: Io) {
+        if let Io::Zero { page, pages, trim: true, cut, .. } = io {
+            self.trim(vol, on, page, pages, cut);
+        }
         if matches!(io, Io::Write { .. } | Io::Zero { .. }) {
             if self.calls.values().any(|c| c.1 == vol && c.3 == Request::Snapshot) {
                 self.hit("write racing a snapshot");
@@ -364,6 +562,12 @@ impl Seen {
                 self.stalled.insert(node, at + Duration::from_millis(u64::from(for_ms)));
             }
             Fault::Handoff { node } => {
+                if self.ios.values().any(|i| i.0.node == node && matches!(i.2, Io::Zero { trim: true, .. })) {
+                    self.hit("handoff with a trim in flight");
+                }
+                if self.deletes.unflushed.iter().chain(&self.deletes.flushed).any(|k| k.0.node == node) {
+                    self.hit("handoff after a trim");
+                }
                 let writing = self.ios.values().any(|i| i.0.node == node && matches!(i.2, Io::Write { .. }));
                 if writing || self.dirty.iter().any(|((b, _), blocks)| b.node == node && !blocks.is_empty()) {
                     self.hit("handoff under writes");
@@ -378,7 +582,10 @@ impl Seen {
                     self.hit("collector killed during a pass");
                 }
             }
-            Fault::DiskFull { .. } => self.hit("disk full"),
+            Fault::DiskFull { node, for_ms } => {
+                self.hit("disk full");
+                self.deletes.full_until.insert(node, at + Duration::from_millis(u64::from(for_ms)));
+            }
             // Counted when one fails.
             Fault::FailSyncs { .. } => {}
             Fault::ClockSkew { .. } => self.hit("clock skewed"),
@@ -411,7 +618,37 @@ impl Seen {
     }
 
     fn see(&mut self, e: &Event) {
+        self.deletes.at = e.at;
         match &e.what {
+            What::TrimAsked { .. } | What::AuditEnd { .. } => {}
+            What::Audit { vol, compacted, .. } => {
+                if self.deletes.trimmed.keys().any(|k| k.0 == *vol) {
+                    self.hit("stored bytes audited after a trim");
+                    if *compacted {
+                        self.hit("audit after compaction of a trimmed volume");
+                    }
+                }
+            }
+            What::Uploading { node, done: false } => drop(self.deletes.uploading.insert(*node)),
+            What::Uploading { node, done: true } => {
+                self.deletes.uploading.remove(node);
+                self.deletes.uploaded_at.insert(*node, e.at);
+                let held: Vec<(Vol, Boot)> = self.owner.iter().filter(|(_, o)| o.0.node == *node).map(|(&v, o)| (v, o.0)).collect();
+                held.into_iter().for_each(|(vol, boot)| self.publish(vol, boot));
+            }
+            What::Compacting { node, chunk } => {
+                self.deletes.compacting.insert((*node, *chunk));
+                let here = |vol: &Vol| self.owner.get(vol).is_some_and(|o| o.0.node == *node);
+                if self.deletes.trimmed.iter().any(|((vol, b), &up)| up && b / CHUNK_BLOCKS == *chunk && here(vol)) {
+                    self.hit("compaction of a chunk with an emptied block");
+                }
+            }
+            What::Compacted { node, chunk, emptied, .. } => {
+                self.deletes.compacting.remove(&(*node, *chunk));
+                if *emptied {
+                    self.hit("compaction emptied a chunk");
+                }
+            }
             What::Built(setup) => {
                 self.built = *setup;
                 self.hit(match setup.heads {
@@ -530,7 +767,10 @@ impl Seen {
             What::NotSimulated { .. } | What::Held { .. } | What::Said { .. } | What::Stale { .. } | What::Owner { .. } | What::Stored { .. } | What::LostTail { .. } => {}
             What::Withheld { .. } => self.hit("volume withheld at settle"),
             What::Files { .. } | What::Standing { .. } => {}
-            What::SyncFailed { .. } => self.hit("syncs failed"),
+            What::SyncFailed { node, .. } => {
+                self.hit("syncs failed");
+                self.deletes.sync_failed.insert(*node);
+            }
         }
     }
 }
