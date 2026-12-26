@@ -594,6 +594,7 @@ mut_restart_forgets_failed_sync = ["glidefs-kernels/mut_restart_forgets_failed_s
 mut_unwritten_flush_unasked = ["glidefs-kernels/mut_unwritten_flush_unasked"]
 mut_mark_has_no_room = ["glidefs-kernels/mut_mark_has_no_room"]
 mut_latched_open_rewrites_wal = ["glidefs-kernels/mut_latched_open_rewrites_wal"]
+mut_recovery_leaves_the_rotated_file_unsynced = ["glidefs-kernels/mut_recovery_leaves_the_rotated_file_unsynced"]
 mut_open_recorded_after_failed_sync = ["glidefs-kernels/mut_open_recorded_after_failed_sync"]
 mut_unmarked_record_kept = ["glidefs-kernels/mut_unmarked_record_kept"]
 mut_successor_ignores_failed_sync = ["glidefs-kernels/mut_successor_ignores_failed_sync"]
