@@ -144,7 +144,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoNoCommit` | no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits | `glidefs/src/handoff/successor.rs:239` |
 | `HoSuccessorErr` | S returns an error at any step before it serves (warming, a refused takeover, a timeout, EOF) and its process exits | `glidefs/src/cli/server.rs:1030` |
 | `WpDecodeIo` | write path: the descriptor's FUA bit, decoded on the queue's transport (durability::decode_io) | `glidefs/src/block/ublk/device.rs:1458` |
-| `WpAdmit` | write path: the admission of a write and whether it syncs after (durability::write_admit) | `glidefs/src/block/handler.rs:590` |
+| `WpAdmit` | write path: the admission of a write and whether it syncs after (durability::write_admit) | `glidefs/src/block/handler.rs:594` |
 | `WpReadVerdict` | write path: does the write promote the flushing file's copy of its block (promote::read_verdict) | `glidefs/src/block/write_cache/inner.rs:1954` |
 | `WpRecheck` | write path: the promoter holds its claim and goes on only if the block is still in the state it read (promote::recheck_verdict) | `glidefs/src/block/write_cache/inner.rs:2010` |
 | `WpPromote` | write path: copy the flushing file's block into the active file and make it DIRTY, or leave it (promote::copy_verdict) | `glidefs/src/block/write_cache/inner.rs:2063` |
@@ -202,9 +202,9 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpKill` | the process dies and the machine runs on: every byte written to a file is there for the next open (E-page-cache; durability::open_trust) | `kernels/src/durability.rs:503` |
 | `WpWalk` | read: the newest-first walk over the packs the manifest in memory names (read_locate::walk_step) | `glidefs/src/block/write_cache/read.rs:716` |
 | `WpLocate` | read: a zero entry and no entry read zeros (read_locate::cold_location) | `glidefs/src/block/write_cache/read.rs:743` |
-| `WpTrimLocal` | trim: the first read, each block's state on this node, before the manifest | `glidefs/src/block/handler.rs:1496` |
-| `WpTrimStored` | trim: the second read, what the packs the manifest names hold for each block, without asking the store | `glidefs/src/block/handler.rs:1506` |
-| `WpTrimRuns` | trim: which blocks are emptied (trim_kernel::whole_blocks, trim_kernel::trim_runs) | `glidefs/src/block/handler.rs:1472` |
+| `WpTrimLocal` | trim: the first read, each block's state on this node, before the manifest | `glidefs/src/block/handler.rs:1515` |
+| `WpTrimStored` | trim: the second read, what the packs the manifest names hold for each block, without asking the store | `glidefs/src/block/handler.rs:1525` |
+| `WpTrimRuns` | trim: which blocks are emptied (trim_kernel::whole_blocks, trim_kernel::trim_runs) | `glidefs/src/block/handler.rs:1491` |
 | `WpLeftOut` | flush cycle: a block whose bytes a reader already finds is left out of the pack (flush_kernel::already_stored) | `glidefs/src/block/write_cache/flush.rs:2332` |
 | `WpNamePack` | flush cycle and compaction: the pack's name, the head's next slot and the id of its bytes | `glidefs/src/block/write_cache/flush.rs:757` |
 | `WpPackExists` | flush cycle: the pack's name is taken by the same bytes, so the pack is there (pack_put::after_exists) | `glidefs/src/block/content_store.rs:2458` |

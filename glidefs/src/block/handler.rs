@@ -311,6 +311,10 @@ pub type ZcGapHook = Arc<dyn Fn(u32) -> futures::future::BoxFuture<'static, ()> 
 /// so two distinct blocks rarely contend.
 const WRITE_LOCK_SHARDS: usize = 2048;
 
+/// How many blocks a trim or a write-zeroes locks at a time. A block's lock is held across a store read by a write that fills it, and whoever waits
+/// for that block keeps the locks it already has: over a whole range that is up to half of the volume's, over this many it is one in 128.
+const ZERO_PIECE_BLOCKS: u64 = 16;
+
 /// How long a guest request waits for a store that is not answering before it fails with EIO: what a single unanswered store request is given
 /// (`request_bound::CAP_SECS`), so a store that refuses connections and one that is silent look the same to the guest. An EIO kills the program
 /// that touched the page, or turns the guest's filesystem read-only, over an outage it would have outlived.
@@ -870,10 +874,25 @@ impl BlockHandler {
         Ok(())
     }
 
-    /// The body of trim and write_zeroes: fill the range's blocks, then zero it. A flush can upload and evict a block this write filled while
+    /// The body of trim and write_zeroes: the range in pieces of [`ZERO_PIECE_BLOCKS`], first to last, each locked, emptied and let go on its own.
+    /// Neither command is atomic over its range: one that fails leaves each block emptied or as it was, and a write beside it lands before or
+    /// after it block by block.
+    async fn zero_filled(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
+        let piece = ZERO_PIECE_BLOCKS * self.cache.block_size() as u64;
+        let end = offset + length;
+        let mut at = offset;
+        while at < end {
+            let next = end.min((at / piece + 1) * piece);
+            self.zero_piece(at, next - at, started).await?;
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Fill one piece's blocks, then zero it. A flush can upload and evict a block this write filled while
     /// it still waits on a later one; the cache then refuses the zero (`BlockEvicted`) and the range is filled again, within the write's
     /// one deadline.
-    async fn zero_filled(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
+    async fn zero_piece(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
         // The lock of every write of these blocks: a write beside this lands whole before it or whole after it.
         let block_size = self.cache.block_size() as u64;
         #[cfg(not(feature = "mut_zeroes_take_no_block_lock"))]

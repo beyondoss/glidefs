@@ -38,6 +38,10 @@ struct Store {
     inner: InMemory,
     asked: AtomicU64,
     packs_put: AtomicU64,
+    /// Written by a test that holds back every answer to a read.
+    reads: tokio::sync::RwLock<()>,
+    /// Reads asked and not answered.
+    reading: AtomicU64,
 }
 
 impl std::fmt::Display for Store {
@@ -64,6 +68,9 @@ impl ObjectStore for Store {
     }
     async fn get_opts(&self, at: &Path, o: GetOptions) -> StoreResult<GetResult> {
         self.asked.fetch_add(1, Relaxed);
+        self.reading.fetch_add(1, Relaxed);
+        let _answered = self.reads.read().await;
+        self.reading.fetch_sub(1, Relaxed);
         self.inner.get_opts(at, o).await
     }
     async fn delete(&self, at: &Path) -> StoreResult<()> {
@@ -304,6 +311,61 @@ async fn a_trim_asks_the_store_for_nothing() {
     // Every index is in memory now, and every other block known to be empty.
     cold.trim(0..1024).await;
     assert_eq!(cold.cache.dirty_block_count(), 6);
+}
+
+/// A trim that waits for a block being filled from the store holds up nothing but that block's piece: it has emptied the blocks before it, and they
+/// take writes.
+#[tokio::test]
+async fn a_trim_behind_a_store_read_holds_up_no_other_write() {
+    const COLD: u64 = 1000;
+    let w = World::new().await;
+    let node = w.open().await;
+    for b in [0, 500, 990, COLD, 1023] {
+        node.h.write(b * B, &data(b, 1), false).await.unwrap();
+    }
+    node.upload().await;
+    drop(node);
+    let (cold, _dirs) = w.elsewhere().await;
+    let soon = Duration::from_secs(5);
+
+    let answers = w.store.reads.write().await;
+    let h = Arc::clone(&cold.h);
+    let filling = tokio::spawn(async move { h.write(COLD * B + 512, &sectors(COLD * SECTORS as u64 + 1, 1, 2), false).await });
+    tokio::time::timeout(soon, async {
+        while w.store.reading.load(Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the write never asked the store for its block");
+    let h = Arc::clone(&cold.h);
+    let trim = tokio::spawn(async move { h.trim(0, (1024 * B) as u32, false).await });
+    tokio::time::timeout(soon, async {
+        while !is_empty_here(&cold, 990) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for b in [0, 1, 500, 990, 1024, 1087] {
+            cold.h.write(b * B, &data(b, 3), false).await.unwrap();
+        }
+    })
+    .await
+    .expect("blocks far from the one being filled waited for the store");
+    assert!(!trim.is_finished() && !filling.is_finished());
+
+    drop(answers);
+    filling.await.unwrap().unwrap();
+    trim.await.unwrap().unwrap();
+    for b in [0, 1, 500, 990, 1024, 1087] {
+        assert!(cold.block(b).await[..] == data(b, 3)[..], "block {b}");
+    }
+    for b in [2, 499, 991, COLD, 1023] {
+        assert!(is_empty(&cold.block(b).await), "block {b}");
+    }
+}
+
+/// Whether the node has emptied a block it held nothing of (asks the store nothing).
+fn is_empty_here(node: &Node, b: u64) -> bool {
+    node.cache.block_state(b as usize).has_local_data()
 }
 
 /// Red under `mut_trim_skips_a_local_block`: a block only this node's disk holds is emptied.
