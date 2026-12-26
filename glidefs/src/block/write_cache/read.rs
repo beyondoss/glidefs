@@ -315,7 +315,7 @@ impl WriteCache<Active> {
             pack_index_cache, volume_manifest, content_store, metrics,
         );
         match Box::pin(cold()).await {
-            Err(e) if e.is_damaged_block() => Box::pin(cold()).await,
+            Err(e) if e.read_again() => Box::pin(cold()).await,
             plan => plan,
         }
     }
@@ -453,8 +453,8 @@ impl WriteCache<Active> {
 
     /// Read via VolumeManifest → PackIndexCache → clean_cache → S3.
     ///
-    /// A block that fails its hash has dropped its pack's cached index (`fetch_with_window`): the read is made once more, index and all, then
-    /// fails.
+    /// A block that fails its hash has dropped its pack's cached index (`fetch_with_window`), and a pack the collector deleted under the read is no
+    /// longer in the manifest: either way the read is made once more, index and all, then fails (`CacheError::read_again`).
     ///
     /// Chunks are resolved concurrently — a multi-block read that spans multiple
     /// chunks fetches them in parallel.
@@ -472,7 +472,7 @@ impl WriteCache<Active> {
     ) -> Result<Bytes, CacheError> {
         let once = || self.read_once(offset, len, clean_cache, pack_index_cache, volume_manifest, content_store, metrics);
         match once().await {
-            Err(e) if e.is_damaged_block() => once().await,
+            Err(e) if e.read_again() => once().await,
             read => read,
         }
     }
@@ -845,7 +845,7 @@ impl WriteCache<Active> {
     ) -> Result<Bytes, CacheError> {
         let once = || self.resolve_block_once(block_index, clean_cache, pack_index_cache, volume_manifest, content_store, metrics, window);
         match once().await {
-            Err(e) if e.is_damaged_block() => once().await,
+            Err(e) if e.read_again() => once().await,
             block => block,
         }
     }
