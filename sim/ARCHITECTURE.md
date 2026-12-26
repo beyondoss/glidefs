@@ -73,7 +73,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 * **Node** (`world/node.rs`): one `Proc` running the production `ExportRouter` behind the production request handler (`block::api`), and one disk that
   outlives it. Guest I/O (`world/guest.rs`) goes to `BlockHandler`, as the NBD server's does, or along ublk's zero-copy path into the cache file. That path's
   `dispatch` needs a queue only a ublk worker can make, so its arms are walked again in `guest.rs`, naming the line of each: a change to an arm is made in both.
-  Across a handoff the kernel keeps what a guest asked and was not answered and gives it to the successor (`UBLK_F_USER_RECOVERY_REISSUE`,
+  Across a handoff the kernel keeps what a guest asked and was not answered and gives it to the successor (`UBLK_F_USER_RECOVERY_REISSUE`, While the successor starts, the guest's requests still reach the old daemon (`Node::takes_io`), so one can arrive as it freezes.
   `block/ublk/device.rs`), so such a request is sent again, once the successor serves, until a daemon answers or dies other than by handing off.
   A guest discards on both paths (`BlockHandler::trim`), split as the block layer splits it for the device (at block boundaries, 128 MiB at most),
   from 512-byte offsets. A `WRITE_FIXED` lands a page at a time, and holds the file's write lock meanwhile (`simos::writing`): a read may see part
