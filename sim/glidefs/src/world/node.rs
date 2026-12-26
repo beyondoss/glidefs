@@ -543,6 +543,11 @@ impl Node {
         p.bell.wait(within, || p.up.load(Ordering::Relaxed).then_some(())).is_ok()
     }
 
+    /// Wait until a daemon here takes guest I/O. Across a handoff the old one serves until it exits, while its successor starts.
+    pub fn takes_io(&self, within: Duration) -> bool {
+        self.serving().is_some() || self.back(within)
+    }
+
     /// Wait until the machine is on and its daemon serves.
     pub fn back(&self, within: Duration) -> bool {
         let end = simos::now() + within;

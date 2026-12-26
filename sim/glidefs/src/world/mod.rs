@@ -116,7 +116,7 @@ impl World {
     fn guests_node(&self, vol: Vol) -> Option<&Node> {
         let running = || {
             let (id, restarts) = self.control.running(vol)?;
-            self.node(id).filter(|n| n.back(COMES_BACK) && n.restarts() == restarts)
+            self.node(id).filter(|n| n.takes_io(COMES_BACK) && n.restarts() == restarts)
         };
         running().or_else(|| {
             self.control.sweep(self, vol);

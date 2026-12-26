@@ -1443,39 +1443,45 @@ impl Gen {
                 self.after(vol);
                 self.read_around(vol, at, n * BLOCK_PAGES);
             }
-            // Published blocks are deleted one after another while a new daemon takes over: some of the deletes arrive as the old one hands over.
+            // Published blocks are deleted one after another while a new daemon takes over: some of the deletes are under way as the old one
+            // freezes, a moment a few milliseconds long that comes one to three seconds after the signal.
             Shape::TrimHandoff => {
-                // Many, spread over the second a handoff takes: the moment it is for is a few milliseconds of it.
-                // (No more blocks than one read of them may hold.)
-                let n = 8 + self.below(15);
+                let n = 24 + self.below(25);
                 let at = self.region(n);
                 for b in 0..n {
                     self.put(vol, at + b * BLOCK_PAGES, 1);
                 }
                 self.call(vol, Control::Drain);
                 self.after(vol);
-                // Half over a slow store: a delete then waits long on its packs' indexes, and so is still under way as the old daemon stops.
-                let slow = self.chance(50).then(|| 20 + self.below(300));
-                if let Some(ms) = slow {
-                    self.emit(Act::Chaos(Fault::Link { node, store: Store::Both, what: LinkFault::Slow { ms }, for_ms: 6000 }));
-                    self.now += 1;
+                // Mostly from a node that holds none of it: a delete there must ask the store what the blocks hold, and so takes long enough
+                // to be under way while the daemons change over.
+                let mut node = node;
+                if let Some(to) = self.other_node(node).filter(|_| self.chance(70)) {
+                    self.call(vol, Control::Detach);
+                    self.after(vol);
+                    self.call(vol, Control::Attach { on: to });
+                    self.after(vol);
+                    node = to;
                 }
+                // Mostly over slow heads: the successor reads them as it takes over, and until it has, the old daemon stands frozen with deletes
+                // still arriving. Else over slow objects: a delete waits longer on its packs' indexes, and is under way as the freeze comes.
+                let (store, ms) = if self.chance(70) { (Store::Heads, 100 + self.below(700)) } else { (Store::Objects, 10 + self.below(60)) };
+                // (S3's heads share the objects' link.)
+                let store = if self.setup.heads == Heads::S3 { Store::Both } else { store };
+                self.emit(Act::Chaos(Fault::Link { node, store, what: LinkFault::Slow { ms }, for_ms: 15_000 }));
+                self.now += 1;
                 let fault = self.fault(Kind::Handoff, node);
                 let takeover = self.emit(Act::Chaos(fault));
                 let mut sent = 0;
                 for b in 0..n {
-                    // Over a slow store each is sent at its own moment, so that several are under way at once.
-                    let (when, gap) = match slow {
-                        Some(ms) => {
-                            sent += self.below(ms as usize / 4 + 40);
-                            (When::Began(takeover), sent)
-                        }
-                        None => (if b == 0 { When::Began(takeover) } else { self.last() }, self.below(70)),
-                    };
-                    self.upon(when, gap, Act::Guest(vol, Io::Zero { page: at + b * BLOCK_PAGES, pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] }));
+                    // Each at its own moment from the signal, so that one that takes long does not hold the next back.
+                    sent += self.below(250);
+                    self.upon(When::Began(takeover), sent, Act::Guest(vol, Io::Zero { page: at + b * BLOCK_PAGES, pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] }));
                 }
-                self.now += if slow.is_some() { 9000 } else { 3500 };
-                self.read_around(vol, at, n * BLOCK_PAGES);
+                self.now += 16_000;
+                // (In two reads: one of them all is longer than a read may be.)
+                self.read_around(vol, at, n / 2 * BLOCK_PAGES);
+                self.read_around(vol, at + n / 2 * BLOCK_PAGES, (n - n / 2) * BLOCK_PAGES);
             }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
             // log. More blocks than one sector of the log has records for (14), and a flush among them, so that the

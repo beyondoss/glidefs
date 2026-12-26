@@ -185,7 +185,7 @@ def summary(outs, where):
     for kind, all in sorted(kinds.items(), key=lambda k: -len(k[1])):
         text.append(f"\n{kind[10:]}: {len(all)}")
         text += [f"  {f.name}\n    {rule.split(': ', 1)[-1][:300]}" for f, rule in all]
-    done, why, reach = {}, {}, {}
+    done, why, reach, stories_with = {}, {}, {}, {}
     kind = None
     for l in lines:
         if m := re.match(r"(.+): (\d+) of (\d+) planned were done$", l):
@@ -197,6 +197,8 @@ def summary(outs, where):
             why[kind][m[2]] += int(m[1])
         elif m := re.match(r"  reached (.+): (\d+)$", l):
             reach[m[1]] = reach.get(m[1], 0) + int(m[2])
+        elif m := re.match(r"  stories with (.+): (\d+)$", l):
+            stories_with[m[1]] = stories_with.get(m[1], 0) + int(m[2])
         elif l.startswith("never reached: ") and l != "never reached: nothing":
             for w in l[15:].split(", "):
                 reach.setdefault(w, 0)
@@ -206,6 +208,10 @@ def summary(outs, where):
         text += [f"    {n} skipped: {w}" for w, n in sorted(why.get(k, {}).items(), key=lambda x: -x[1])[:6]]
     text.append("  never happened: " + (", ".join(sorted(w for w, n in reach.items() if n == 0)) or "nothing on the list"))
     text.append("  rarest: " + ", ".join(f"{w} ({n})" for w, n in sorted(((w, n) for w, n in reach.items() if n), key=lambda x: x[1])[:12]))
+    deletes = sorted((w for w in reach if re.search("trim|compact", w)), key=lambda w: -stories_with.get(w, 0))
+    if deletes:
+        text.append("\n  deletes and compaction, stories that reached each:")
+        text += [f"    {stories_with.get(w, 0):6}  {w}" for w in deletes]
     return "\n".join(text) + "\n"
 
 

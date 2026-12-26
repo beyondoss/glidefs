@@ -469,6 +469,8 @@ struct Tally {
     simulated: Duration,
     groups: BTreeMap<(String, String), Group>,
     reach: BTreeMap<String, u32>,
+    /// How many stories each situation happened in.
+    reached_by: BTreeMap<String, u64>,
     unbuilt: BTreeSet<String>,
     steps: BTreeMap<String, Steps>,
 }
@@ -480,6 +482,7 @@ impl Tally {
             self.simulated += done.virtual_time;
             for (what, n) in &done.reach {
                 *self.reach.entry(what.clone()).or_default() += n;
+                *self.reached_by.entry(what.clone()).or_default() += u64::from(*n > 0);
             }
             self.unbuilt.extend(done.unbuilt.iter().cloned());
             for (kind, of) in &done.steps {
@@ -566,6 +569,7 @@ impl Tally {
         }
         for (what, n) in self.reach.iter().filter(|(_, n)| **n > 0) {
             println!("  reached {what}: {n}");
+            println!("  stories with {what}: {}", self.reached_by.get(what).copied().unwrap_or(0));
         }
     }
 }
