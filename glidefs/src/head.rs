@@ -137,6 +137,13 @@ impl Read {
     pub fn head(&self) -> &Head {
         self.fresh.head()
     }
+
+    /// Nothing was committed, cut or indexed under this head. Its holder may still have acknowledged writes it has not published: while the
+    /// writer mark stands, only a detach (which publishes them and clears the mark) settles that.
+    pub fn never_written(&self) -> bool {
+        let h = self.head();
+        h.published == 0 && h.cut_hw == 0 && !h.indexed
+    }
 }
 
 /// Who a create or an attach is, for the head's `holder` and `class` (T4.14 r17): the node and its `holder_incarnation`, and what the volume is.
