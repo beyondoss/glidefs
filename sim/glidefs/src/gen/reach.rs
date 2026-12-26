@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 101] = [
+const SITUATIONS: [(&str, &str); 102] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -115,6 +115,7 @@ const SITUATIONS: [(&str, &str); 101] = [
     ("power loss after an unflushed trim", ""),
     ("power loss after a flushed trim", ""),
     ("handoff after a trim", "handoff"),
+    ("trim sent while a handoff was under way", "handoff"),
     ("trimmed block written again", ""),
     ("trimmed block read back", ""),
     ("snapshot cut after a trim", ""),
@@ -192,6 +193,8 @@ struct Seen {
     owner: BTreeMap<Vol, (Boot, Token)>,
     /// Every node that has held the volume since it was made.
     held: BTreeMap<Vol, BTreeSet<NodeId>>,
+    /// The nodes told to hand over whose new daemon is not up yet.
+    handing: BTreeSet<NodeId>,
     stalled: BTreeMap<NodeId, Duration>,
     handoff: BTreeSet<NodeId>,
     stopping: BTreeSet<NodeId>,
@@ -562,6 +565,7 @@ impl Seen {
                 self.stalled.insert(node, at + Duration::from_millis(u64::from(for_ms)));
             }
             Fault::Handoff { node } => {
+                self.handing.insert(node);
                 if self.ios.values().any(|i| i.0.node == node && matches!(i.2, Io::Zero { trim: true, .. })) {
                     self.hit("handoff with a trim in flight");
                 }
@@ -656,7 +660,12 @@ impl Seen {
                     Heads::S3 => "story with S3 heads",
                 });
             }
-            What::Io { step, vol, on, io } => self.io(*step, *vol, *on, *io),
+            What::Io { step, vol, on, io } => {
+                if matches!(io, Io::Zero { trim: true, .. }) && self.handing.contains(&on.node) {
+                    self.hit("trim sent while a handoff was under way");
+                }
+                self.io(*step, *vol, *on, *io)
+            }
             What::Control { step, call, vol, on, op, request, token } => {
                 if let (Control::Takeover { .. }, Request::Attach, Some(&(old, _))) = (op, request, self.owner.get(vol))
                     && old.node != on.node
@@ -722,6 +731,7 @@ impl Seen {
                 }
             }
             What::Up(boot) => {
+                self.handing.remove(&boot.node);
                 if boot.boot == 1 && !self.settled {
                     self.nodes = self.nodes.max(boot.node + 1);
                 }
