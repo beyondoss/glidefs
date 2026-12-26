@@ -2836,6 +2836,12 @@ impl WriteCache<Active> {
                 .await
                 // A pass the flushing file stopped for good says so: a drain ends on it (`detach_handoff::drain_err`).
                 .map_err(|e| match e {
+                    // Another node owns the volume, so nothing here can commit, and the collector may delete what only this writer named: a
+                    // pass that fails on that (a pack it cannot find) reports its cause, which no retry changes.
+                    e if self.newer_owner_seen() && !matches!(e, CacheError::Fenced { .. }) => {
+                        warn!(export = %self.inner.export_name, error = %e, "a superseded writer's flush failed");
+                        self.unheld(e)
+                    }
                     CacheError::FlushBlocked | CacheError::FlushStranded { .. } if self.rotation_stuck() => CacheError::FlushStuck,
                     e => e,
                 })?;
