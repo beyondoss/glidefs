@@ -497,6 +497,25 @@ async fn test_a_restart_in_the_same_boot_replays_every_record() {
     assert_eq!(cache.inner.dirty_block_count.load(std::sync::atomic::Ordering::Acquire), 1, "the rewrite and the FLUSH made it durable");
 }
 
+/// The process dies between a rotation and any FLUSH, so the rotated file is in the page cache only. The next open's marker trusts its records:
+/// it syncs that file first, or a power loss before the copy back would recover the block as zeros over what the store holds. Red under
+/// `mut_recovery_leaves_the_rotated_file_unsynced`.
+#[tokio::test]
+async fn a_recovery_syncs_the_rotated_file_before_its_marker() {
+    use crate::block::local_sync::{SYNCED, SyncOf};
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.rotate_data_file().unwrap();
+    }
+    SYNCED.take();
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    assert_eq!(SYNCED.take()[..2], [SyncOf::Data, SyncOf::Rotated], "both files, then the marker");
+    assert!(cache.finish_recovery().await.unwrap().block_state(0).is_dirty());
+}
+
 /// Red under `mut_restart_forgets_failed_sync` and `mut_latched_open_rewrites_wal`.
 #[tokio::test]
 async fn test_a_restart_after_a_failed_sync_claims_nothing() {

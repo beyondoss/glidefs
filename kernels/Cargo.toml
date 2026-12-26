@@ -313,6 +313,8 @@ mut_unwritten_flush_unasked = []
 # An open leaves no room in the `.boot` record for the failed-sync mark (`local_record::mark_room`): on a full disk the mark fails.
 mut_mark_has_no_room = []
 mut_latched_open_rewrites_wal = []
+# durability: the open rewrites the WAL, marker and all, over a rotated file it did not sync: Verus red on `durability::recover_plan`; `kernels/tests/flushing_file.rs` `a_rewrite_over_a_rotated_file_syncs_it_first`.
+mut_recovery_leaves_the_rotated_file_unsynced = []
 mut_open_recorded_after_failed_sync = []
 mut_unmarked_record_kept = []
 mut_successor_ignores_failed_sync = []
