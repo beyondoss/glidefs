@@ -293,6 +293,10 @@ pub struct BlockHandler {
     /// The device is being removed: no request waits for the store any more ([`Self::end_store_waits`]).
     store_waits_ended: AtomicBool,
 
+    /// Test-only: runs once, when a trim has read its first chunk from the manifest (what a flush that completes there does).
+    #[cfg(test)]
+    pub(super) trim_gap_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
     /// Test-only: sync points for deterministic interleaving tests.
     #[cfg(feature = "test-utils")]
     backfill_sync: Option<Arc<BackfillSyncPoints>>,
@@ -372,6 +376,8 @@ impl BlockHandler {
             zc_slot_wait_deadline_ms: glidefs_kernels::backfill_kernel::ZC_SLOT_WAIT_DEADLINE_MS,
             store_wait_ms: STORE_WAIT_MS,
             store_waits_ended: AtomicBool::new(false),
+            #[cfg(test)]
+            trim_gap_hook: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-utils")]
             backfill_sync: None,
             #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
@@ -1523,6 +1529,13 @@ impl BlockHandler {
             };
             if let Some(packs) = packs {
                 chunk = Some((at, self.pack_index_cache.existing_blocks(&packs).await));
+                #[cfg(test)]
+                {
+                    let hook = self.trim_gap_hook.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
             }
             known.stored = match chunk.as_ref().and_then(|(_, stored)| stored.as_ref()) {
                 None => Stored::Unknown,

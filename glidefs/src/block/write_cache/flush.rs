@@ -1589,6 +1589,12 @@ impl WriteCache<Active> {
         self.inner.disk_full.store(full, std::sync::atomic::Ordering::Release);
     }
 
+    /// Test-only: punching the active file fails, or works again.
+    #[cfg(test)]
+    pub(crate) fn fail_punches(&self, fail: bool) {
+        self.inner.punch_fault.store(fail, std::sync::atomic::Ordering::Release);
+    }
+
     /// Test-only: attach flush sync points.
     #[cfg(feature = "test-utils")]
     pub fn set_flush_sync(&self, sp: std::sync::Arc<super::inner::FlushSyncPoints>) {

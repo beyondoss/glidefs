@@ -1540,7 +1540,7 @@ impl CacheInner {
         #[cfg(not(feature = "mut_baseline_after_the_bytes"))]
         self.capture_zero_page_crcs(offset, len);
         #[cfg(not(feature = "mut_zeroes_take_room"))]
-        df.punch(offset, len).inspect_err(|_| self.invalidate_page_crcs(offset, len))?;
+        self.punch_active(df, offset, len).inspect_err(|_| self.invalidate_page_crcs(offset, len))?;
         #[cfg(feature = "mut_zeroes_take_room")]
         df.write_all_at(&vec![0u8; len as usize], offset)?;
         #[cfg(test)]
@@ -1548,6 +1548,14 @@ impl CacheInner {
         #[cfg(feature = "mut_baseline_after_the_bytes")]
         self.capture_zero_page_crcs(offset, len);
         Ok(())
+    }
+
+    fn punch_active(&self, df: &SyncFile, offset: u64, len: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.punch_fault.load(Ordering::Acquire) {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        df.punch(offset, len)
     }
 
     /// Test seam: what another writer does once these bytes are in the file.
@@ -1588,15 +1596,7 @@ impl CacheInner {
             }
             let from = offset.max(block * block_size);
             let to = end.min((block + 1) * block_size);
-            #[cfg(test)]
-            let punched = if self.punch_fault.load(Ordering::Relaxed) {
-                Err(std::io::Error::other("injected punch failure"))
-            } else {
-                df.punch(from, to - from)
-            };
-            #[cfg(not(test))]
-            let punched = df.punch(from, to - from);
-            if let Err(e) = punched {
+            if let Err(e) = self.punch_active(df, from, to - from) {
                 self.slot_unemptied.store(true, Ordering::Release);
                 super::SLOT_PUNCH_FAILURES.fetch_add(1, Ordering::Relaxed);
                 error!(block, error = %e, "cannot empty the slot of a failed write: refusing every further write until a restart");

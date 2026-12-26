@@ -24,7 +24,7 @@ use super::metrics::ExportMetrics;
 use super::pack_index_cache::PackIndexCache;
 use super::state::Active;
 use super::volume_manifest::VolumeManifest;
-use super::write_cache::compact::compact_if_needed;
+use super::write_cache::compact::{compact_chunk, compact_if_needed};
 use super::write_cache::{FlushStep, FlushSyncPoints, WriteCache, WriteCacheConfig};
 
 const B: u64 = 128 * 1024;
@@ -368,6 +368,49 @@ fn is_empty_here(node: &Node, b: u64) -> bool {
     node.cache.block_state(b as usize).has_local_data()
 }
 
+/// A block is uploaded and leaves the disk between a trim's look at the manifest and its decision: it is emptied all the same, because its local
+/// state was read first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trim_empties_a_block_a_flush_evicts_under_it() {
+    let w = World::new().await;
+    let node = Arc::new(w.open().await);
+    node.h.write(0, &data(0, 1), false).await.unwrap();
+    let uploads = Arc::clone(&node);
+    *node.h.trim_gap_hook.lock() = Some(Box::new(move || {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(uploads.upload()));
+        assert!(!uploads.cache.block_state(0).has_local_data(), "the block has left the disk");
+    }));
+    node.trim(0..4).await;
+    assert!(node.h.trim_gap_hook.lock().is_none());
+    assert!(is_empty(&node.block(0).await));
+    node.upload().await;
+    assert_eq!(node.stored_blocks(), 0);
+}
+
+/// The disk refuses the hole: the guest hears of it, its bytes are as they were, and the next trim works.
+#[tokio::test]
+async fn a_trim_the_disk_refuses_is_an_error() {
+    let w = World::new().await;
+    let node = w.open().await;
+    for b in 0..40 {
+        node.h.write(b * B, &data(b, 1), false).await.unwrap();
+    }
+    node.cache.fail_punches(true);
+    assert!(node.h.trim(0, (40 * B) as u32, false).await.is_err());
+    assert!(node.h.write_zeroes(0, B as u32, false).await.is_err());
+    node.cache.fail_punches(false);
+    for b in 0..40 {
+        assert!(node.block(b).await[..] == data(b, 1)[..], "block {b}");
+    }
+    node.trim(0..20).await;
+    node.upload().await;
+    assert_eq!(node.stored_blocks(), 20);
+    for b in 0..40 {
+        let got = node.block(b).await;
+        assert!(if b < 20 { is_empty(&got) } else { got[..] == data(b, 1)[..] }, "block {b}");
+    }
+}
+
 /// Red under `mut_trim_skips_a_local_block`: a block only this node's disk holds is emptied.
 #[tokio::test]
 async fn a_trim_empties_a_block_not_uploaded_yet() {
@@ -523,6 +566,30 @@ async fn a_pack_added_while_a_compaction_runs_stays_named() {
     for (b, want) in &wanted {
         assert!(cold.block(*b).await[..] == want[..], "another node: block {b}");
     }
+}
+
+/// A chunk whose packs hold nothing any more is compacted from a list read before a flush added a pack: the added pack, the only copy of an
+/// acknowledged write, stays named.
+#[tokio::test]
+async fn a_pack_added_to_a_chunk_being_emptied_stays_named() {
+    let w = World::new().await;
+    let node = w.open().await;
+    node.h.write(0, &data(0, 1), false).await.unwrap();
+    node.upload().await;
+    node.trim(0..1).await;
+    node.upload().await;
+    let read = node.vm.read().chunk_pack_ids(0).unwrap().to_vec();
+    assert_eq!(read.len(), 2);
+    node.h.write(B, &data(1, 1), false).await.unwrap();
+    node.upload().await;
+    let done = compact_chunk(0, &read, 1024, &node.cs, &node.indexes, &node.vm, &node.clean, &|cid| node.cache.name_pack(cid)).await.unwrap();
+    assert!(done.new_pack.is_none(), "nothing in the packs read is live");
+    node.cache.sync_manifest(&node.cs, &node.vm).await.unwrap();
+    assert_eq!((node.packs(), node.stored_blocks()), (1, 1));
+    drop(node);
+    let (cold, _dirs) = w.elsewhere().await;
+    assert!(is_empty(&cold.block(0).await));
+    assert!(cold.block(1).await[..] == data(1, 1)[..], "the write made while the chunk was emptied");
 }
 
 /// Zeroing and trimming give the disk its room back, and take none. Red under `mut_zeroes_take_room`.
