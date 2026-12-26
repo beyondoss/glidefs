@@ -52,7 +52,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:3380` |
 | `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:1271` |
 | `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:1354` |
-| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to the landing of its root | `glidefs/src/block/write_cache/flush.rs:2898` |
+| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to the landing of its root | `glidefs/src/block/write_cache/flush.rs:2904` |
 | `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:2646` |
 | `V51RecordPut` | v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`) | `kernels/src/gc_pass.rs:931` |
 | `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:774` |
@@ -71,8 +71,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step` | `kernels/src/cut_plan.rs:216` |
 | `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/cut_plan.rs:228` |
 | `V51CutTomb` | v5.1 cut: the tomb of a refused recheck's snapshot, or of a snapshot PUT given up on (`cut_plan::Phase::Abandon`) | `kernels/src/cut_plan.rs:438` |
-| `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:3190` |
-| `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:3191` |
+| `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:3196` |
+| `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:3197` |
 | `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:5585` |
 | `V51DeleteSnapIx` | v5.1 snapshot delete: DELETE the snapshot's index entry D/ix/{vol}/{inc}/{seq} (a missing entry is success), second, only after the tomb landed | `glidefs/src/block/router.rs:5619` |
 | `V51TagGet` | tag: read the image-index entry of the tag's name (registry::index_image_entry: `promote_plan::index_plan` decides what the write is) | `glidefs/src/block/registry.rs:286` |
@@ -209,7 +209,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpNamePack` | flush cycle and compaction: the pack's name, the head's next slot and the id of its bytes | `glidefs/src/block/write_cache/flush.rs:757` |
 | `WpPackExists` | flush cycle: the pack's name is taken by the same bytes, so the pack is there (pack_put::after_exists) | `glidefs/src/block/content_store.rs:2458` |
 | `WpName` | flush cycle: the manifest in memory names the uploaded packs, each as its chunk's newest | `glidefs/src/block/write_cache/flush.rs:2517` |
-| `WpCutManifest` | cut: the snapshot's manifest is the one in memory, under the flush lock its pass held | `glidefs/src/block/write_cache/flush.rs:2976` |
+| `WpCutManifest` | cut: the snapshot's manifest is the one in memory, under the flush lock its pass held | `glidefs/src/block/write_cache/flush.rs:2982` |
 | `WpCompactTrigger` | compaction: is the chunk due by its pack count, or to be measured (compaction_kernel::trigger) | `glidefs/src/block/write_cache/compact.rs:311` |
 | `WpCompactDead` | compaction: is its dead share over the threshold (compaction_kernel::dead_entries, dead_exceeds) | `glidefs/src/block/write_cache/compact.rs:349` |
 | `WpCompactPlan` | compaction: the entries the new pack holds, or that the chunk is empty (compaction_kernel::plan) | `glidefs/src/block/write_cache/compact.rs:212` |
