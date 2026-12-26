@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use glidefs::block::cache::SimpleBlockCache;
 use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
-use glidefs::block::write_cache::CacheError;
+use glidefs::block::write_cache::{CacheError, set_successor_passive};
 use glidefs::config::ExportConfig;
 use glidefs::handoff::HandoffCoordinator;
 use object_store::memory::InMemory;
@@ -94,6 +94,29 @@ async fn node(store: &Arc<Store>, dir: &TempDir) -> Arc<ExportRouter> {
     Arc::new(router)
 }
 
+/// One handoff at a time: that a process is a successor is said process-wide.
+struct Handoff(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+impl Handoff {
+    async fn alone() -> Self {
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        Self(ONE.lock().await)
+    }
+
+    /// The successor's router over the directory it inherits. As in `run_server_as_successor`, every cache it opens is born with its flush gate
+    /// frozen; COMMIT ends that.
+    async fn successor(&self, store: &Arc<Store>, dir: &TempDir) -> Arc<ExportRouter> {
+        set_successor_passive(true);
+        node(store, dir).await
+    }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        set_successor_passive(false);
+    }
+}
+
 /// Create and attach at [`TOKEN`], as instd's `PUT` does.
 async fn attach(router: &ExportRouter, name: &str) {
     let config = ExportConfig {
@@ -141,6 +164,7 @@ async fn take_over(succ: &HandoffCoordinator, snapshot: &[glidefs::handoff::prot
 
 #[tokio::test]
 async fn a_handoff_takes_over_a_fenced_volume() {
+    let handoff = Handoff::alone().await;
     let (store, dir) = (Arc::new(Store::default()), TempDir::new().unwrap());
     let old = node(&store, &dir).await;
     attach(&old, "vol").await;
@@ -153,7 +177,7 @@ async fn a_handoff_takes_over_a_fenced_volume() {
 
     pred.freeze_all().await.unwrap();
     let inherited = inherit(&dir);
-    let new = node(&store, &inherited).await;
+    let new = handoff.successor(&store, &inherited).await;
     let succ = HandoffCoordinator::new(Arc::clone(&new));
     assert!(succ.adopt_snapshot(&snapshot).await.is_empty(), "the successor adopts a volume attached with a token");
     take_over(&succ, &snapshot).await;
@@ -166,10 +190,11 @@ async fn a_handoff_takes_over_a_fenced_volume() {
 }
 
 /// Another node takes "taken" (an accepted cache loss raises the head's token) before the successor adopts, or between adoption and takeover:
-/// "taken" is served fenced and "kept" is taken over.
+/// "taken" is served fenced and "kept" is taken over. The predecessor's rotated file may be left behind; the close ends all the same.
 #[tokio::test]
 async fn a_volume_a_newer_holder_took_is_served_fenced() {
-    for taken_after_adoption in [false, true] {
+    let handoff = Handoff::alone().await;
+    for (taken_after_adoption, cut_mid_upload) in [(false, false), (false, true), (true, false), (true, true)] {
         let (store, dir, other_dir) = (Arc::new(Store::default()), TempDir::new().unwrap(), TempDir::new().unwrap());
         let old = node(&store, &dir).await;
         for name in ["taken", "kept"] {
@@ -188,7 +213,11 @@ async fn a_volume_a_newer_holder_took_is_served_fenced() {
 
         pred.freeze_all().await.unwrap();
         let inherited = inherit(&dir);
-        let new = node(&store, &inherited).await;
+        if cut_mid_upload {
+            // The predecessor went before its upload ended: the rotated file is still there.
+            std::fs::copy(inherited.path().join("taken.cache"), inherited.path().join("taken.flushing")).unwrap();
+        }
+        let new = handoff.successor(&store, &inherited).await;
         let succ = HandoffCoordinator::new(Arc::clone(&new));
         assert!(succ.adopt_snapshot(&snapshot).await.is_empty(), "a superseded volume does not stop the handoff");
         if taken_after_adoption {
@@ -196,18 +225,19 @@ async fn a_volume_a_newer_holder_took_is_served_fenced() {
         }
         take_over(&succ, &snapshot).await;
 
-        assert_eq!(new.superseded_dropped_blocks(), 1, "after_adoption={taken_after_adoption}: the unpublished write is counted as lost");
-        assert!(!write(&new, "taken", 1, 9).await, "after_adoption={taken_after_adoption}: a superseded volume takes no write");
+        assert_eq!(new.superseded_dropped_blocks(), 1, "after_adoption={taken_after_adoption} mid_upload={cut_mid_upload}: the unpublished write is counted as lost");
+        assert!(!write(&new, "taken", 1, 9).await, "after_adoption={taken_after_adoption} mid_upload={cut_mid_upload}: a superseded volume takes no write");
         assert_eq!(read(&new, "taken", 0).await, 1, "it still reads");
         assert!(write(&new, "kept", 1, 2).await);
         new.drain_export("kept").await.expect("the other volume is the successor's");
-        new.detach_export("taken").await.expect("a superseded volume closes");
+        tokio::time::timeout(std::time::Duration::from_secs(20), new.detach_export("taken")).await.expect("the close ends").expect("a superseded volume closes");
         assert_eq!(new.superseded_dropped_blocks(), 1, "the close does not count the same blocks again");
     }
 }
 
 #[tokio::test]
 async fn a_head_the_successor_cannot_read_leaves_the_predecessor_serving() {
+    let handoff = Handoff::alone().await;
     let (store, dir) = (Arc::new(Store::default()), TempDir::new().unwrap());
     let old = node(&store, &dir).await;
     attach(&old, "vol").await;
@@ -215,7 +245,7 @@ async fn a_head_the_successor_cannot_read_leaves_the_predecessor_serving() {
     let snapshot = pred.snapshot().await;
 
     let inherited = inherit(&dir);
-    let new = node(&store, &inherited).await;
+    let new = handoff.successor(&store, &inherited).await;
     let succ = HandoffCoordinator::new(Arc::clone(&new));
     assert!(succ.adopt_snapshot(&snapshot).await.is_empty());
     // The export is warm; now the store stops answering.
@@ -230,13 +260,14 @@ async fn a_head_the_successor_cannot_read_leaves_the_predecessor_serving() {
 /// A read that never answers is given up inside the predecessor's waits, naming the volume, before the cut and after it.
 #[tokio::test]
 async fn a_head_read_that_never_answers_is_given_up_by_name() {
+    let handoff = Handoff::alone().await;
     let (store, dir) = (Arc::new(Store::default()), TempDir::new().unwrap());
     let old = node(&store, &dir).await;
     attach(&old, "vol").await;
     let snapshot = HandoffCoordinator::new(Arc::clone(&old)).snapshot().await;
 
     let inherited = inherit(&dir);
-    let new = node(&store, &inherited).await;
+    let new = handoff.successor(&store, &inherited).await;
     let succ = HandoffCoordinator::new(Arc::clone(&new));
     assert!(succ.adopt_snapshot(&snapshot).await.is_empty());
     store.hung.store(true, Ordering::SeqCst);
@@ -250,6 +281,7 @@ async fn a_head_read_that_never_answers_is_given_up_by_name() {
 
 #[tokio::test]
 async fn a_token_above_the_heads_is_refused() {
+    let handoff = Handoff::alone().await;
     let (store, dir) = (Arc::new(Store::default()), TempDir::new().unwrap());
     let old = node(&store, &dir).await;
     attach(&old, "vol").await;
@@ -257,7 +289,7 @@ async fn a_token_above_the_heads_is_refused() {
     snapshot[0].generation += 1;
 
     let inherited = inherit(&dir);
-    let new = node(&store, &inherited).await;
+    let new = handoff.successor(&store, &inherited).await;
     let refused = format!("{:?}", HandoffCoordinator::new(new).adopt_snapshot(&snapshot).await);
     assert!(refused.contains("vol"), "{refused}");
 }
@@ -266,6 +298,7 @@ async fn a_token_above_the_heads_is_refused() {
 /// so it holds no pack slot. Every call that needs one says the volume has a newer owner, which releases it, never "no pack slot".
 #[tokio::test]
 async fn a_superseded_export_a_successor_adopted_answers_fenced_to_every_call() {
+    let handoff = Handoff::alone().await;
     let (store, dir, other_dir) = (Arc::new(Store::default()), TempDir::new().unwrap(), TempDir::new().unwrap());
     let old = node(&store, &dir).await;
     attach(&old, "taken").await;
@@ -279,7 +312,7 @@ async fn a_superseded_export_a_successor_adopted_answers_fenced_to_every_call() 
     let snapshot = pred.snapshot().await;
     pred.freeze_all().await.unwrap();
     let inherited = inherit(&dir);
-    let new = node(&store, &inherited).await;
+    let new = handoff.successor(&store, &inherited).await;
     let succ = HandoffCoordinator::new(Arc::clone(&new));
     assert!(succ.adopt_snapshot(&snapshot).await.is_empty());
     take_over(&succ, &snapshot).await;

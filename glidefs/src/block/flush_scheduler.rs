@@ -94,18 +94,15 @@ async fn flush_and_sync(
             metrics.record_flush_blocks_cas_failed(stats.blocks_cas_failed);
             metrics.record_flush_blocks_crc_mismatched(stats.blocks_crc_mismatched);
 
-            if stats.packs_uploaded > 0 || stats.packs_skipped > 0 {
+            if stats.packs_uploaded > 0 {
                 info!(
                     packs = stats.packs_uploaded,
-                    packs_skipped = stats.packs_skipped,
                     blocks = stats.blocks_claimed,
                     blocks_cross_deduped = stats.blocks_cross_deduped,
                     bytes = stats.bytes_uploaded,
                     "flushed packs"
                 );
-                if stats.packs_uploaded > 0 {
-                    metrics.record_manifest_synced();
-                }
+                metrics.record_manifest_synced();
             }
 
             Some(FlushResult {

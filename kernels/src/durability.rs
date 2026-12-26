@@ -26,6 +26,7 @@
 //! truncates the WAL though its directory fsync failed), `mut_d7b_today` (a FLUSH ignores the directory changes still unsynced),
 //! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_failed_sync_forgotten` (a failed sync leaves no trace),
 //! `mut_restart_is_power_loss` (every open is taken for one after a power loss), `mut_restart_forgets_failed_sync` (a restart clears the latch),
+//! `mut_recovery_leaves_the_rotated_file_unsynced` (the rewritten WAL's marker covers records whose data only the page cache has),
 //! `mut_latched_open_rewrites_wal` (an open after a failed sync rewrites the WAL and so claims it), `mut_open_recorded_after_failed_sync` (the
 //! record a failed sync dropped is written again), `mut_unmarked_record_kept` (a record that could not be marked stays),
 //! `mut_successor_ignores_failed_sync` (a handoff successor opens unlatched over a failed sync), `mut_takeover_never_looks` (nobody looks at the
@@ -558,6 +559,9 @@ pub struct RecoverPlan {
     unlink: bool,
     /// Rewrite the WAL without a torn tail.
     rewrite_wal: bool,
+    /// fsync the rotated file before that rewrite: its marker claims the data of every record it keeps, and the records from before the
+    /// rotation have theirs there. A process that died before its FLUSH left it in the page cache.
+    sync_rotated_before_rewrite: bool,
     /// The write sequence counter starts here: at least every sequence seen.
     initial_seq: u64,
 }
@@ -581,6 +585,10 @@ impl RecoverPlan {
 
     pub closed spec fn rewrite_wal_of(&self) -> bool {
         self.rewrite_wal
+    }
+
+    pub closed spec fn sync_rotated_before_rewrite_of(&self) -> bool {
+        self.sync_rotated_before_rewrite
     }
 
     pub closed spec fn initial_seq_of(&self) -> u64 {
@@ -615,6 +623,12 @@ impl RecoverPlan {
         ensures r == self.rewrite_wal_of(),
     {
         self.rewrite_wal
+    }
+
+    pub fn sync_rotated_before_rewrite(&self) -> (r: bool)
+        ensures r == self.sync_rotated_before_rewrite_of(),
+    {
+        self.sync_rotated_before_rewrite
     }
 
     pub fn initial_seq(&self) -> (r: u64)
@@ -654,6 +668,7 @@ pub closed spec fn recover_spec(f: RecoverFacts) -> Recover {
             sync_dir_before_unlink: copy && !cfg!(feature = "mut_d4_today"),
             unlink: copy,
             rewrite_wal: rewrites(f),
+            sync_rotated_before_rewrite: rewrites(f) && f.flushing_exists && !cfg!(feature = "mut_recovery_leaves_the_rotated_file_unsynced"),
             initial_seq: if f.wal_max_seq > f.persisted_max_seq { f.wal_max_seq } else { f.persisted_max_seq },
         })
     }
@@ -661,6 +676,7 @@ pub closed spec fn recover_spec(f: RecoverFacts) -> Recover {
 
 /// The recovery plan. The row's text: recovery copies the rotated file's data back, syncs it and the directory, and only then unlinks the
 /// rotated file; it refuses to open on a corrupt WAL record that is not the tail; the sequence counter restarts at or above every sequence seen.
+/// A rewrite of the WAL over a rotated file syncs that file first.
 /// It refuses after a failed sync when any record does not read back, and otherwise claims nothing then: no rewrite, so no marker.
 /// Liveness partner (completeness): a WAL with no corrupt record is opened, unless a sync failed and a record is torn.
 pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
@@ -674,6 +690,8 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
             let p = r->Go_0;
             &&& p.unlink_of() ==> p.copy_back_of() && p.sync_data_before_unlink_of() && p.sync_dir_before_unlink_of()
             &&& p.copy_back_of() == (f.flushing_exists && !f.passive)
+            // The rewrite's marker claims the data of both files.
+            &&& p.rewrite_wal_of() && f.flushing_exists ==> p.sync_rotated_before_rewrite_of()
             &&& p.initial_seq_of() >= f.persisted_max_seq && p.initial_seq_of() >= f.wal_max_seq
         },
 {
@@ -688,6 +706,8 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
             sync_dir_before_unlink: copy && !cfg!(feature = "mut_d4_today"),
             unlink: copy,
             rewrite_wal: !f.passive && (!failed || cfg!(feature = "mut_latched_open_rewrites_wal")),
+            sync_rotated_before_rewrite: !f.passive && (!failed || cfg!(feature = "mut_latched_open_rewrites_wal")) && f.flushing_exists
+                && !cfg!(feature = "mut_recovery_leaves_the_rotated_file_unsynced"),
             initial_seq: if f.wal_max_seq > f.persisted_max_seq { f.wal_max_seq } else { f.persisted_max_seq },
         })
     }
@@ -1488,6 +1508,7 @@ pub closed spec fn recover_plan_of(g: G) -> RecoverPlan {
             sync_dir_before_unlink: false,
             unlink: false,
             rewrite_wal: false,
+            sync_rotated_before_rewrite: false,
             initial_seq: 0,
         },
     }

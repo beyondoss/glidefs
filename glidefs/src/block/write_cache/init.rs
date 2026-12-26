@@ -253,6 +253,10 @@ impl WriteCache<Initializing> {
             // their data is made durable now: the rewrite carries a marker over them, so a crash before the next checkpoint trusts them again.
             if let Some(kept_max) = wal_entries.iter().map(|e| e.sequence).max() {
                 data_file.sync_all(&local_sync, SyncOf::Data)?;
+                // The entries from before a rotation have their data in the flushing file.
+                if plan.sync_rotated_before_rewrite() {
+                    super::inner::SyncFile::open(&config.flushing_path(), false, config.device_size)?.sync_all(&local_sync, SyncOf::Rotated)?;
+                }
                 serialize_entry(&mut records, crate::block::wal::MARKER_BLOCK, kept_max + 1);
             }
             crate::block::wal::seal_records_without_witness(&mut records);

@@ -218,6 +218,11 @@ impl WriteCache<Active> {
             if state2 == crate::block::block_map::SparseBlockState::NOT_PRESENT {
                 return Ok(None);
             }
+            if state2 == crate::block::block_map::SparseBlockState::SYNCING {
+                // Its bytes are in a file this cache holds no handle of; the active file has zeros there. No rotation can have claimed it
+                // anew: that needs the write lock on `data_file`.
+                return Err(CacheError::Io(std::io::Error::other(format!("block {block_num} is being flushed from a file that is not open"))));
+            }
             // Block was re-dirtied by a concurrent write — data is in active file.
         }
 
