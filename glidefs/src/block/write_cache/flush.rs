@@ -1583,6 +1583,12 @@ impl WriteCache<Active> {
         self.inner.transition_syncing_to_not_present(block_idx)
     }
 
+    /// Test-only: the disk has no room left, or has some again.
+    #[cfg(test)]
+    pub(crate) fn fill_disk(&self, full: bool) {
+        self.inner.disk_full.store(full, std::sync::atomic::Ordering::Release);
+    }
+
     /// Test-only: attach flush sync points.
     #[cfg(feature = "test-utils")]
     pub fn set_flush_sync(&self, sp: std::sync::Arc<super::inner::FlushSyncPoints>) {

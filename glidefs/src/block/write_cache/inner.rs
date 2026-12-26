@@ -861,6 +861,9 @@ pub(crate) struct CacheInner {
     pub(super) beside_landing: parking_lot::Mutex<Option<Box<dyn FnOnce(&CacheInner) + Send>>>,
     #[cfg(test)]
     pub(super) punch_fault: AtomicBool,
+    /// Test-only: the disk has no room, so every `write_data` fails.
+    #[cfg(test)]
+    pub(super) disk_full: AtomicBool,
     /// Latched when a failed write's slot could not be emptied (`discard_failed_write`): writes are refused until a restart.
     pub(super) slot_unemptied: AtomicBool,
 
@@ -1559,7 +1562,7 @@ impl CacheInner {
     /// Write `data` into the active file. A write that fails may have landed part of itself (`discard_failed_write`).
     pub(super) fn write_data(&self, df: &SyncFile, data: &[u8], offset: u64) -> std::io::Result<()> {
         #[cfg(test)]
-        if let Some(landed) = self.write_fault.lock().take() {
+        if let Some(landed) = self.write_fault.lock().take().or_else(|| self.disk_full.load(Ordering::Acquire).then_some(0)) {
             df.write_all_at(&data[..landed.min(data.len())], offset)?;
             self.discard_failed_write(df, offset, data.len() as u64);
             return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));

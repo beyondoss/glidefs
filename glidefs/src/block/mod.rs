@@ -13,6 +13,8 @@ pub mod detach;
 pub mod fence;
 pub mod flush_scheduler;
 pub mod foyer_engine;
+#[cfg(test)]
+mod freed_tests;
 pub mod handler;
 pub mod lease;
 pub mod content_store;

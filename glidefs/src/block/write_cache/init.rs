@@ -418,6 +418,8 @@ impl WriteCache<Initializing> {
             beside_landing: parking_lot::Mutex::new(None),
             #[cfg(test)]
             punch_fault: AtomicBool::new(false),
+            #[cfg(test)]
+            disk_full: AtomicBool::new(false),
             slot_unemptied: AtomicBool::new(false),
             restamp: tokio::sync::watch::Sender::new(None),
             sequence,
@@ -732,6 +734,8 @@ impl WriteCache<Initializing> {
             beside_landing: parking_lot::Mutex::new(None),
             #[cfg(test)]
             punch_fault: AtomicBool::new(false),
+            #[cfg(test)]
+            disk_full: AtomicBool::new(false),
             slot_unemptied: AtomicBool::new(false),
             restamp: tokio::sync::watch::Sender::new(None),
             sequence,
