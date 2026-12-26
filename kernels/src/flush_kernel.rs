@@ -18,6 +18,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_evict_before_manifest` (a SYNCING block is evicted whether or not the
 //! manifest names it), `mut_write_keeps_syncing` (a write to a SYNCING block leaves it SYNCING, so the eviction drops the newer content),
+//! `mut_flush_leaves_an_emptied_block_out` ([`already_stored`]: a zero block is left out of the pack although an older pack holds data for it),
 //! `mut_stranded_marked_absent` (a claimed block whose flush and SSD copy both failed is marked NOT_PRESENT: the guest's write is dropped).
 
 #[cfg(verus_only)]
@@ -25,6 +26,27 @@ use crate::detach_kernel::drained_spec;
 use vstd::prelude::*;
 
 verus! {
+
+/// Whether a flush leaves a block out of its pack: a reader of the packs named already finds its bytes. `newest`: whether the newest entry of
+/// the block has the same bytes (`None`: no pack names the block, so it reads zeros). `zero`: the block is all zeros.
+///
+/// The answer rests on what a reader finds, and a compaction changes no read (`compaction_kernel::thm_a_compaction_changes_no_read`): it holds
+/// over the list a compaction swaps in before the block is evicted, too.
+pub fn already_stored(newest: Option<bool>, zero: bool) -> (r: bool)
+    ensures
+        r == match newest {
+            Some(same) => same,
+            None => zero,
+        },
+{
+    if cfg!(feature = "mut_flush_leaves_an_emptied_block_out") && zero {
+        return true;
+    }
+    match newest {
+        Some(same) => same,
+        None => zero,
+    }
+}
 
 /// A block's state in the write cache (`SparseBlockState`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

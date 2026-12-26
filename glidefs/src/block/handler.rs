@@ -24,7 +24,8 @@ use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
 use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
-use glidefs_kernels::{backfill_kernel, chunk_delta};
+use glidefs_kernels::durability::Brings;
+use glidefs_kernels::{backfill_kernel, chunk_delta, trim_kernel};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -292,6 +293,10 @@ pub struct BlockHandler {
     /// The device is being removed: no request waits for the store any more ([`Self::end_store_waits`]).
     store_waits_ended: AtomicBool,
 
+    /// Test-only: runs once, when a trim has read its first chunk from the manifest (what a flush that completes there does).
+    #[cfg(test)]
+    pub(super) trim_gap_hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
     /// Test-only: sync points for deterministic interleaving tests.
     #[cfg(feature = "test-utils")]
     backfill_sync: Option<Arc<BackfillSyncPoints>>,
@@ -309,6 +314,10 @@ pub type ZcGapHook = Arc<dyn Fn(u32) -> futures::future::BoxFuture<'static, ()> 
 /// shard index is a cheap mask. Far larger than any realistic ublk queue count,
 /// so two distinct blocks rarely contend.
 const WRITE_LOCK_SHARDS: usize = 2048;
+
+/// How many blocks a trim or a write-zeroes locks at a time. A block's lock is held across a store read by a write that fills it, and whoever waits
+/// for that block keeps the locks it already has: over a whole range that is up to half of the volume's, over this many it is one in 128.
+const ZERO_PIECE_BLOCKS: u64 = 16;
 
 /// How long a guest request waits for a store that is not answering before it fails with EIO: what a single unanswered store request is given
 /// (`request_bound::CAP_SECS`), so a store that refuses connections and one that is silent look the same to the guest. An EIO kills the program
@@ -367,6 +376,8 @@ impl BlockHandler {
             zc_slot_wait_deadline_ms: glidefs_kernels::backfill_kernel::ZC_SLOT_WAIT_DEADLINE_MS,
             store_wait_ms: STORE_WAIT_MS,
             store_waits_ended: AtomicBool::new(false),
+            #[cfg(test)]
+            trim_gap_hook: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-utils")]
             backfill_sync: None,
             #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
@@ -570,20 +581,19 @@ impl BlockHandler {
     /// path calls it (async, NBD, trim, write-zeroes, and the zero-copy pre-write and commit), so no path admits a write the others refuse.
     /// `Ok(None)` is an empty write (acknowledged, nothing to do); `Ok(Some(sync_after))` is whether a FLUSH must complete before the ack.
     /// `fenced` is the latch the fence kernel sets (`WriteCache::is_fenced`); the token comparison is not repeated here.
-    fn admit_write(&self, offset: u64, length: u64, fua: bool, allocates: bool) -> CommandResult<Option<bool>> {
+    fn admit_write(&self, offset: u64, length: u64, fua: bool, brings: Brings) -> CommandResult<Option<bool>> {
         use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
         let in_bounds = offset.checked_add(length).is_some_and(|end| end <= self.device_size());
         let over = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed)) > WRITE_REJECT_THRESHOLD;
-        #[allow(clippy::cast_possible_truncation)]
-        let has_new_blocks = over && allocates && in_bounds && length > 0 && self.cache.has_new_blocks(offset, length as usize);
+        // Asked of the blocks only when it matters: an operation that takes no new room on the SSD is never refused for lack of it.
+        let has_new_blocks = over && in_bounds && length > 0 && self.cache.needs_room(offset, length, brings);
         let facts = WriteFacts {
             readonly: self.is_readonly(),
             in_bounds,
             empty: length == 0,
             fenced: self.cache.is_fenced(),
             degraded: self.degraded.load(Ordering::Acquire),
-            // Only an operation that can allocate a block on the SSD is refused for lack of room: a trim or a write-zeroes needs none.
-            ssd_over_threshold: over && allocates,
+            ssd_over_threshold: over,
             has_new_blocks,
             fua,
         };
@@ -870,10 +880,29 @@ impl BlockHandler {
         Ok(())
     }
 
-    /// The body of trim and write_zeroes: fill the range's blocks, then zero it. A flush can upload and evict a block this write filled while
+    /// The body of trim and write_zeroes: the range in pieces of [`ZERO_PIECE_BLOCKS`], first to last, each locked, emptied and let go on its own.
+    /// Neither command is atomic over its range: one that fails leaves each block emptied or as it was, and a write beside it lands before or
+    /// after it block by block.
+    async fn zero_filled(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
+        let piece = ZERO_PIECE_BLOCKS * self.cache.block_size() as u64;
+        let end = offset + length;
+        let mut at = offset;
+        while at < end {
+            let next = end.min((at / piece + 1) * piece);
+            self.zero_piece(at, next - at, started).await?;
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Fill one piece's blocks, then zero it. A flush can upload and evict a block this write filled while
     /// it still waits on a later one; the cache then refuses the zero (`BlockEvicted`) and the range is filled again, within the write's
     /// one deadline.
-    async fn zero_filled(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
+    async fn zero_piece(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
+        // The lock of every write of these blocks: a write beside this lands whole before it or whole after it.
+        let block_size = self.cache.block_size() as u64;
+        #[cfg(not(feature = "mut_zeroes_take_no_block_lock"))]
+        let _write_guards = self.lock_write_range(offset / block_size, (offset + length - 1) / block_size).await;
         let mut evicted = 0u32;
         loop {
             let mut claims = self.cache.claim_set();
@@ -1366,6 +1395,16 @@ impl BlockHandler {
         start_block: u64,
         end_block: u64,
     ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+        // Bypassed under `backfill_sync`: those tests deliberately pause a writer
+        // *inside* the RMW via gates to exercise the fine-grained cache/promote
+        // interleaving. The coarse lock (held across the whole RMW) would block a
+        // second writer at entry — before it can reach its gate — deadlocking the
+        // harness. The lock itself is covered by `write_guard`
+        // (`thm_x_two_writers_inside_a_block_are_one`) + the fio_verify suite, so bypassing it for those inner-machinery tests is safe.
+        #[cfg(feature = "test-utils")]
+        if self.backfill_sync.is_some() {
+            return Vec::new();
+        }
         // The proven order (`write_guard::next_shard`): the range's shards, lowest first, each once, with no allocation or sort. Every writer
         // takes shards in ascending order, so no wait cycle exists (`thm_x_no_wait_cycle`).
         let blocks = end_block - start_block + 1;
@@ -1399,7 +1438,7 @@ impl BlockHandler {
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua, true)? else {
+        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua, Brings::Data)? else {
             return Ok(false);
         };
 
@@ -1409,25 +1448,10 @@ impl BlockHandler {
         // two backfill→merge→write sequences race and clobber each other's pages
         // (`write_guard::thm_x_two_writers_inside_a_block_are_one`). Different
         // blocks hash to different shards and stay parallel. Held to end of write.
-        //
-        // Bypassed under `backfill_sync`: those tests deliberately pause a writer
-        // *inside* the RMW via gates to exercise the fine-grained cache/promote
-        // interleaving. The coarse lock (held across the whole RMW) would block a
-        // second writer at entry — before it can reach its gate — deadlocking the
-        // harness. The lock itself is covered by `write_guard`
-        // (`thm_x_two_writers_inside_a_block_are_one`) + the fio_verify suite, so bypassing it for those inner-machinery tests is safe.
         let block_size = self.cache.block_size() as u64;
         let start_block = offset / block_size;
         let end_block = (offset + data.len() as u64 - 1) / block_size;
-        #[cfg(feature = "test-utils")]
-        let serialize = self.backfill_sync.is_none();
-        #[cfg(not(feature = "test-utils"))]
-        let serialize = true;
-        let _write_guards = if serialize {
-            self.lock_write_range(start_block, end_block).await
-        } else {
-            Vec::new()
-        };
+        let _write_guards = self.lock_write_range(start_block, end_block).await;
 
         // Backfill NOT_PRESENT blocks that receive sub-block writes.
         //
@@ -1459,46 +1483,101 @@ impl BlockHandler {
         Ok(true)
     }
 
-    /// Trim (discard) a range of blocks.
-    ///
-    /// Writes zeros to the specified range using optimized platform-specific
-    /// methods (fallocate on Linux, static buffer fallback elsewhere).
-    /// Returns error if the export is readonly.
+    /// The guest says a range is free (discard): every whole block inside it becomes empty and reads zeros. A block the range covers only in part
+    /// keeps every byte. The store is asked for nothing.
     pub async fn trim(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
         let _panics = self.entered("trim");
-        self.ride_out("trim", offset, Instant::now(), |started| self.zero_once(offset, u64::from(length), fua, super::write_trace::TraceOp::Trim, started))
-            .await
+        self.ride_out("trim", offset, Instant::now(), |started| self.trim_once(offset, u64::from(length), fua, started)).await
+    }
+
+    /// One attempt of [`Self::trim`]. Which blocks are emptied is `trim_kernel`'s decision.
+    async fn trim_once(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<()> {
+        // The gate and the admission of every write (see `write_once`): a trim changes what the volume holds.
+        let _in_flight = self.gate.admit().await;
+        let Some(sync_after) = self.admit_write(offset, length, fua, Brings::Nothing)? else {
+            return Ok(());
+        };
+        let block_size = self.cache.block_size() as u64;
+        let (first, end) = trim_kernel::whole_blocks(offset, length, block_size);
+        for run in trim_kernel::trim_runs(first, &self.known_of(first..end).await) {
+            match self.zero_filled(run.from * block_size, (run.to - run.from) * block_size, started).await {
+                // The one write of a trim that takes room is the copy out of the file being uploaded (`Promoted::promote`), and the end of that
+                // upload gives the room back: the trim waits for it.
+                Err(CommandError::NoSpace) => return Err(CommandError::Unfilled),
+                emptied => emptied?,
+            }
+        }
+        if let Some(ref tracer) = self.write_tracer {
+            tracer.record(offset, length, super::write_trace::TraceOp::Trim);
+        }
+        self.check_flush_threshold();
+        if sync_after {
+            self.flush_off_runtime().await?;
+        }
+        Ok(())
+    }
+
+    /// What this node knows of each of `blocks` without asking the store. The local states are read BEFORE the manifest: a flush names a block in
+    /// the manifest before it evicts it, so a block seen evicted is named in the manifest read after.
+    async fn known_of(&self, blocks: std::ops::Range<u64>) -> Vec<trim_kernel::Known> {
+        use trim_kernel::{Known, Stored};
+        #[allow(clippy::cast_possible_truncation)] // a block's index
+        let mut known: Vec<Known> =
+            blocks.clone().map(|b| Known { local: phase_of_raw(self.cache.block_state(b as usize).raw()), stored: Stored::Empty }).collect();
+        let mut chunk: Option<(u32, Option<super::pack_index_cache::ExistingBlocks>)> = None;
+        for (known, block) in known.iter_mut().zip(blocks) {
+            let (at, place, packs) = {
+                let vm = self.volume_manifest.read();
+                let at = vm.chunk_idx_for_block(block);
+                let packs = (chunk.as_ref().map(|(c, _)| *c) != Some(at)).then(|| vm.chunk_pack_ids(at).unwrap_or_default().to_vec());
+                (at, vm.block_offset_in_chunk(block), packs)
+            };
+            if let Some(packs) = packs {
+                chunk = Some((at, self.pack_index_cache.existing_blocks(&packs).await));
+                #[cfg(test)]
+                {
+                    let hook = self.trim_gap_hook.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+            }
+            known.stored = match chunk.as_ref().and_then(|(_, stored)| stored.as_ref()) {
+                None => Stored::Unknown,
+                Some(stored) if stored.get(&place).is_some_and(|&(_, comp_length)| comp_length > 0) => Stored::Data,
+                Some(_) => Stored::Empty,
+            };
+        }
+        known
     }
 
     /// Write zeros to a range.
     ///
-    /// Uses optimized platform-specific methods:
-    /// - Linux: fallocate(FALLOC_FL_ZERO_RANGE) - no data written, kernel marks as zeros
-    /// - Other: Static zero buffer to avoid per-call allocation
+    /// The range is punched out of the data file (`WriteCache::zero_range`): only a block it covers in part takes room, for its other bytes.
     ///
     /// Returns error if the export is readonly.
     pub async fn write_zeroes(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
         let _panics = self.entered("write-zeroes");
         self.ride_out("write-zeroes", offset, Instant::now(), |started| {
-            self.zero_once(offset, u64::from(length), fua, super::write_trace::TraceOp::WriteZeroes, started)
+            self.zero_once(offset, u64::from(length), fua, started)
         })
         .await
     }
 
-    /// One attempt of [`Self::trim`] and [`Self::write_zeroes`].
-    async fn zero_once(&self, offset: u64, length: u64, fua: bool, op: super::write_trace::TraceOp, started: Instant) -> CommandResult<()> {
+    /// One attempt of [`Self::write_zeroes`].
+    async fn zero_once(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<()> {
         // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
+        let Some(sync_after) = self.admit_write(offset, length, fua, Brings::Zeros)? else {
             return Ok(());
         };
 
         self.zero_filled(offset, length, started).await?;
 
         if let Some(ref tracer) = self.write_tracer {
-            tracer.record(offset, length, op);
+            tracer.record(offset, length, super::write_trace::TraceOp::WriteZeroes);
         }
         self.check_flush_threshold();
 
@@ -1642,7 +1721,7 @@ impl BlockHandler {
         if !self.gate.admits() {
             return None;
         }
-        match self.admit_write(offset, length, fua, true) {
+        match self.admit_write(offset, length, fua, Brings::Data) {
             Ok(Some(_)) => {}
             Ok(None) => return Some(Ok(self.cache.claim_set())),
             Err(e) => return Some(Err(e)),
@@ -1730,7 +1809,7 @@ impl BlockHandler {
     pub async fn pre_write(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<ClaimSet> {
         let _panics = self.entered("pre-write");
         let mut claims = self.cache.claim_set();
-        if self.admit_write(offset, length, fua, true)?.is_none() {
+        if self.admit_write(offset, length, fua, Brings::Data)?.is_none() {
             return Ok(claims);
         }
 
@@ -1979,7 +2058,7 @@ impl BlockHandler {
         let _panics = self.entered("commit");
         // The admission again, now that the kernel's write has landed: the export may have been fenced or degraded since `pre_write`.
         // The blocks are present by now, so the SSD-space refusal cannot apply.
-        let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
+        let Some(sync_after) = self.admit_write(offset, length, fua, Brings::Nothing)? else {
             return Ok(false);
         };
         let start = Instant::now();
@@ -2623,7 +2702,7 @@ pub(crate) mod tests {
     }
 
     /// The simulator's story: a 512-byte write and a 512-byte WRITE_ZEROES (or TRIM) sent together to one block, on a node that holds nothing
-    /// of the volume yet. The rest of the block still holds the uploaded bytes.
+    /// of the volume yet. The rest of the block still holds the uploaded bytes; a trim of part of a block changes nothing at all.
     #[tokio::test]
     async fn a_zero_beside_a_cold_write_keeps_the_rest_of_the_block() {
         for (trim, zero_first) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -2659,7 +2738,9 @@ pub(crate) mod tests {
             let got = handler.read(0, 4096).await.unwrap();
             let mut want = [0xAAu8; 4096];
             want[..512].fill(0xBB);
-            want[2048..2560].fill(0);
+            if !trim {
+                want[2048..2560].fill(0);
+            }
             assert!(got.as_ref() == want, "trim={trim} zero_first={zero_first}: {} bytes differ, first at {:?}", got.iter().zip(want).filter(|(a, b)| *a != b).count(), got.iter().zip(want).position(|(a, b)| *a != b));
         }
     }
@@ -2830,6 +2911,24 @@ pub(crate) mod tests {
         assert_eq!(guards.len(), 2);
         drop(guards);
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
+    }
+
+    /// Red under `mut_zeroes_take_no_block_lock`: a trim or a zeroing of a block waits for the write that is inside it.
+    #[tokio::test]
+    async fn a_zeroing_waits_for_the_write_inside_its_block() {
+        let (handler, _temp) = test_handler().await;
+        let handler = Arc::new(handler);
+        let block = handler.cache.block_size() as u32;
+        handler.write(0, &vec![0xAA; block as usize], false).await.unwrap();
+        for trim in [true, false] {
+            let inside = handler.lock_write_range(0, 0).await;
+            let h = Arc::clone(&handler);
+            let zeroing = tokio::spawn(async move { if trim { h.trim(0, block, false).await } else { h.write_zeroes(512, 512, false).await } });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!zeroing.is_finished(), "trim={trim}: it went in beside the write");
+            drop(inside);
+            tokio::time::timeout(std::time::Duration::from_secs(5), zeroing).await.expect("it never got the block").unwrap().unwrap();
+        }
     }
 
     /// Red under `mut_x8_block_order`: a writer takes its shards lowest first, so one waiting on its lowest shard holds none of the higher ones (a
@@ -3496,6 +3595,7 @@ pub(crate) mod tests {
                     }
                     2 => h.write(at + 512, &[0xBB; 512], false).await.unwrap(),
                     3 => h.write_zeroes(at + 512, 512, false).await.unwrap(),
+                    // The store is not asked: this one does not wait.
                     4 => h.trim(at + 512, 512, false).await.unwrap(),
                     #[cfg(all(target_os = "linux", feature = "ublk"))]
                     5 => drop(h.resolve_read(at, 4096).await.unwrap()),
@@ -3507,19 +3607,20 @@ pub(crate) mod tests {
         };
         let requests: Vec<_> = (0..7).map(run).collect();
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        assert!(requests[..5].iter().all(|r| !r.is_finished()), "nothing can be served, and nothing may fail, while the store is away");
+        assert!(requests[..4].iter().all(|r| !r.is_finished()), "nothing can be served, and nothing may fail, while the store is away");
+        assert!(requests[4].is_finished(), "a trim asks the store for nothing");
         s3.set_fail_gets(false);
         for r in requests {
             tokio::time::timeout(std::time::Duration::from_secs(5), r).await.expect("served soon after the store is back").unwrap();
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(7));
-        for (n, byte) in [(2, 0xBB), (3, 0), (4, 0)] {
+        for (n, byte) in [(2, 0xBB), (3, 0), (4, 0xAA)] {
             let got = handler.read(n * 4096, 4096).await.unwrap();
             assert!(got[512..1024].iter().all(|b| *b == byte), "request {n}: its own bytes");
             assert!(got[..512].iter().chain(&got[1024..]).all(|b| *b == 0xAA), "request {n}: the rest of the block");
         }
         let m = handler.metrics.snapshot();
-        assert!(m.store_waits >= 5 && m.store_waits_failed == 0, "{} waits, {} failed", m.store_waits, m.store_waits_failed);
+        assert!(m.store_waits >= 4 && m.store_waits_failed == 0, "{} waits, {} failed", m.store_waits, m.store_waits_failed);
     }
 
     /// Nobody waits for the store on behalf of a device that is going away, or of a caller that is not the guest.

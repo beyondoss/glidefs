@@ -71,6 +71,37 @@ const URING_IDLE_SECS: u64 = 2;
 /// `types::Fixed(DATA_FILE_FD_INDEX)` with `Flags::FIXED_FILE`.
 const DATA_FILE_FD_INDEX: u32 = 1;
 
+/// The longest trim a guest may send, in sectors: 128 MiB, one chunk's worth of blocks.
+const MAX_DISCARD_SECTORS: u32 = (128 << 20) >> 9;
+
+/// What the block device tells the guest.
+fn device_params(dev_size: u64, bs_shift: u8, max_io_buf_bytes: u32) -> sys::ublk_params {
+    sys::ublk_params {
+        types: sys::UBLK_PARAM_TYPE_BASIC | sys::UBLK_PARAM_TYPE_DISCARD,
+        basic: sys::ublk_param_basic {
+            attrs: sys::UBLK_ATTR_VOLATILE_CACHE | sys::UBLK_ATTR_FUA,
+            logical_bs_shift: 9,
+            physical_bs_shift: bs_shift,
+            io_opt_shift: bs_shift,
+            io_min_shift: 9,
+            max_sectors: max_io_buf_bytes >> 9,
+            dev_sectors: dev_size >> 9,
+            ..Default::default()
+        },
+        discard: sys::ublk_param_discard {
+            discard_alignment: 0,
+            // A trim empties whole blocks only: the guest is told so and sends no smaller one.
+            discard_granularity: 1 << bs_shift,
+            max_discard_sectors: MAX_DISCARD_SECTORS,
+            max_write_zeroes_sectors: 1 << 15,
+            // The one count the driver takes.
+            max_discard_segments: 1,
+            reserved0: 0,
+        },
+        ..Default::default()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel feature detection
 // ---------------------------------------------------------------------------
@@ -486,28 +517,7 @@ impl UblkDevice {
                 let tgt_init = move |d: &mut UblkDev| {
                     d.tgt.dev_size = dev_size;
                     d.set_target_json(serde_json::json!({ "export_name": export_for_json }));
-                    d.tgt.params = sys::ublk_params {
-                        types: sys::UBLK_PARAM_TYPE_BASIC | sys::UBLK_PARAM_TYPE_DISCARD,
-                        basic: sys::ublk_param_basic {
-                            attrs: sys::UBLK_ATTR_VOLATILE_CACHE | sys::UBLK_ATTR_FUA,
-                            logical_bs_shift: 9,
-                            physical_bs_shift: bs_shift,
-                            io_opt_shift: bs_shift,
-                            io_min_shift: 9,
-                            max_sectors: d.dev_info.max_io_buf_bytes >> 9,
-                            dev_sectors: dev_size >> 9,
-                            ..Default::default()
-                        },
-                        discard: sys::ublk_param_discard {
-                            discard_alignment: 0,
-                            discard_granularity: 4096,
-                            max_discard_sectors: 0,
-                            max_write_zeroes_sectors: 1 << 15,
-                            max_discard_segments: 0,
-                            reserved0: 0,
-                        },
-                        ..Default::default()
-                    };
+                    d.tgt.params = device_params(dev_size, bs_shift, d.dev_info.max_io_buf_bytes);
                     Ok(())
                 };
                 let t = std::time::Instant::now();
@@ -1606,14 +1616,6 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         let io = glidefs_kernels::durability::decode_io(self.transport, op_flags);
         let fua = io.fua;
         match u32::from(io.op) {
-            op if crate::block::ublk_zc_policy::zc_no_payload(op)
-                == Some(crate::block::ublk_zc_policy::ZcNoPayload::AdvertisedNoop) =>
-            {
-                ZcDispatch::Inline {
-                    action: ZcAction::Complete(0),
-                    keepalive: None,
-                }
-            }
             sys::UBLK_IO_OP_FLUSH => {
                 // FLUSH must be Deferred, not Inline. `handler.flush()` →
                 // `cache.flush()` acquires `data_file.read()` task-fairly.
@@ -1644,18 +1646,13 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 });
                 ZcDispatch::Deferred
             }
-            sys::UBLK_IO_OP_WRITE_ZEROES => {
-                // Advertised (max_write_zeroes_sectors = 16 MiB). The USER_COPY
-                // path calls handler.write_zeroes; ZC used to Complete(0) and
-                // leave guest-visible stale bytes. Run the same handler.
+            // No data moves: the same handler as on the copy path, off this thread.
+            op @ (sys::UBLK_IO_OP_DISCARD | sys::UBLK_IO_OP_WRITE_ZEROES) => {
                 let handler = Arc::clone(&self.handler);
                 let handle = handle.clone();
                 self.runtime.spawn(async move {
                     let mut guard = SubmitGuard::new(tag, handle);
-                    let res = run_mutating("ublk-zc-write-zeroes", || {
-                        handler.write_zeroes(offset, length, fua)
-                    })
-                    .await;
+                    let res = dispatch_cold(op, offset, length, fua, &handler).await;
                     guard.commit(ZcAction::Complete(res), None);
                 });
                 ZcDispatch::Deferred
@@ -2879,34 +2876,25 @@ mod tests {
         assert_eq!(result, 0);
     }
 
-    #[tokio::test]
-    async fn discard_returns_ok() {
-        let (handler, _dir) = make_handler(false).await;
-        let result = handle_io(
-            ublk_core::sys::UBLK_IO_OP_DISCARD,
-            0,
-            BLOCK_SIZE as u32,
-            false,
-            &mut [],
-            &handler,
-        )
-        .await;
-        assert_eq!(result, 0);
+    #[test]
+    fn a_device_takes_trims_of_whole_blocks() {
+        let d = device_params(1 << 30, 17, 1 << 20).discard;
+        assert_eq!((d.discard_granularity, d.max_discard_sectors, d.max_discard_segments), (128 * 1024, 262_144, 1));
     }
 
-    #[test]
-    fn zc_policy_opcodes_match_sys() {
-        use crate::block::ublk_zc_policy::{self, ZcNoPayload};
-        assert_eq!(sys::UBLK_IO_OP_FLUSH, ublk_zc_policy::UBLK_IO_OP_FLUSH);
-        assert_eq!(sys::UBLK_IO_OP_DISCARD, ublk_zc_policy::UBLK_IO_OP_DISCARD);
-        assert_eq!(
-            sys::UBLK_IO_OP_WRITE_ZEROES,
-            ublk_zc_policy::UBLK_IO_OP_WRITE_ZEROES
-        );
-        assert_eq!(
-            ublk_zc_policy::zc_no_payload(sys::UBLK_IO_OP_WRITE_ZEROES),
-            Some(ZcNoPayload::RunHandler)
-        );
+    #[tokio::test]
+    async fn discard_empties_whole_blocks() {
+        use ublk_core::sys::{UBLK_IO_OP_DISCARD, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE};
+        let (handler, _dir) = make_handler(false).await;
+        let len = 3 * BLOCK_SIZE;
+        assert_eq!(handle_io(UBLK_IO_OP_WRITE, 0, len as u32, false, &mut vec![0xFFu8; len], &handler).await, len as i32);
+        // From the middle of block 0 to the end of block 1.
+        assert_eq!(handle_io(UBLK_IO_OP_DISCARD, BLOCK_SIZE as u64 / 2, (BLOCK_SIZE + BLOCK_SIZE / 2) as u32, true, &mut [], &handler).await, 0);
+        let mut buf = vec![0u8; len];
+        assert_eq!(handle_io(UBLK_IO_OP_READ, 0, len as u32, false, &mut buf, &handler).await, len as i32);
+        for (b, block) in buf.chunks(BLOCK_SIZE).enumerate() {
+            assert!(block.iter().all(|x| *x == if b == 1 { 0 } else { 0xFF }), "block {b}");
+        }
     }
 
     #[tokio::test]

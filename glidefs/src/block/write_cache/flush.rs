@@ -1583,6 +1583,18 @@ impl WriteCache<Active> {
         self.inner.transition_syncing_to_not_present(block_idx)
     }
 
+    /// Test-only: the disk has no room left, or has some again.
+    #[cfg(test)]
+    pub(crate) fn fill_disk(&self, full: bool) {
+        self.inner.disk_full.store(full, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Test-only: punching the active file fails, or works again.
+    #[cfg(test)]
+    pub(crate) fn fail_punches(&self, fail: bool) {
+        self.inner.punch_fault.store(fail, std::sync::atomic::Ordering::Release);
+    }
+
     /// Test-only: attach flush sync points.
     #[cfg(feature = "test-utils")]
     pub fn set_flush_sync(&self, sp: std::sync::Arc<super::inner::FlushSyncPoints>) {
@@ -2322,11 +2334,8 @@ impl WriteCache<Active> {
                     // no prior entry exists (reads return zeros by default).
                     // Only safe when ALL pack indices are cached (Some map).
                     if let Some(ref existing) = existing_blocks {
-                        let dominated = match existing.get(&chunk_offset) {
-                            Some(&(existing_hash, _)) => existing_hash == hash,
-                            None => hash == zero_hash,
-                        };
-                        if dominated {
+                        let same = existing.get(&chunk_offset).map(|&(existing_hash, _)| existing_hash == hash);
+                        if glidefs_kernels::flush_kernel::already_stored(same, hash == zero_hash) {
                             total_stats.blocks_cross_deduped += 1;
                             // Add to packed_indices so the block gets evicted
                             // SYNCING→NP at the same time as uploaded blocks

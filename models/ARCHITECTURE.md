@@ -124,7 +124,8 @@ for the object store (a landed or lost PUT, an ambiguous reply, an orphan that l
 **Every decision is a kernel call**: `decode_io`, `write_admit`, `promote::{read_verdict, recheck_verdict, copy_verdict}`,
 `write_order::{append_needed, obligation_after}`, `flush_kernel::step`, `GroupState`, `flush_plan`, `flush_marker`, `owed_ack`,
 `manifest_cover::{needs_put, covered}`, `checkpoint_data_plan`, `checkpoint_verdict`, `unlink_verdict`, `replay_floor`, `wal_record_verdict`,
-`replay_action`, `recover_plan`, `recopy_verdict`, `recovered_phase`. The model owns only glue: which step runs next, the disk, the store. The
+`replay_action`, `recover_plan`, `recopy_verdict`, `recovered_phase`, `trim_kernel::{whole_blocks, trim_runs}`, `flush_kernel::already_stored`,
+`read_locate::{walk_step, cold_location}`, `compaction_kernel::{trigger, dead_entries, plan, swap_packs}`. The model owns only glue: which step runs next, the disk, the store. The
 production line each step stands for is in `CORRESPONDENCE.md` (rows `Wp*`). Verus models these decisions one at a time
 (`durability::Vol`, `flushing_file::Fl`); this model composes them with concrete values, a real store and a crash at every point.
 
@@ -135,20 +136,27 @@ production line each step stands for is in `CORRESPONDENCE.md` (rows `Wp*`). Ver
 * **D3** recovery ends and every guest operation is answered: `eventually(daemon up, script done, nothing waiting)`, under the fairness axioms
   FA-restart (a down daemon restarts), E-sync-returns (a sync returns), FA-store (a store call is answered or times out). A refusal to
   start is not a stuck state only when the facts say it must be (a corrupt WAL, a lost rotation boundary with a flushing file).
+* **T1** a trim leaves a block alone only when it is empty as of every write acknowledged before the trim.
+* **S1** a snapshot's manifest holds, for ever, every write and trim acknowledged before it was asked for.
+* **C1** a compaction's pack has no entry of an empty block, and a chunk with no data gets no pack. That a compaction changes no read needs no
+  property of its own: D1, D2 and S1 judge what a reader finds through the packs the lists name.
+
+Trims, zeroes, compactions, snapshots and process deaths are in `tests/freed.rs`: each scenario also names the dangerous interleavings it must
+reach (`Reach`, `sometimes` properties), and fails if the bounds no longer reach them.
 
 Environment axioms (what the disk does; stated in `kernels/src/durability.rs`): E-fsync (a synced file survives), E-powerloss (what an fsync did
 not cover is lost or kept, per block, any value written since), E-sync-returns, E-dir-order (a crash keeps a prefix of the pending directory changes, in order),
 the WAL's unsynced tail is kept as any subset (a hole, then intact records: the torn-tail case `wal_record_verdict` judges), a recovery's WAL rewrite
 and the WAL truncate are atomic and durable.
 
-State bounds (one volume, `NB`=2 blocks, at most 4 writes, 2 flushes, 5 packs; crashes, flush cycles, failures and lost replies are budgets set
+State bounds (one volume, `NB`=2 blocks, at most 4 writes, 2 flushes, 7 packs, 4 packs in a list; crashes, flush cycles, failures and lost replies are budgets set
 per test): the state counts print with each run. Depth-first reconstruction of a counterexample path is unreliable under 8 threads with an
 `eventually` property (the checker rebuilds it from action indices); the tests run breadth-first.
 
 **Not modelled on day one**: the handoff and the WAL lock (PR #367; they plug in where a cache opens (`start_recovery`/`Up::Rcv`: the WAL lock is taken
 before replay, a passive successor defers recovery), at the flush gate (`Wp::flush_actions` and `Bg::Idle`: a freeze closes it; `freeze_verdict` is the kernel
-they would call) and at the cutover); fencing and the degraded mode; the SSD-full threshold; V1 WALs; CLEAN blocks and sub-block writes (a write
-covers its block); more than one volume or incarnation; head slots, DynamoDB and `SlotLost`; the checkpoint timer (a checkpoint runs only as a step
+they would call) and at the cutover); fencing and the degraded mode; the full disk; V1 WALs; fills from the store and sub-block writes, zeroes and trims
+(each covers its block); the collector; a compaction's upload as a store call (it lands, or the compaction gives up); more than one volume or incarnation; head slots, DynamoDB and `SlotLost`; the checkpoint timer (a checkpoint runs only as a step
 of a flush cycle); stranded blocks (a copy back that fails); a lost WAL truncate; a failing read of the disk. A crash during recovery's own steps is modelled.
 
 **Mutants** (each red under the test named, clean green; counts print with `--nocapture`): D1 `mut_f17_today` (`an_acknowledged_flush_survives_a_crash`),
@@ -162,6 +170,16 @@ could fail and production went on; the next flush cycle found no flushing file, 
 lost the unlink and the new rename left the old, empty flushing file beside the new marker: recovery copied its zeros over an acknowledged write. Now
 `flushing_file::rotate_verdict` refuses to rotate (`SyncDirFirst`) while a directory change is unsynced; the model's `RotA`/`RotSync` steps call it, and the
 clean tests run with `unlink_sync_fails(true)`.
+
+**Finding F2** (fixed; `mut_recovery_leaves_the_rotated_file_unsynced` is the old behaviour, red in `a_power_loss_in_the_recovery_from_a_death`): after the
+daemon died in the middle of a flush, the recovery synced the active file and rewrote the WAL with a marker that says every kept record has durable data. The
+data of a block being flushed was in the rotated file, which nobody had synced. A power loss before that recovery ended lost it, and the next recovery
+copied its zeros over what an answered FLUSH had put in the store. `recover_plan` now has the rotated file synced before the rewrite.
+
+**Freed space** (`tests/freed.rs`), each mutant red under the test its row in `scripts/gates/mutants.tsv` names: `mut_compaction_zero_anywhere_drops`,
+`mut_compaction_drops_newest`, `mut_compaction_keeps_zero_entries`, `mut_compaction_empty_chunk_uploads`, `mut_compaction_swap_keeps_an_old_pack`,
+`mut_compaction_swap_drops_tail`, `mut_trim_skips_an_unknown_index`, `mut_trim_skips_a_local_block`, `mut_flush_leaves_an_emptied_block_out`, `mut_new4_today`.
+`mut_compaction_swap_ignores_the_head` cannot go red here: the model has one compactor, as an export has, so the list it read is always the head.
 
 ## Abstractions (each over-approximates production)
 

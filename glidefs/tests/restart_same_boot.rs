@@ -29,14 +29,16 @@ fn holds(cache: &WriteCache<Active>, block: usize, byte: u8) {
     assert_eq!(cache.read_local_only((block * BLOCK) as u64, BLOCK).unwrap(), vec![byte; BLOCK], "block {block}");
 }
 
-/// The child half of the kill test: a flushed write, an unflushed one, then `SIGKILL` with the cache open.
+/// The child half of the kill test: two flushed writes, an unflushed one and an unflushed trim, then `SIGKILL` with the cache open.
 #[tokio::test]
 async fn child_writes_and_is_killed() {
     let Ok(dir) = std::env::var(CHILD) else { return };
     let cache = open(Path::new(&dir)).await;
     cache.write(0, &[0xAA; BLOCK]).unwrap();
+    cache.write(2 * BLOCK as u64, &[0xCC; BLOCK]).unwrap();
     cache.flush().unwrap();
     cache.write(BLOCK as u64, &[0xBB; BLOCK]).unwrap();
+    cache.zero_range(2 * BLOCK as u64, BLOCK as u64).unwrap();
     // SAFETY: raising a signal in this process.
     unsafe { libc::raise(libc::SIGKILL) };
 }
@@ -53,14 +55,16 @@ async fn an_unflushed_write_survives_a_killed_process_and_the_next_flush_covers_
     assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL), "{status}");
 
     let cache = open(dir.path()).await;
-    assert_eq!(cache.dirty_block_count(), 2, "both writes are replayed");
+    assert_eq!(cache.dirty_block_count(), 3, "every write is replayed");
     holds(&cache, 1, 0xBB);
+    holds(&cache, 2, 0);
     cache.flush().unwrap();
     drop(cache);
     power_cycle(dir.path());
     let cache = open(dir.path()).await;
-    assert_eq!(cache.dirty_block_count(), 2, "the FLUSH after the restart made the write durable");
+    assert_eq!(cache.dirty_block_count(), 3, "the FLUSH after the restart made the write durable");
     holds(&cache, 1, 0xBB);
+    holds(&cache, 2, 0);
 }
 
 /// Another boot keeps today's rule: only what a durable marker covers.

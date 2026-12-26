@@ -169,7 +169,7 @@ async fn fork_counts_inherited_chunks_and_diverges_independently() {
 }
 
 #[tokio::test]
-async fn compaction_preserves_count_and_tombstones() {
+async fn compaction_preserves_count() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
     let (cache, cs, pic, vm, cc, _m) = create_test_cache(&dir, "sb-compact", Arc::clone(&s3)).await;

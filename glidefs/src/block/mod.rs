@@ -13,6 +13,8 @@ pub mod detach;
 pub mod fence;
 pub mod flush_scheduler;
 pub mod foyer_engine;
+#[cfg(test)]
+mod freed_tests;
 pub mod handler;
 pub mod lease;
 pub mod content_store;
@@ -47,10 +49,6 @@ pub mod write_trace;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)] // Netlink socket FFI
 pub mod nbd;
-
-// Opcode policy for ublk zero-copy no-payload ops. Lives outside the
-// Linux/ublk cfg so the WRITE_ZEROES-must-run contract is testable here.
-pub mod ublk_zc_policy;
 
 // The device-id map file writer and loader: shared by the ublk and nbd managers, so not behind the ublk feature. The file stays in
 // ublk/ beside its architecture notes and the gates' site registry.

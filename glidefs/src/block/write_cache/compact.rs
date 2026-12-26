@@ -1,9 +1,10 @@
 //! V4 inline compaction: merge delta packs into a single base pack.
 //!
 //! Runs inline after flush when a chunk's pack count exceeds the threshold.
-//! Reads all live blocks from existing packs (newest wins per chunk_offset),
+//! Reads all live blocks from existing packs (the newest entry of a chunk_offset, if it holds data),
 //! assembles a new GLPK v3 base pack, uploads it, and replaces the chunk's
-//! pack list in the manifest. Old packs are returned for deletion by the caller.
+//! pack list in the manifest. A chunk with no live block uploads nothing and leaves the manifest.
+//! Old packs are returned for deletion by the caller.
 //!
 //! Key property: no decompress/recompress cycle. Compressed block data is
 //! copied directly from source packs to the new base pack.
@@ -22,7 +23,7 @@ use crate::block::pack_ref::PackRef;
 use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::block::block_map::Blake3Hash;
-use glidefs_kernels::compaction_kernel::{self as kernel, Trigger};
+use glidefs_kernels::compaction_kernel::{self as kernel, Merged, Trigger};
 
 use super::CacheError;
 
@@ -75,7 +76,7 @@ fn range_requests(fetches: &[Fetch]) -> Vec<Vec<Fetch>> {
 pub const DEFAULT_COMPACTION_THRESHOLD: usize = 16;
 
 /// Default dead-block ratio threshold: compact when >50% of entries across
-/// a chunk's packs are superseded by newer entries.
+/// a chunk's packs are superseded by newer entries or are zero blocks.
 pub const DEFAULT_DEAD_RATIO_THRESHOLD: f32 = 0.5;
 
 /// Result of compacting a single chunk.
@@ -106,49 +107,47 @@ fn released(old: &[PackRef], kept: &[PackRef]) -> Vec<PackRef> {
     ids.refs(&kernel::released(&o, &k))
 }
 
-/// Count the dead (superseded) entries across all packs for a chunk: `(dead, total)`.
-///
-/// An entry is "dead" if a newer entry has the same chunk_offset
-/// (`compaction_kernel::dead_entries`). The caller compares it with the threshold
-/// (`compaction_kernel::dead_exceeds`).
+/// The entries of a chunk's packs in one row, oldest pack first, and the two columns the kernel decides over.
+struct Row {
+    entries: Vec<(PackRef, PackIndexEntry)>,
+    offsets: Vec<u32>,
+    comp_lengths: Vec<u32>,
+}
+
+/// Load every pack's index (from the cache, or from the store on a miss), in the order of `pack_ids`.
+async fn load_row(pack_ids: &[PackRef], pack_index_cache: &Arc<PackIndexCache>, content_store: &ContentStore, chunk_idx: u32) -> Result<Row, CacheError> {
+    let indexes: Vec<Result<_, CacheError>> = stream::iter(pack_ids.iter().copied())
+        .map(|pack| async move {
+            if let Some(entries) = pack_index_cache.get_entries(pack).await {
+                return Ok((pack, entries));
+            }
+            let fetched = content_store.get_pack_index(chunk_idx, pack).await?;
+            pack_index_cache.insert_entries(pack, &fetched);
+            Ok((pack, Arc::from(fetched)))
+        })
+        .buffered(16)
+        .collect()
+        .await;
+    let mut entries = Vec::new();
+    for index in indexes {
+        let (pack, index) = index?;
+        entries.extend(index.iter().map(|e| (pack, e.clone())));
+    }
+    let offsets = entries.iter().map(|(_, e)| e.chunk_offset).collect();
+    let comp_lengths = entries.iter().map(|(_, e)| e.comp_length).collect();
+    Ok(Row { entries, offsets, comp_lengths })
+}
+
+/// Count the dead entries across all packs for a chunk, `(dead, total)`: superseded by a newer entry of the offset, or a zero block
+/// (`compaction_kernel::dead_entries`). The caller compares it with the threshold (`compaction_kernel::dead_exceeds`).
 async fn dead_block_counts(
     pack_ids: &[PackRef],
     pack_index_cache: &Arc<PackIndexCache>,
     content_store: &ContentStore,
     chunk_idx: u32,
 ) -> Result<(usize, usize), CacheError> {
-    if pack_ids.len() < 2 {
-        return Ok((0, 0));
-    }
-
-    // Fetch all pack indices concurrently (cache hits resolve immediately,
-    // S3 misses run in parallel via buffer_unordered).
-    let results: Vec<Result<(usize, Arc<[PackIndexEntry]>), CacheError>> =
-        stream::iter(pack_ids.iter().copied().enumerate())
-            .map(|(pack_idx, pack_id)| async move {
-                let entries: Arc<[PackIndexEntry]> =
-                    match pack_index_cache.get_entries(pack_id).await {
-                        Some(entries) => entries,
-                        None => {
-                            let fetched =
-                                content_store.get_pack_index(chunk_idx, pack_id).await?;
-                            pack_index_cache.insert_entries(pack_id, &fetched);
-                            Arc::from(fetched)
-                        }
-                    };
-                Ok((pack_idx, entries))
-            })
-            .buffer_unordered(8)
-            .collect()
-            .await;
-
-    // Only the count of distinct offsets matters, so the order the indices arrived in does not.
-    let mut offsets: Vec<u32> = Vec::new();
-    for result in results {
-        let (_, entries) = result?;
-        offsets.extend(entries.iter().map(|e| e.chunk_offset));
-    }
-    Ok((kernel::dead_entries(&offsets), offsets.len()))
+    let row = load_row(pack_ids, pack_index_cache, content_store, chunk_idx).await?;
+    Ok((kernel::dead_entries(&row.offsets, &row.comp_lengths), row.offsets.len()))
 }
 
 /// Read one run of a pack's live blocks with one range request, and check each against its hash: once the collector deletes the source packs
@@ -186,13 +185,12 @@ async fn fetch_run(chunk_idx: u32, run: Vec<Fetch>, content_store: &ContentStore
 ///
 /// Algorithm:
 /// 1. Load all pack indices (from cache or S3)
-/// 2. Build merged block map: newest entry wins per chunk_offset
+/// 2. Merge (`compaction_kernel::plan`): the newest entry of a chunk_offset, if it holds data
 /// 3. S3 range-read the live blocks' compressed data from their source packs, neighbours in one request
-/// 4. Assemble new GLPK v3 base pack (no decompress/recompress)
-/// 5. Upload base pack
-/// 6. Update manifest: replace_packs(chunk_idx, [new_pack_id])
-/// 7. Update PackIndexCache with new base pack entries
-/// 8. Return old pack_ids for deletion by caller
+/// 4. Assemble new GLPK v3 base pack (no decompress/recompress) and upload it; nothing to upload when no block is live
+/// 5. Update manifest: the base pack, or nothing, in place of the packs read
+/// 6. Update PackIndexCache with new base pack entries
+/// 7. Return old pack_ids for deletion by caller
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_chunk(
     chunk_idx: u32,
@@ -210,163 +208,68 @@ pub async fn compact_chunk(
         "starting compaction"
     );
 
-    // 1. Load all pack indices in parallel (from cache, or fetch from S3 on miss)
-    let all_entries: Vec<(PackRef, std::sync::Arc<[PackIndexEntry]>)> = {
-        let results: Vec<Result<(PackRef, std::sync::Arc<[PackIndexEntry]>), CacheError>> =
-            stream::iter(pack_ids.iter().copied())
-                .map(|pid| async move {
-                    let entries: std::sync::Arc<[PackIndexEntry]> = match pack_index_cache.get_entries(pid).await {
-                        Some(e) => e,
-                        None => {
-                            let fetched = content_store
-                                .get_pack_index(chunk_idx, pid)
-                                .await?;
-                            pack_index_cache.insert_entries(pid, &fetched);
-                            std::sync::Arc::from(fetched)
-                        }
-                    };
-                    Ok((pid, entries))
+    let row = load_row(pack_ids, pack_index_cache, content_store, chunk_idx).await?;
+    let base = match kernel::plan(&row.offsets, &row.comp_lengths) {
+        Merged::Empty => None,
+        Merged::Pack(live) => {
+            let fetches: Vec<Fetch> = live
+                .iter()
+                .map(|&i| {
+                    let (pack, e) = &row.entries[i];
+                    Fetch { pack: *pack, hash: e.hash, chunk_offset: e.chunk_offset, offset: e.offset, len: e.comp_length }
                 })
-                .buffer_unordered(16)
+                .collect();
+
+            // Always from S3, never from the clean cache: S3 holds the compressed bytes the new pack takes as they are, the cache holds
+            // uncompressed blocks that would have to be compressed again.
+            let fetched: Vec<Result<Vec<(Blake3Hash, u32, Bytes)>, CacheError>> = stream::iter(range_requests(&fetches))
+                .map(|run| fetch_run(chunk_idx, run, content_store, pack_index_cache))
+                .buffer_unordered(8) // bounded concurrency for S3 reads
                 .collect()
                 .await;
-        let mut entries = Vec::with_capacity(results.len());
-        for r in results {
-            entries.push(r?);
+            let mut blocks_for_pack: Vec<(Blake3Hash, u32, Bytes)> = Vec::with_capacity(live.len());
+            for run in fetched {
+                blocks_for_pack.extend(run?);
+            }
+
+            // Sort by chunk_offset for deterministic content-addressed pack ID. NB: the
+            // pack is positional BY CONSTRUCTION — `pack::stream_pack_to_writer` /
+            // `assemble_pack` re-sort by chunk_offset and the index is binary-searched by
+            // chunk_offset, so a boot-set reorder cannot be done here; it must happen
+            // where chunk_offset is assigned (the FS writer, i.e. EROFS) or via an opt-in
+            // pack-writer change that decouples data order from index order. For
+            // writable/non-EROFS volumes, the runtime precise warm is the cold-read lever.
+            blocks_for_pack.sort_by_key(|&(_, co, _)| co);
+            let pack = name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
+            Some((pack, content_store.put_volume_pack(pack, &blocks_for_pack, blocks_per_chunk).await?))
         }
-        // Restore original oldest-to-newest ordering (buffer_unordered
-        // completes out of order). Needed for "newest wins" merge below.
-        let id_order: HashMap<PackRef, usize> = pack_ids
-            .iter()
-            .enumerate()
-            .map(|(i, &pid)| (pid, i))
-            .collect();
-        entries.sort_by_key(|(pid, _)| id_order[pid]);
-        entries
     };
 
-    // 2. Merge: newest entry wins per chunk_offset (`compaction_kernel::plan`).
-    // pack_ids are ordered oldest-to-newest, so a later entry is a newer one.
-    let mut flat: Vec<(PackRef, &PackIndexEntry)> = Vec::new();
-    for (pid, entries) in &all_entries {
-        flat.extend(entries.iter().map(|e| (*pid, e)));
-    }
-    let offsets: Vec<u32> = flat.iter().map(|(_, e)| e.chunk_offset).collect();
-    let comp_lengths: Vec<u32> = flat.iter().map(|(_, e)| e.comp_length).collect();
-    let merge_plan = kernel::plan(&offsets, &comp_lengths);
-
-    if merge_plan.live() == 0 {
-        // Edge case: all packs were empty. Remove them from the manifest
-        // without uploading an empty pack to S3.
-        let Some(swapped) = volume_manifest
-            .write()
-            .replace_packs_cas_listing(chunk_idx, pack_ids, vec![])
-        else {
-            warn!(
-                chunk_idx,
-                "compaction aborted: pack list changed during compaction (empty merge)"
-            );
-            return Err(CacheError::Io(std::io::Error::other(
-                "compaction aborted: concurrent manifest modification",
-            )));
-        };
-
-        return Ok(CompactionResult {
-            chunk_idx,
-            new_pack: None,
-            old_pack_ids: released(pack_ids, &swapped),
-            live_blocks: 0,
-            new_pack_size: 0,
-        });
-    }
-
-    // 3. Fetch compressed block data from source packs.
-    // Partition: zero tombstones (comp_length == 0) go directly into the output
-    // without an S3 fetch.
-    let zero_tombstones: Vec<(Blake3Hash, u32, Bytes)> = merge_plan
-        .tombstones
-        .iter()
-        .map(|&i| (flat[i].1.hash, flat[i].1.chunk_offset, Bytes::new()))
-        .collect();
-    let fetches: Vec<Fetch> = merge_plan
-        .fetches
-        .iter()
-        .map(|&i| {
-            let (pack, e) = flat[i];
-            Fetch { pack, hash: e.hash, chunk_offset: e.chunk_offset, offset: e.offset, len: e.comp_length }
-        })
-        .collect();
-
-    let live_block_count = merge_plan.live();
-
-    // Always from S3, never from the clean cache: S3 holds the compressed bytes the new pack takes as they are, the cache holds uncompressed
-    // blocks that would have to be compressed again.
-    let fetched: Vec<Result<Vec<(Blake3Hash, u32, Bytes)>, CacheError>> = stream::iter(range_requests(&fetches))
-        .map(|run| fetch_run(chunk_idx, run, content_store, pack_index_cache))
-        .buffer_unordered(8) // bounded concurrency for S3 reads
-        .collect()
-        .await;
-
-    // Collect results, propagating errors
-    let mut blocks_for_pack: Vec<(Blake3Hash, u32, Bytes)> =
-        Vec::with_capacity(live_block_count);
-    blocks_for_pack.extend(zero_tombstones);
-    for run in fetched {
-        blocks_for_pack.extend(run?);
-    }
-
-    // 4. Stream new GLPK v3 base pack to S3.
-    // Sort by chunk_offset for deterministic content-addressed pack ID. NB: the
-    // pack is positional BY CONSTRUCTION — `pack::stream_pack_to_writer` /
-    // `assemble_pack` re-sort by chunk_offset and the index is binary-searched by
-    // chunk_offset, so a boot-set reorder cannot be done here; it must happen
-    // where chunk_offset is assigned (the FS writer, i.e. EROFS) or via an opt-in
-    // pack-writer change that decouples data order from index order. For
-    // writable/non-EROFS volumes, the runtime precise warm is the cold-read lever.
-    blocks_for_pack.sort_by_key(|&(_, co, _)| co);
-    let base_pack = name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
-    let index_entries = content_store.put_volume_pack(base_pack, &blocks_for_pack, blocks_per_chunk).await?;
-
-    // Derive pack size from index entries (for logging/stats only).
-    let pack_size: u64 = index_entries
-        .iter()
-        .map(|e| u64::from(e.offset) + u64::from(e.comp_length))
-        .max()
-        .unwrap_or(0)
-        + crate::block::pack::pack_footer_len(index_entries.len()) as u64;
-
-    // 5. Update manifest: replace N packs with 1, preserving concurrent appends
+    // Update manifest: replace the packs read, preserving concurrent appends.
     // The result is named in memory only; the stored manifest names it once the caller syncs it, and names the old packs until then.
-    let Some(swapped) = volume_manifest
-        .write()
-        .replace_packs_cas_listing(chunk_idx, pack_ids, vec![base_pack])
-    else {
-        warn!(
-            chunk_idx,
-            "compaction aborted: pack list changed during compaction"
-        );
-        return Err(CacheError::Io(std::io::Error::other(
-            "compaction aborted: concurrent manifest modification",
-        )));
+    let new_packs = base.iter().map(|(pack, _)| *pack).collect();
+    let Some(swapped) = volume_manifest.write().replace_packs_cas_listing(chunk_idx, pack_ids, new_packs) else {
+        warn!(chunk_idx, "compaction aborted: pack list changed during compaction");
+        return Err(CacheError::Io(std::io::Error::other("compaction aborted: concurrent manifest modification")));
     };
 
-    // 6. Update PackIndexCache
-    pack_index_cache.insert_entries(base_pack, &index_entries);
+    let (mut live_blocks, mut new_pack_size) = (0, 0);
+    if let Some((pack, index_entries)) = &base {
+        pack_index_cache.insert_entries(*pack, index_entries);
+        live_blocks = index_entries.len();
+        // Derived from the index entries, for the log and the stats only.
+        new_pack_size = index_entries.iter().map(|e| u64::from(e.offset) + u64::from(e.comp_length)).max().unwrap_or(0)
+            + crate::block::pack::pack_footer_len(index_entries.len()) as u64;
+    }
 
-    info!(
-        chunk_idx,
-        live_blocks = live_block_count,
-        old_packs = pack_ids.len(),
-        new_pack_size = pack_size,
-        "compaction complete"
-    );
+    info!(chunk_idx, live_blocks, old_packs = pack_ids.len(), new_pack_size, "compaction complete");
 
     Ok(CompactionResult {
         chunk_idx,
-        new_pack: Some(base_pack),
+        new_pack: base.map(|(pack, _)| pack),
         old_pack_ids: released(pack_ids, &swapped),
-        live_blocks: live_block_count,
-        new_pack_size: pack_size,
+        live_blocks,
+        new_pack_size,
     })
 }
 
