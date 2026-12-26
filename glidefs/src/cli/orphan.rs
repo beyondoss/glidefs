@@ -22,12 +22,6 @@ pub(crate) fn head_of_key(key: &str) -> Option<(String, String)> {
     (i >= 2 && seg[i] == "h" && seg[i + 1].len() == 4 && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit())).then(|| (seg[1..i].join("/"), seg[i + 2].to_string()))
 }
 
-/// Never written: nothing was committed, cut or indexed under it.
-pub fn never_written(r: &Read) -> bool {
-    let h = r.head();
-    h.published == 0 && h.cut_hw == 0 && !h.indexed
-}
-
 fn describe(pool: &str, name: &str, r: &Read) -> String {
     let h = r.head();
     format!(
@@ -56,7 +50,7 @@ pub async fn run_orphan(config_path: PathBuf, list: bool, purge: Option<String>,
             for key in meta.list("exports").await.map_err(|e| anyhow::anyhow!("listing the heads: {e}"))? {
                 let Some((pool, name)) = head_of_key(&key) else { continue };
                 let Some(read) = store_of(&pool).heads()?.read(&name).await? else { continue };
-                if never_written(&read) {
+                if read.never_written() {
                     println!("{}", describe(&pool, &name, &read));
                     found += 1;
                 }
@@ -71,7 +65,7 @@ pub async fn run_orphan(config_path: PathBuf, list: bool, purge: Option<String>,
             if read.head().ver != ver {
                 bail!("the head of '{name}' is at ver {}, not {ver}: it moved since you read it; left alone", read.head().ver);
             }
-            if !never_written(&read) || read.head().life == HeadLife::Purging {
+            if !read.never_written() || read.head().life == HeadLife::Purging {
                 bail!("the head of '{name}' was written or is being purged: purge it through the API, not here; left alone");
             }
             if heads.delete_clean_at(&name, &read, read.head().inc, read.head().tok).await? {
