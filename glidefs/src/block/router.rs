@@ -643,6 +643,7 @@ pub struct HeldHead {
     pub life: crate::head::HeadLife,
     pub holder: u128,
     pub class: crate::head::HeadClass,
+    /// Something was committed, cut or indexed under the head (`head::Read::never_written` is its negation).
     pub written: bool,
     /// How many cache losses an operator accepted (`HeadRegister::rollback`): the volume's identity for a consumer that must not trust older state.
     pub rollbacks: u64,
@@ -4983,7 +4984,7 @@ impl ExportRouter {
             let Some(r) = heads.read(&name).await.map_err(map)? else { continue };
             let h = r.head();
             if (h.holder >> 64) as u64 == node {
-                out.push(HeldHead { name, inc: h.inc, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: h.cut_hw > 0 || h.indexed, rollbacks: h.rollbacks });
+                out.push(HeldHead { name, inc: h.inc, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: !r.never_written(), rollbacks: h.rollbacks });
             }
         }
         Ok(out)

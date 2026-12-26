@@ -4403,6 +4403,49 @@ mod tests {
         assert_eq!(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}"), None).await.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// `written` covers data that was published and never cut: a consumer deletes heads that read `false`. A clone publishes nothing of its own, and a
+    /// detach publishes what a guest wrote, so `false` after a detach means no guest wrote.
+    #[tokio::test]
+    async fn the_heads_route_says_written_for_published_data() {
+        async fn head(router: &Arc<ExportRouter>, pool: &str, name: &str) -> (bool, u64, bool) {
+            let got = body_json(request_raw(router, Method::GET, &format!("/api/heads?pool={pool}&node=1"), None).await).await;
+            let row = got["heads"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name} is not in {got}")).clone();
+            let read = router.content_store_for_test(pool).heads().unwrap().read(name).await.unwrap().unwrap();
+            (row["written"].as_bool().unwrap(), read.head().published, read.head().mark != 0)
+        }
+        async fn detach(router: &Arc<ExportRouter>, name: &str) {
+            let resp = request(router, Method::DELETE, &format!("/api/exports/{name}"), None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(body_json(resp).await.get("dropped_blocks").is_none_or(serde_json::Value::is_null));
+        }
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let source = request(&router, Method::PUT, "/api/exports/source?intent=create&pool=shared&holder=1:7&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
+        let pool = body_json(source).await["pool"].as_str().unwrap().to_string();
+        let guest = router.get_handler("source").await.unwrap();
+        guest.write(0, &[0x11; 4096], false).await.unwrap();
+        assert_eq!(head(&router, &pool, "source").await, (false, 0, true), "acknowledged, not published: only the mark says so");
+        router.drain_export("source").await.unwrap();
+        let (written, published, _) = head(&router, &pool, "source").await;
+        assert!(published > 0);
+        assert!(written, "published and never cut");
+
+        let cut = body_json(request(&router, Method::POST, "/api/exports/source/snapshot", None).await).await;
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{}"}}"#, cut["snapshot_id"].as_str().unwrap());
+        for kid in ["idle", "used"] {
+            let made = request(&router, Method::PUT, &format!("/api/exports/{kid}?intent=create&pool={pool}&holder=1:7&class=instance"), Some(&from)).await;
+            assert_eq!(made.status(), StatusCode::CREATED);
+            router.settle_boot_prefetch(kid).await;
+            assert_eq!(head(&router, &pool, kid).await, (false, 0, true), "{kid}: a clone publishes nothing of its own");
+        }
+        router.get_handler("used").await.unwrap().write(0, &[0x22; 4096], false).await.unwrap();
+        detach(&router, "idle").await;
+        detach(&router, "used").await;
+        assert_eq!(head(&router, &pool, "idle").await, (false, 0, false), "no guest wrote");
+        let (written, published, mark) = head(&router, &pool, "used").await;
+        assert!(written && published > 0 && !mark, "the detach published the guest's write");
+    }
+
     /// The wire shape of `GET /api/heads`, pinned by a literal the instd side parses too (beyond `compute/instd/tests/fixtures/glidefs_heads_response.json`,
     /// byte for byte the same): a change to a field is red here and there.
     #[test]
