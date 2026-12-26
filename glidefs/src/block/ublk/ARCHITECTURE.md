@@ -398,3 +398,7 @@ See `glidefs/src/handoff/ARCHITECTURE.md` for the full protocol.
 ## FUA on every transport
 
 The device advertises `UBLK_ATTR_FUA`, so a write descriptor can carry `UBLK_IO_F_FUA` in `op_flags`. Every transport decodes the descriptor with the one `glidefs_kernels::durability::decode_io` (USER_COPY, need-get-data and zero-copy): ublk-core hands `ZcTarget::dispatch` and `after_write` the descriptor's whole `op_flags`, and the target decodes the operation and the FUA bit. A FUA write is admitted by `durability::write_admit` with `sync_after`, and the zero-copy commit runs the handler's FLUSH before it completes. The zero-copy pre-write and commit both call `write_admit`, so a fenced or degraded export refuses a zero-copy write the way it refuses a USER_COPY one.
+
+## Discard and write-zeroes on every transport
+
+`device_params` advertises discard on a 128 KiB grid (GlideFS's block), one range per request, at most 128 MiB each; a write-zeroes is at most 16 MiB. Both carry no payload, so neither takes a buffer. The copy transport calls `BlockHandler::trim` and `write_zeroes` from its queue; the zero-copy target sends both through `dispatch_cold`, FUA bit included, because emptying a block is a change to the cache file and the WAL that the kernel cannot make for us. A device handed over to a new daemon keeps the limits it was created with until it is created again.
