@@ -118,10 +118,11 @@ enum Shape {
     TrimFault,
     TrimRace,
     TrimCold,
+    TrimHandoff,
 }
 
 /// The shapes about deleted blocks, which a story whose guest deletes plays more often than the rest.
-const TRIM_SHAPES: [Shape; 9] = [
+const TRIM_SHAPES: [Shape; 10] = [
     Shape::TrimRewrite,
     Shape::TrimWhole,
     Shape::TrimCompact,
@@ -131,9 +132,10 @@ const TRIM_SHAPES: [Shape; 9] = [
     Shape::TrimFault,
     Shape::TrimRace,
     Shape::TrimCold,
+    Shape::TrimHandoff,
 ];
 
-const SHAPES: [Shape; 33] = [
+const SHAPES: [Shape; 34] = [
     Shape::ForkAndCollect,
     Shape::DeleteWhileForking,
     Shape::Recreate,
@@ -167,6 +169,7 @@ const SHAPES: [Shape; 33] = [
     Shape::TrimFault,
     Shape::TrimRace,
     Shape::TrimCold,
+    Shape::TrimHandoff,
 ];
 
 /// What one story switches on.
@@ -1213,8 +1216,8 @@ impl Gen {
                     self.call(vol, Control::Drain);
                     self.after(vol);
                 }
-                // All of them, or all but some.
-                let keep = if self.chance(40) { 0 } else { 1 + self.below(n as usize / 2) };
+                // All of them, or all but some. A compaction with live blocks left reads and writes the store, and can be raced.
+                let keep = if self.chance(20) { 0 } else { 1 + self.below(n as usize / 2) };
                 self.trim(vol, block(keep), (n - keep) * BLOCK_PAGES);
                 if self.chance(30) {
                     self.call(vol, Control::Drain);
@@ -1226,8 +1229,9 @@ impl Gen {
                 for b in 0..u32::from(threshold) + 1 {
                     trigger = self.put(vol, elsewhere + (b % 3) * BLOCK_PAGES + b / 3, 1);
                 }
+                // Writes, zeros and deletes while it runs, and drains to upload them beside it: the flush's own requests come first, then its.
                 for _ in 0..1 + self.below(4) {
-                    let when = When::Asked { step: trigger, by: node, nth: 1 + self.below(24) };
+                    let when = When::Asked { step: trigger, by: node, nth: 1 + self.below(12) };
                     let b = self.below(n as usize + 1);
                     let io = match self.below(5) {
                         0 => Io::Zero { page: block(b), pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] },
@@ -1236,8 +1240,8 @@ impl Gen {
                     };
                     self.upon(when, 0, Act::Guest(vol, io));
                     // And up it goes, maybe before the compaction has swapped.
-                    if self.chance(50) {
-                        let gap = self.below(20);
+                    if self.chance(75) {
+                        let gap = self.below(3);
                         self.upon(self.last(), gap, Act::Control(vol, Control::Drain));
                     }
                 }
@@ -1437,6 +1441,25 @@ impl Gen {
                 self.read_around(vol, at, n * BLOCK_PAGES);
                 self.call(vol, Control::Drain);
                 self.after(vol);
+                self.read_around(vol, at, n * BLOCK_PAGES);
+            }
+            // Published blocks are deleted one after another while a new daemon takes over: some of the deletes arrive as the old one hands over.
+            Shape::TrimHandoff => {
+                let n = 4 + self.below(5);
+                let at = self.region(n);
+                for b in 0..n {
+                    self.put(vol, at + b * BLOCK_PAGES, BLOCK_PAGES);
+                }
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                let fault = self.fault(Kind::Handoff, node);
+                let takeover = self.emit(Act::Chaos(fault));
+                for b in 0..n {
+                    let when = if b == 0 { When::Began(takeover) } else { self.last() };
+                    let gap = self.below(30);
+                    self.upon(when, gap, Act::Guest(vol, Io::Zero { page: at + b * BLOCK_PAGES, pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] }));
+                }
+                self.now += 3500;
                 self.read_around(vol, at, n * BLOCK_PAGES);
             }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter
