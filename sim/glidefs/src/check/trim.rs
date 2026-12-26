@@ -17,7 +17,7 @@
 //! been taken over with what was not uploaded accepted as lost.
 use super::content::Time;
 use super::{Rule, Violation};
-use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, What, holds};
+use crate::history::{Answer, Boot, Chunks, DiskLeft, Event, Page, Request, What, holds};
 use crate::plan::{BLOCK_PAGES, Fault, Io, StepId, Vol, zero_bytes, zeroed};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +38,7 @@ struct Op {
 
 struct Audit {
     stored: Option<u64>,
-    chunks: Vec<(u32, Vec<Vec<(u32, bool)>>)>,
+    chunks: Chunks,
     compacted: bool,
     /// The blocks the reads found something in.
     full: BTreeSet<u32>,

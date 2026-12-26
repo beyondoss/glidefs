@@ -1446,21 +1446,35 @@ impl Gen {
             // Published blocks are deleted one after another while a new daemon takes over: some of the deletes arrive as the old one hands over.
             Shape::TrimHandoff => {
                 // Many, spread over the second a handoff takes: the moment it is for is a few milliseconds of it.
-                let n = 8 + self.below(25);
+                // (No more blocks than one read of them may hold.)
+                let n = 8 + self.below(15);
                 let at = self.region(n);
                 for b in 0..n {
                     self.put(vol, at + b * BLOCK_PAGES, 1);
                 }
                 self.call(vol, Control::Drain);
                 self.after(vol);
+                // Half over a slow store: a delete then waits long on its packs' indexes, and so is still under way as the old daemon stops.
+                let slow = self.chance(50).then(|| 20 + self.below(300));
+                if let Some(ms) = slow {
+                    self.emit(Act::Chaos(Fault::Link { node, store: Store::Both, what: LinkFault::Slow { ms }, for_ms: 6000 }));
+                    self.now += 1;
+                }
                 let fault = self.fault(Kind::Handoff, node);
                 let takeover = self.emit(Act::Chaos(fault));
+                let mut sent = 0;
                 for b in 0..n {
-                    let when = if b == 0 { When::Began(takeover) } else { self.last() };
-                    let gap = self.below(70);
+                    // Over a slow store each is sent at its own moment, so that several are under way at once.
+                    let (when, gap) = match slow {
+                        Some(ms) => {
+                            sent += self.below(ms as usize / 4 + 40);
+                            (When::Began(takeover), sent)
+                        }
+                        None => (if b == 0 { When::Began(takeover) } else { self.last() }, self.below(70)),
+                    };
                     self.upon(when, gap, Act::Guest(vol, Io::Zero { page: at + b * BLOCK_PAGES, pages: BLOCK_PAGES, trim: true, fua: false, cut: [0, 0] }));
                 }
-                self.now += 3500;
+                self.now += if slow.is_some() { 9000 } else { 3500 };
                 self.read_around(vol, at, n * BLOCK_PAGES);
             }
             // A snapshot publishes what is dirty and its checkpoint empties the log. The power goes before anything syncs the shorter

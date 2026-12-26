@@ -33,6 +33,9 @@ pub struct Event {
     pub what: What,
 }
 
+/// A manifest's chunks: each one's index, and of each of its packs the entries (block of the chunk, whether it holds data).
+pub type Chunks = Vec<(u32, Vec<Vec<(u32, bool)>>)>;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum What {
     /// Guest I/O was sent to the node the volume is attached to.
@@ -101,7 +104,7 @@ pub enum What {
     /// The look at a drained, quiet volume: what `GET` answered as `stored_bytes`, and the packs its stored head names, chunk by chunk, oldest
     /// first, each as `(block of the chunk, holds data)`. `compacted`: a background flush was provoked after the last write, so every chunk has
     /// been looked at by a compaction. Reads of everything written follow, up to [`What::AuditEnd`].
-    Audit { vol: Vol, on: Boot, stored: Option<u64>, chunks: Vec<(u32, Vec<Vec<(u32, bool)>>)>, compacted: bool },
+    Audit { vol: Vol, on: Boot, stored: Option<u64>, chunks: Chunks, compacted: bool },
     AuditEnd { vol: Vol },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
