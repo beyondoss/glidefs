@@ -374,6 +374,11 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
         // SAFETY: the caller's command and its attributes.
         return unsafe { node::bpf(a, b as *const u64) };
     }
+    if n == libc::SYS_utimensat {
+        // The `filetime` crate's way, a descriptor and no path among them. A file's times read as one constant, so what it sets is never seen.
+        // SAFETY: the caller's arguments, unchanged.
+        return c_long::from(unsafe { crate::paths::utimensat(a as c_int, b as *const c_char, c as *const timespec, d as c_int) });
+    }
     // The file calls std and rustix make this way, all [`hooks_fs::by_number`]'s.
     let files = [libc::SYS_fcntl, libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
     if let Some(r) = pids::by_number(n, [a, b, c, d]) {

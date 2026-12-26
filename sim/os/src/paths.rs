@@ -402,7 +402,7 @@ unsafe extern "C" fn lchown(path: *const c_char, uid: uid_t, gid: gid_t) -> c_in
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const libc::timespec, flags: c_int) -> c_int {
+pub(crate) unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const libc::timespec, flags: c_int) -> c_int {
     let seen = seen_or!(dirfd, path, How::change(flags & libc::AT_SYMLINK_NOFOLLOW == 0), -1);
     errno_result(sys(libc::SYS_utimensat, [i64::from(dirfd), seen.ptr() as i64, times as i64, i64::from(flags), 0, 0])) as c_int
 }

@@ -35,6 +35,7 @@ const STORIES: &[(&str, Story)] = &[
     ("locks", locks),
     ("a_lock_of_no_disk_waits", a_lock_of_no_disk_waits),
     ("a_stream_closes_its_descriptor", a_stream_closes_its_descriptor),
+    ("times_set_by_number", times_set_by_number),
     ("kill_between_writes", kill_between_writes),
     ("random_operations", random_operations),
     ("production_wal", production_wal),
@@ -457,7 +458,7 @@ fn names_and_links() -> String {
     t.as_file().sync_all().expect("syncs");
     t.persist(at("one")).expect("persists");
     let mut t = tempfile::NamedTempFile::new_in(dir.path()).expect("a temporary");
-    t.write_vectored(&[IoSlice::new(b"tw"), IoSlice::new(b"o")]).expect("writes");
+    assert_eq!(t.write_vectored(&[IoSlice::new(b"tw"), IoSlice::new(b"o")]).expect("writes"), 3);
     t.as_file().sync_all().expect("syncs");
     t.persist_noclobber(at("two")).expect("persists");
     std::fs::hard_link(at("two"), at("three")).expect("links");
@@ -574,6 +575,47 @@ fn a_stream_closes_its_descriptor() -> String {
     // SAFETY: eight live bytes.
     let n = unsafe { libc::write(event, 1u64.to_ne_bytes().as_ptr().cast(), 8) };
     assert_eq!(n, 8, "{}", std::io::Error::last_os_error());
+    String::new()
+}
+
+/// `utimensat(2)` as the `filetime` crate makes it: by number, on a descriptor with no path, whatever the descriptor is.
+fn times_set_by_number() -> String {
+    fn touch(fd: libc::c_int, path: *const libc::c_char) -> std::io::Result<()> {
+        let times = [libc::timespec { tv_sec: 5, tv_nsec: 0 }; 2];
+        // SAFETY: null or a C string, and two live times.
+        let r = unsafe { libc::syscall(libc::SYS_utimensat, fd, path, times.as_ptr(), 0 as libc::c_int) };
+        if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+    let (dir, disk) = disk();
+    let path = dir.path().join("f");
+    let f = create(&path);
+    f.write_all_at(b"kept", 0).expect("writes");
+    f.sync_all().expect("syncs");
+    sync_dir(dir.path());
+    let before = f.metadata().expect("a status").modified().expect("a time");
+    touch(f.as_raw_fd(), std::ptr::null()).expect("by descriptor");
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("no nul");
+    touch(libc::AT_FDCWD, name.as_ptr()).expect("by path");
+    assert_eq!(f.metadata().expect("a status").modified().expect("a time"), before, "a run never sees a real time");
+    // A simulated socket still carries its bytes, whatever the kernel answers for the descriptor behind it.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    let got = runtime.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let addr = listener.local_addr().expect("an address");
+        let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (mut near, (mut far, _)) = (near.expect("connects"), far.expect("accepts"));
+        let _ = touch(near.as_raw_fd(), std::ptr::null());
+        near.write_all(b"hi").await.expect("sends");
+        let mut got = [0; 2];
+        far.read_exact(&mut got).await.expect("receives");
+        got
+    });
+    assert_eq!(&got, b"hi");
+    assert_eq!(touch(-1, std::ptr::null()).expect_err("no such descriptor").raw_os_error(), Some(libc::EBADF));
+    drop(f);
+    disk.power_loss();
+    assert_eq!(std::fs::read(&path).expect("reads"), b"kept");
     String::new()
 }
 
