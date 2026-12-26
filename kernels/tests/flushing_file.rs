@@ -19,3 +19,16 @@ fn only_a_failed_sync_makes_a_kept_file_permanent() {
         assert_eq!(rotation_stuck(true, v), v != Unlink::Unlink, "{v:?}");
     }
 }
+
+/// Red under `mut_recovery_leaves_the_rotated_file_unsynced`.
+#[test]
+fn a_rewrite_over_a_rotated_file_syncs_it_first() {
+    use glidefs_kernels::durability::{Recover, RecoverFacts, Trust, recover_plan};
+    for (flushing_exists, passive, trust) in [(true, false, Trust::PageCache), (true, false, Trust::DurableOnly), (false, false, Trust::PageCache), (true, true, Trust::PageCache), (true, false, Trust::PageCacheSyncFailed)] {
+        let Recover::Go(plan) = recover_plan(RecoverFacts { flushing_exists, passive, wal_corrupt: false, wal_torn: false, trust, persisted_max_seq: 0, wal_max_seq: 1 }) else {
+            panic!("a whole WAL is opened")
+        };
+        assert_eq!(plan.sync_rotated_before_rewrite(), plan.rewrite_wal() && flushing_exists);
+        assert_eq!(plan.rewrite_wal(), !passive && trust != Trust::PageCacheSyncFailed);
+    }
+}
