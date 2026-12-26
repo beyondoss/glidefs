@@ -59,6 +59,41 @@ pub enum Admit {
     Write { sync_after: bool },
 }
 
+/// What an operation brings to the blocks of its range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brings {
+    /// The guest's bytes: every block holds them.
+    Data,
+    /// Zeros: a hole, except in a block covered only in part, whose other bytes are brought from the store.
+    Zeros,
+    /// Nothing that takes room: a trim makes holes and leaves a block covered only in part alone, and a landed zero-copy write is in blocks
+    /// that are there.
+    Nothing,
+}
+
+/// Whether a block of the range takes room on the SSD that it does not take already. `whole`: the range covers every byte of it.
+pub open spec fn needs_room_spec(brings: Brings, whole: bool, present: bool) -> bool {
+    !present && match brings {
+        Brings::Data => true,
+        Brings::Zeros => !whole,
+        Brings::Nothing => false,
+    }
+}
+
+pub fn needs_room(brings: Brings, whole: bool, present: bool) -> (r: bool)
+    ensures
+        r == needs_room_spec(brings, whole, present),
+{
+    if cfg!(feature = "mut_part_zeroed_block_needs_no_room") && matches!(brings, Brings::Zeros) {
+        return false;
+    }
+    !present && match brings {
+        Brings::Data => true,
+        Brings::Zeros => !whole,
+        Brings::Nothing => false,
+    }
+}
+
 /// The facts a write's admission reads, taken at the call.
 #[derive(Debug, Clone, Copy)]
 pub struct WriteFacts {
@@ -70,7 +105,7 @@ pub struct WriteFacts {
     /// A mutating handler panicked: every operation answers EIO.
     pub degraded: bool,
     pub ssd_over_threshold: bool,
-    /// The write touches a block not yet on the SSD.
+    /// Some block of the range takes new room on the SSD ([`needs_room`]).
     pub has_new_blocks: bool,
     pub fua: bool,
 }

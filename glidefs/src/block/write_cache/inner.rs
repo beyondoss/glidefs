@@ -856,6 +856,9 @@ pub(crate) struct CacheInner {
     /// Test-only: the next `write_data` lands this many bytes and fails; punching a failed write fails.
     #[cfg(test)]
     pub(super) write_fault: parking_lot::Mutex<Option<usize>>,
+    /// Test seam: runs once, right after the next write or zeroing has landed.
+    #[cfg(test)]
+    pub(super) beside_landing: parking_lot::Mutex<Option<Box<dyn FnOnce(&CacheInner) + Send>>>,
     #[cfg(test)]
     pub(super) punch_fault: AtomicBool,
     /// Latched when a failed write's slot could not be emptied (`discard_failed_write`): writes are refused until a restart.
@@ -1513,6 +1516,43 @@ impl CacheInner {
                 }
                 self.page_crcs.insert(block_key, crcs);
             }
+        }
+    }
+
+    /// Put a write's bytes in the active file, their baselines first: a zero-copy write beside this one lands and then clears the baselines
+    /// (`commit_after_zc_write_with`), so whichever lands last, no baseline is left of bytes that are gone.
+    pub(super) fn land_data(&self, df: &SyncFile, data: &[u8], offset: u64) -> std::io::Result<()> {
+        #[cfg(not(feature = "mut_baseline_after_the_bytes"))]
+        self.capture_page_crcs(offset, data);
+        self.write_data(df, data, offset)?;
+        #[cfg(test)]
+        self.landed_beside();
+        #[cfg(feature = "mut_baseline_after_the_bytes")]
+        self.capture_page_crcs(offset, data);
+        Ok(())
+    }
+
+    /// Punch a range out of the active file, in the order of [`Self::land_data`]. A punch that fails may have emptied part of the range.
+    pub(super) fn land_zeros(&self, df: &SyncFile, offset: u64, len: u64) -> std::io::Result<()> {
+        #[cfg(not(feature = "mut_baseline_after_the_bytes"))]
+        self.capture_zero_page_crcs(offset, len);
+        #[cfg(not(feature = "mut_zeroes_take_room"))]
+        df.punch(offset, len).inspect_err(|_| self.invalidate_page_crcs(offset, len))?;
+        #[cfg(feature = "mut_zeroes_take_room")]
+        df.write_all_at(&vec![0u8; len as usize], offset)?;
+        #[cfg(test)]
+        self.landed_beside();
+        #[cfg(feature = "mut_baseline_after_the_bytes")]
+        self.capture_zero_page_crcs(offset, len);
+        Ok(())
+    }
+
+    /// Test seam: what another writer does once these bytes are in the file.
+    #[cfg(test)]
+    fn landed_beside(&self) {
+        let beside = self.beside_landing.lock().take();
+        if let Some(beside) = beside {
+            beside(self);
         }
     }
 

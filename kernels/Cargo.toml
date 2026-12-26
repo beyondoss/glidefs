@@ -1091,6 +1091,8 @@ mut_compaction_empty_chunk_uploads = []
 mut_compaction_swap_keeps_an_old_pack = []
 # A swap applies to a list that no longer starts with the packs read: Verus red on `compaction_kernel::swap_packs`; `a_swap_of_a_diverged_or_missing_list_aborts`.
 mut_compaction_swap_ignores_the_head = []
+# durability: zeroing part of a block the SSD does not hold needs no room: Verus red on `durability::needs_room`; `kernels/tests/trim_kernel.rs` `what_takes_room_on_the_disk`.
+mut_part_zeroed_block_needs_no_room = []
 # A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.
 mut_compaction_swap_drops_tail = []
 # A swap applies only to the exact list read (the liveness partner: a flush's append aborts it): Verus red on `compaction_kernel::swap_packs`; `a_swap_survives_an_append`.

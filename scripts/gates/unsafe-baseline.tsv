@@ -16,7 +16,6 @@ glidefs/src/block/ublk/buffer_pool.rs	6
 glidefs/src/block/ublk/numa.rs	1
 glidefs/src/block/ublk/worker_pool.rs	3
 glidefs/src/block/write_cache/inner.rs	1
-glidefs/src/block/write_cache/write.rs	1
 glidefs/src/config.rs	3
 glidefs/src/handoff/fdpass.rs	4
 glidefs/src/handoff/predecessor.rs	3

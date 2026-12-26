@@ -24,6 +24,7 @@ use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
 use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
+use glidefs_kernels::durability::Brings;
 use glidefs_kernels::{backfill_kernel, chunk_delta};
 use parking_lot::Mutex;
 use std::collections::HashSet;
@@ -570,20 +571,19 @@ impl BlockHandler {
     /// path calls it (async, NBD, trim, write-zeroes, and the zero-copy pre-write and commit), so no path admits a write the others refuse.
     /// `Ok(None)` is an empty write (acknowledged, nothing to do); `Ok(Some(sync_after))` is whether a FLUSH must complete before the ack.
     /// `fenced` is the latch the fence kernel sets (`WriteCache::is_fenced`); the token comparison is not repeated here.
-    fn admit_write(&self, offset: u64, length: u64, fua: bool, allocates: bool) -> CommandResult<Option<bool>> {
+    fn admit_write(&self, offset: u64, length: u64, fua: bool, brings: Brings) -> CommandResult<Option<bool>> {
         use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
         let in_bounds = offset.checked_add(length).is_some_and(|end| end <= self.device_size());
         let over = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed)) > WRITE_REJECT_THRESHOLD;
-        #[allow(clippy::cast_possible_truncation)]
-        let has_new_blocks = over && allocates && in_bounds && length > 0 && self.cache.has_new_blocks(offset, length as usize);
+        // Asked of the blocks only when it matters: an operation that takes no new room on the SSD is never refused for lack of it.
+        let has_new_blocks = over && in_bounds && length > 0 && self.cache.needs_room(offset, length, brings);
         let facts = WriteFacts {
             readonly: self.is_readonly(),
             in_bounds,
             empty: length == 0,
             fenced: self.cache.is_fenced(),
             degraded: self.degraded.load(Ordering::Acquire),
-            // Only an operation that can allocate a block on the SSD is refused for lack of room: a trim or a write-zeroes needs none.
-            ssd_over_threshold: over && allocates,
+            ssd_over_threshold: over,
             has_new_blocks,
             fua,
         };
@@ -874,6 +874,10 @@ impl BlockHandler {
     /// it still waits on a later one; the cache then refuses the zero (`BlockEvicted`) and the range is filled again, within the write's
     /// one deadline.
     async fn zero_filled(&self, offset: u64, length: u64, started: Instant) -> CommandResult<()> {
+        // The lock of every write of these blocks: a write beside this lands whole before it or whole after it.
+        let block_size = self.cache.block_size() as u64;
+        #[cfg(not(feature = "mut_zeroes_take_no_block_lock"))]
+        let _write_guards = self.lock_write_range(offset / block_size, (offset + length - 1) / block_size).await;
         let mut evicted = 0u32;
         loop {
             let mut claims = self.cache.claim_set();
@@ -1361,6 +1365,16 @@ impl BlockHandler {
         start_block: u64,
         end_block: u64,
     ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+        // Bypassed under `backfill_sync`: those tests deliberately pause a writer
+        // *inside* the RMW via gates to exercise the fine-grained cache/promote
+        // interleaving. The coarse lock (held across the whole RMW) would block a
+        // second writer at entry — before it can reach its gate — deadlocking the
+        // harness. The lock itself is covered by `write_guard`
+        // (`thm_x_two_writers_inside_a_block_are_one`) + the fio_verify suite, so bypassing it for those inner-machinery tests is safe.
+        #[cfg(feature = "test-utils")]
+        if self.backfill_sync.is_some() {
+            return Vec::new();
+        }
         // The proven order (`write_guard::next_shard`): the range's shards, lowest first, each once, with no allocation or sort. Every writer
         // takes shards in ascending order, so no wait cycle exists (`thm_x_no_wait_cycle`).
         let blocks = end_block - start_block + 1;
@@ -1394,7 +1408,7 @@ impl BlockHandler {
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua, true)? else {
+        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua, Brings::Data)? else {
             return Ok(false);
         };
 
@@ -1404,25 +1418,10 @@ impl BlockHandler {
         // two backfill→merge→write sequences race and clobber each other's pages
         // (`write_guard::thm_x_two_writers_inside_a_block_are_one`). Different
         // blocks hash to different shards and stay parallel. Held to end of write.
-        //
-        // Bypassed under `backfill_sync`: those tests deliberately pause a writer
-        // *inside* the RMW via gates to exercise the fine-grained cache/promote
-        // interleaving. The coarse lock (held across the whole RMW) would block a
-        // second writer at entry — before it can reach its gate — deadlocking the
-        // harness. The lock itself is covered by `write_guard`
-        // (`thm_x_two_writers_inside_a_block_are_one`) + the fio_verify suite, so bypassing it for those inner-machinery tests is safe.
         let block_size = self.cache.block_size() as u64;
         let start_block = offset / block_size;
         let end_block = (offset + data.len() as u64 - 1) / block_size;
-        #[cfg(feature = "test-utils")]
-        let serialize = self.backfill_sync.is_none();
-        #[cfg(not(feature = "test-utils"))]
-        let serialize = true;
-        let _write_guards = if serialize {
-            self.lock_write_range(start_block, end_block).await
-        } else {
-            Vec::new()
-        };
+        let _write_guards = self.lock_write_range(start_block, end_block).await;
 
         // Backfill NOT_PRESENT blocks that receive sub-block writes.
         //
@@ -1486,7 +1485,7 @@ impl BlockHandler {
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
+        let Some(sync_after) = self.admit_write(offset, length, fua, Brings::Zeros)? else {
             return Ok(());
         };
 
@@ -1637,7 +1636,7 @@ impl BlockHandler {
         if !self.gate.admits() {
             return None;
         }
-        match self.admit_write(offset, length, fua, true) {
+        match self.admit_write(offset, length, fua, Brings::Data) {
             Ok(Some(_)) => {}
             Ok(None) => return Some(Ok(self.cache.claim_set())),
             Err(e) => return Some(Err(e)),
@@ -1724,7 +1723,7 @@ impl BlockHandler {
     pub async fn pre_write(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<ClaimSet> {
         let _panics = self.entered("pre-write");
         let mut claims = self.cache.claim_set();
-        if self.admit_write(offset, length, fua, true)?.is_none() {
+        if self.admit_write(offset, length, fua, Brings::Data)?.is_none() {
             return Ok(claims);
         }
 
@@ -1973,7 +1972,7 @@ impl BlockHandler {
         let _panics = self.entered("commit");
         // The admission again, now that the kernel's write has landed: the export may have been fenced or degraded since `pre_write`.
         // The blocks are present by now, so the SSD-space refusal cannot apply.
-        let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
+        let Some(sync_after) = self.admit_write(offset, length, fua, Brings::Nothing)? else {
             return Ok(false);
         };
         let start = Instant::now();
@@ -2824,6 +2823,24 @@ pub(crate) mod tests {
         assert_eq!(guards.len(), 2);
         drop(guards);
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
+    }
+
+    /// Red under `mut_zeroes_take_no_block_lock`: a trim or a zeroing of a block waits for the write that is inside it.
+    #[tokio::test]
+    async fn a_zeroing_waits_for_the_write_inside_its_block() {
+        let (handler, _temp) = test_handler().await;
+        let handler = Arc::new(handler);
+        let block = handler.cache.block_size() as u32;
+        handler.write(0, &vec![0xAA; block as usize], false).await.unwrap();
+        for trim in [true, false] {
+            let inside = handler.lock_write_range(0, 0).await;
+            let h = Arc::clone(&handler);
+            let zeroing = tokio::spawn(async move { if trim { h.trim(0, block, false).await } else { h.write_zeroes(512, 512, false).await } });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!zeroing.is_finished(), "trim={trim}: it went in beside the write");
+            drop(inside);
+            tokio::time::timeout(std::time::Duration::from_secs(5), zeroing).await.expect("it never got the block").unwrap().unwrap();
+        }
     }
 
     /// Red under `mut_x8_block_order`: a writer takes its shards lowest first, so one waiting on its lowest shard holds none of the higher ones (a

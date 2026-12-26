@@ -3,6 +3,7 @@ use tracing::{debug, instrument};
 
 use crate::block::state::Active;
 use crate::block::wal::serialize_entry;
+use glidefs_kernels::durability::{Brings, needs_room};
 
 use super::{CacheError, WriteCache};
 
@@ -164,11 +165,7 @@ impl WriteCache<Active> {
                     // Stolen: a guest write committed newer data for this block.
                     return Ok(false);
                 }
-                let landed = super::order::Promoted::claimed(claim).land(|| {
-                    self.inner.write_data(df, data, offset)?;
-                    self.inner.capture_page_crcs(offset, data);
-                    Ok(())
-                })?;
+                let landed = super::order::Promoted::claimed(claim).land(|| Ok(self.inner.land_data(df, data, offset)?))?;
                 let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
                 Ok(true)
             })?;
@@ -303,11 +300,7 @@ impl WriteCache<Active> {
         }
 
         let outcome = (|| -> Result<(), CacheError> {
-            let landed = promoted.land(|| {
-                self.inner.write_data(&df, data, offset)?;
-                self.inner.capture_page_crcs(offset, data);
-                Ok(())
-            })?;
+            let landed = promoted.land(|| Ok(self.inner.land_data(&df, data, offset)?))?;
             let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
             Ok(())
         })();
@@ -327,13 +320,7 @@ impl WriteCache<Active> {
         Ok(())
     }
 
-    /// Write zeros to a range efficiently.
-    ///
-    /// On Linux, uses `fallocate(FALLOC_FL_ZERO_RANGE)` to zero the range
-    /// without actually writing data - the kernel marks the range as zeros.
-    /// This is much faster for large ranges.
-    ///
-    /// On other platforms, falls back to writing a static zero buffer.
+    /// Make a range read zeros by punching it out of the data file: nothing is written, and the disk gets its room back.
     ///
     /// A range that covers a block only in part keeps the block's other bytes, so it lands only on a block that holds them: an evicted
     /// one returns `CacheError::BlockEvicted` and the caller fills it again (as [`write_with_eviction_check`](Self::write_with_eviction_check)
@@ -369,55 +356,12 @@ impl WriteCache<Active> {
             }
         }
 
-        // Zero the file range (after claiming blocks), then mark dirty; a failure gives the CLEANs back.
+        // Empty the file range (after claiming blocks), then mark dirty; a failure gives the CLEANs back.
         let outcome = (|| -> Result<(), CacheError> {
-        let landed = promoted.land(|| -> Result<(), CacheError> {
-        #[cfg(target_os = "linux")]
-        {
-            let fd = df.write_fd(offset, len as u64);
-
-            // FALLOC_FL_ZERO_RANGE = 0x10
-            // This zeros the range without deallocating - keeps the file contiguous
-            const FALLOC_FL_ZERO_RANGE: libc::c_int = 0x10;
-
-            let ret = unsafe {
-                libc::fallocate(
-                    fd,
-                    FALLOC_FL_ZERO_RANGE,
-                    offset as libc::off_t,
-                    len as libc::off_t,
-                )
-            };
-
-            if ret != 0 {
-                let err = std::io::Error::last_os_error();
-                // If fallocate isn't supported, fall back to writing zeros
-                if err.raw_os_error() == Some(libc::EOPNOTSUPP)
-                    || err.raw_os_error() == Some(libc::ENOTSUP)
-                {
-                    self.zero_range_fallback_with(&df, offset, len)?;
-                } else {
-                    return Err(CacheError::Io(err));
-                }
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.zero_range_fallback_with(&df, offset, len)?;
-        }
-
-        self.inner.capture_zero_page_crcs(offset, len);
-        Ok(())
-        })?;
-
-        let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
-        Ok(())
+            let landed = promoted.land(|| Ok(self.inner.land_zeros(&df, offset, len)?))?;
+            let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
+            Ok(())
         })();
-        if outcome.is_err() {
-            // Part of the range may be zeros now.
-            self.inner.invalidate_page_crcs(offset, len);
-        }
         if let Some(claims) = &claims {
             claims.settle_written(if outcome.is_ok() { len } else { 0 }, len);
         }
@@ -428,52 +372,18 @@ impl WriteCache<Active> {
         Ok(())
     }
 
-    /// Fallback zero writing using a static buffer and a pre-acquired file guard.
-    fn zero_range_fallback_with(
-        &self,
-        df: &super::inner::SyncFile,
-        offset: u64,
-        len: u64,
-    ) -> Result<(), CacheError> {
-        use std::sync::LazyLock;
-
-        // Static zero buffer - allocated once, reused forever
-        const ZERO_CHUNK_SIZE: usize = 128 * 1024; // 128KB
-        static ZERO_CHUNK: LazyLock<Box<[u8]>> =
-            LazyLock::new(|| vec![0u8; ZERO_CHUNK_SIZE].into_boxed_slice());
-
-        let mut remaining = len;
-        let mut current_offset = offset;
-
-        while remaining > 0 {
-            let chunk_size = (remaining as usize).min(ZERO_CHUNK_SIZE);
-            df.write_all_at(&ZERO_CHUNK[..chunk_size], current_offset)?;
-            remaining -= chunk_size as u64;
-            current_offset += chunk_size as u64;
-        }
-
-        Ok(())
-    }
-
-    /// Check if any block in the given range is not yet present on SSD.
+    /// Whether some block of the range takes room on the SSD that it does not take already (`durability::needs_room`).
     ///
-    /// Used by the write rejection path: when SSD is near-full, writes to
-    /// already-present blocks are allowed (overwrites don't grow the data file),
-    /// but writes to new blocks are rejected with ENOSPC.
-    pub fn has_new_blocks(&self, offset: u64, len: usize) -> bool {
+    /// Asked when the SSD is near-full: such an operation is refused with ENOSPC, any other goes on. A block that is present counts as holding
+    /// its room, though one emptied or being uploaded takes it again when it is written: what is kept free over the threshold is for these.
+    pub fn needs_room(&self, offset: u64, len: u64, brings: Brings) -> bool {
         let block_size = self.inner.config.block_size as u64;
-        let start_block = offset / block_size;
-        let end_block = (offset + len as u64 - 1) / block_size;
-        for block in start_block..=end_block {
-            let idx = block as usize;
-            if idx >= self.inner.num_blocks {
-                return true;
-            }
-            if !self.inner.is_present(idx) {
-                return true;
-            }
-        }
-        false
+        let mut blocks = offset / block_size..=(offset + len - 1) / block_size;
+        #[allow(clippy::cast_possible_truncation)] // 64-bit systems
+        blocks.any(|block| {
+            let whole = glidefs_kernels::backfill_kernel::covers_whole(offset, len, block * block_size, block_size);
+            needs_room(brings, whole, self.inner.is_present(block as usize))
+        })
     }
 
     /// Phase 1 of a two-phase write: prepare blocks before data lands on disk.
