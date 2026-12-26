@@ -105,7 +105,7 @@ async fn publish_self_tag(
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
 ) -> Result<(), RouterError> {
     let _flush_guard = cache.flush_lock().lock().await;
-    cache.publish_live(content_store, volume_manifest).await?;
+    cache.publish_change(content_store, volume_manifest, |_| ()).await?;
     Ok(())
 }
 
@@ -6969,8 +6969,7 @@ impl ExportRouter {
         // definition names it.
         {
             let _flush = cache.flush_lock().lock().await;
-            volume_manifest.write().size = new_size_bytes;
-            cache.publish_live(&content_store, &volume_manifest).await?;
+            cache.publish_change(&content_store, &volume_manifest, |vm| vm.size = new_size_bytes).await?;
             self.resize_step(1).await;
             handle.resize(token, def_bytes(&config)).await.map_err(|e| RouterError::ContentStore(e.into()))?;
         }
@@ -7322,13 +7321,13 @@ impl ExportRouter {
         };
         {
             let _flush = cache.flush_lock().lock().await;
-            {
-                let mut vm = volume_manifest.write();
-                if owed.iter().any(|c| c.nonce == vm.writer) {
-                    vm.writer = rand::random::<u128>().max(1);
-                }
-            }
-            cache.publish_live(&content_store, &volume_manifest).await?;
+            cache
+                .publish_change(&content_store, &volume_manifest, |vm| {
+                    if owed.iter().any(|c| c.nonce == vm.writer) {
+                        vm.writer = rand::random::<u128>().max(1);
+                    }
+                })
+                .await?;
         }
         for c in owed {
             self.retire_owed(&c, owed_fate(Owed::Live));
