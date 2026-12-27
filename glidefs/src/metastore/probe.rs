@@ -185,19 +185,34 @@ async fn race(store: &dyn MetaStore, key: &str) -> Result<Option<String>, ProbeE
     Ok((applied > 1).then(|| format!("two updates and a delete at one version answered {a:?}, {b:?} and {gone:?}")))
 }
 
-/// C3: the condition and the write are one step, or the store loses writes it acknowledged. [`RACES`] races at once.
-async fn races(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError> {
+/// C3: the condition and the write are one step, or the store loses writes it acknowledged. The races still owed run at once; one whose own
+/// key was not created or raced for want of an answer stays owed.
+async fn races(store: &dyn MetaStore, dir: &str, owed: &mut usize) -> Result<(), ProbeError> {
     // Mutation: the race is not run, so a store that is atomic only on a quiet key passes.
     if cfg!(feature = "mut_probe_skips_races") {
         return Ok(());
     }
-    let keys: Vec<String> = (0..RACES).map(|i| format!("{dir}/race-{i}")).collect();
+    let keys: Vec<String> = (0..*owed).map(|i| format!("{dir}/race-{i}")).collect();
     let answers = futures::future::join_all(keys.iter().map(|k| race(store, k))).await;
     // A race that was lost refuses the store, whatever the others answered.
     if let Some(detail) = answers.iter().find_map(|r| r.as_ref().ok().and_then(Clone::clone)) {
         return Err(ProbeError::Refused { clause: Clause::Atomic, detail });
     }
+    *owed = answers.iter().filter(|r| r.is_err()).count();
     answers.into_iter().collect::<Result<Vec<_>, _>>().map(|_| ())
+}
+
+/// What a startup's probe has shown so far. An unanswered request costs only the step it was in: a store that throttles one request in ten
+/// answers all of a probe's hundred or more about never, so a probe that started over each time would never end.
+struct Progress {
+    /// [`checks`] passed, on one key from its first step to its last.
+    checked: bool,
+    /// Races not yet run to an answer.
+    races_owed: usize,
+}
+
+impl Progress {
+    const NONE: Progress = Progress { checked: false, races_owed: RACES };
 }
 
 /// Remove the version `etag` names at `key`, counted (never swallowed) when that fails. Conditional on the etag this run's own create
@@ -208,34 +223,57 @@ async fn remove(store: &dyn MetaStore, key: &str, etag: &str) {
     }
 }
 
-/// One probe: a fresh run directory `{dir}/{run}` unique to this node and this run (a random 64-bit id), [`checks`] on one key in it, and
+/// One attempt at what `done` still lacks: a fresh run directory `{dir}/{run}` unique to this node and this run (a random 64-bit id), [`checks`] on one key in it, and
 /// removal of that key only, at the etag this run wrote (never a key that already stood). Two nodes probing one store at once never see each other's keys, so neither trips the other's list or delete
 /// checks. A probe key a crashed run left stays (one small object under `dir`); no run deletes a key it did not create.
-pub async fn run_once(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError> {
-    let run = format!("{dir}/{:016x}", rand::random::<u64>());
-    let key = format!("{run}/probe");
-    let mut created = None;
-    let outcome = checks(store, &run, &key, &mut created).await;
-    // only what this run's create wrote (its latest etag): a refused create leaves `created` empty and the key alone
-    if let Some(etag) = created {
-        remove(store, &key, &etag).await;
+/// `answered` is set when the store answered any of it.
+async fn attempt(store: &dyn MetaStore, dir: &str, done: &mut Progress, answered: &mut bool) -> Result<(), ProbeError> {
+    // Mutation: every attempt starts over, so a store that throttles some requests is waited for without end.
+    if cfg!(feature = "mut_probe_starts_over") {
+        *done = Progress::NONE;
     }
-    outcome?;
-    races(store, &run).await
+    let run = format!("{dir}/{:016x}", rand::random::<u64>());
+    if !done.checked {
+        let key = format!("{run}/probe");
+        let mut created = None;
+        let outcome = checks(store, &run, &key, &mut created).await;
+        *answered = created.is_some();
+        // only what this run's create wrote (its latest etag): a refused create leaves `created` empty and the key alone
+        if let Some(etag) = created {
+            remove(store, &key, &etag).await;
+        }
+        outcome?;
+        done.checked = true;
+    }
+    let owed = done.races_owed;
+    let outcome = races(store, &run, &mut done.races_owed).await;
+    *answered |= done.races_owed < owed;
+    outcome
+}
+
+/// The whole probe, once: every request must be answered.
+pub async fn run_once(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError> {
+    attempt(store, dir, &mut { Progress::NONE }, &mut false).await
 }
 
 /// Refuse the backend, or wait for it: probe until it passes (`Ok`), breaks a clause or is misconfigured (`Err`, counted and logged), with
-/// backoff from `initial` doubling to `max` while it does not answer.
+/// a wait of `initial` between attempts that doubles, up to `max`, only while it answers nothing. What an attempt showed stands for the next
+/// ([`Progress`]).
 pub async fn startup(store: &dyn MetaStore, dir: &str, initial: Duration, max: Duration) -> anyhow::Result<()> {
     let mut delay = initial;
+    let mut done = Progress::NONE;
     loop {
-        match run_once(store, dir).await {
+        let mut answered = false;
+        match attempt(store, dir, &mut done, &mut answered).await {
             Ok(()) => {
                 tracing::info!(backend = store.backend(), "metadata store probe passed");
                 return Ok(());
             }
             Err(ProbeError::Unreachable(e)) => {
-                tracing::warn!(backend = store.backend(), error = %e, retry_in = ?delay, "metadata store unreachable at startup; waiting for it");
+                if answered {
+                    delay = initial;
+                }
+                tracing::warn!(backend = store.backend(), error = %e, retry_in = ?delay, checked = done.checked, races_owed = done.races_owed, "metadata store left part of the startup probe unanswered; trying that part again");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(max);
             }
@@ -299,6 +337,66 @@ mod race_tests {
         let store = TwoStepDelete(MemMetaStore::default());
         checks(&store, "seq", "seq/k", &mut None).await.expect("every sequential step is answered rightly");
         let r = run_once(&store, "dir").await;
+        assert!(matches!(r, Err(ProbeError::Refused { clause: Clause::Atomic, .. })), "{r:?}");
+    }
+
+    /// An atomic store that leaves one request in ten unanswered (a 503), by a fixed sequence.
+    struct Throttling(MemMetaStore, std::sync::Mutex<rand::rngs::StdRng>);
+
+    impl Throttling {
+        fn turn(&self) -> super::super::Result<()> {
+            use rand::Rng;
+            if self.1.lock().unwrap().gen_bool(0.1) { Err(Failure::Ambiguous("503 SlowDown".into())) } else { Ok(()) }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MetaStore for Throttling {
+        async fn create(&self, key: &str, value: Bytes) -> super::super::Result<Created> {
+            self.turn()?;
+            self.0.create(key, value).await
+        }
+        async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> super::super::Result<Cas> {
+            self.turn()?;
+            self.0.put_if(key, etag, value).await
+        }
+        async fn delete_if(&self, key: &str, etag: &str) -> super::super::Result<bool> {
+            self.turn()?;
+            self.0.delete_if(key, etag).await
+        }
+        async fn get(&self, key: &str) -> super::super::Result<Option<Versioned>> {
+            self.turn()?;
+            self.0.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> super::super::Result<Vec<String>> {
+            self.turn()?;
+            self.0.list(prefix).await
+        }
+        fn backend(&self) -> &'static str {
+            "throttling"
+        }
+        fn max_value_bytes(&self) -> usize {
+            self.0.max_value_bytes()
+        }
+    }
+
+    /// The crash-replay leg whose store answers one request in ten with a 503 waited past its minute for this. Red under
+    /// `mut_probe_starts_over`.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_throttles_one_request_in_ten_is_let_in_within_a_minute() {
+        use rand::SeedableRng;
+        for seed in 0..50 {
+            let store = Throttling(MemMetaStore::default(), std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(seed)));
+            let up = startup(&store, "dir", Duration::from_secs(1), Duration::from_secs(30));
+            tokio::time::timeout(Duration::from_secs(60), up).await.unwrap_or_else(|_| panic!("seed {seed}: still probing")).unwrap();
+        }
+    }
+
+    /// What earlier attempts showed never lets in a store that loses a race.
+    #[tokio::test]
+    async fn a_store_that_loses_races_is_refused_after_its_checks_passed() {
+        let store = TwoStepDelete(MemMetaStore::default());
+        let r = attempt(&store, "dir", &mut Progress { checked: true, races_owed: RACES }, &mut false).await;
         assert!(matches!(r, Err(ProbeError::Refused { clause: Clause::Atomic, .. })), "{r:?}");
     }
 
