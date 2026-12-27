@@ -312,7 +312,8 @@ pub struct ApiResponse {
     pub mark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
-    /// Whose loss it is: the marked head's holder, `<node_id>:<incarnation>` (as in [`HeadRow`]), and its incarnation. Absent when the head records none.
+    /// `cache_lost`: whose loss it is, the marked head's holder, `<node_id>:<incarnation>` (as in [`HeadRow`]), and its incarnation. `stale_record`: the
+    /// head that stands at the pool asked. Absent when not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +423,16 @@ fn cache_lost_response(e: &RouterError, attach_id: u128, since_version: u64, hol
         inc: (inc != 0).then(|| inc_hex(inc)),
         ..ApiResponse::error(format!("cache_lost: {e}"))
     };
+    json_response(StatusCode::CONFLICT, &body)
+}
+
+fn stale_record_text(name: &str) -> String {
+    format!("stale_record: the record of '{name}' is not its current incarnation; re-read it")
+}
+
+/// `409 stale_record:`, carrying the incarnation that stands at the pool asked and its holder (left out when not known).
+fn stale_record_response(name: &str, inc: u128, holder: u128) -> Response<BoxBody> {
+    let body = ApiResponse { inc: Some(inc_hex(inc)), holder: (holder != 0).then(|| holder_text(holder)), ..ApiResponse::error(stale_record_text(name)) };
     json_response(StatusCode::CONFLICT, &body)
 }
 
@@ -672,7 +683,7 @@ async fn create_or_attach_volume(
                         return refusal(name, e);
                     }
                 }
-                Ok(false) => return refusal(name, RouterError::StaleRecord(name.to_string())),
+                Ok(false) => return refusal(name, RouterError::StaleRecord { name: name.to_string(), now: None }),
                 Err(e) => return refusal(name, e),
             }
         } else {
@@ -786,7 +797,7 @@ async fn create_or_attach_volume(
         };
         match router.admit_record_def(name, &pool, req_inc).await {
             Ok(Some((def, read))) if def.s3_prefix() == pool => (Some(def), Some(read)),
-            Ok(Some(_)) => return refusal(name, RouterError::StaleRecord(name.to_string())),
+            Ok(Some(_)) => return refusal(name, RouterError::StaleRecord { name: name.to_string(), now: None }),
             Ok(None) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("attach of '{name}': the export is in the map but was not found there")),
             Err(RouterError::ExportNotFound(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: no head of '{name}' in pool '{pool}'")),
             Err(e) => return refusal(name, e),
@@ -4408,6 +4419,39 @@ mod tests {
         }
         let ok = request_raw(&router, Method::GET, &format!("/api/exports/vol1?pool={pool}&inc={inc}"), None).await;
         assert_eq!(ok.status(), StatusCode::OK, "the current record is admitted");
+    }
+
+    /// A `stale_record` answer names the head that stands: from the node that serves the volume its `inc`, from any other its `holder` too, and
+    /// nothing at another pool. A node that never held the volume purges it with what it was told, and the holder cannot bring it back.
+    #[tokio::test]
+    async fn a_stale_record_names_the_head_that_stands_and_a_purge_by_it_is_final() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (a_dir, b_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_with_store(&a_dir, Arc::clone(&s3)).await;
+        let b = create_test_router_with_store(&b_dir, Arc::clone(&s3)).await;
+        let put = request_raw(&a, Method::PUT, "/api/exports/snap-1?intent=create&holder=7:3&class=instance", Some(r#"{"size_gb": 0.01, "generation": 5, "lease_revision": 3}"#)).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let inc = body_json(put).await["inc"].as_str().unwrap().to_string();
+        let ask = |pool: &str| format!("/api/exports/snap-1?pool={pool}&inc={}", inc_hex(0));
+
+        let served = body_json(request_raw(&a, Method::GET, &ask("snap-1"), None).await).await;
+        assert_eq!((served["inc"].as_str(), served.get("holder")), (Some(inc.as_str()), None), "{served}");
+        let elsewhere = body_json(request_raw(&a, Method::GET, &ask("other"), None).await).await;
+        assert!(elsewhere["error"].as_str().unwrap().starts_with("stale_record:") && elsewhere.get("inc").is_none(), "{elsewhere}");
+        let told = request_raw(&b, Method::GET, &ask("snap-1"), None).await;
+        assert_eq!(told.status(), StatusCode::CONFLICT);
+        let told = body_json(told).await;
+        assert!(told["error"].as_str().unwrap().starts_with("stale_record:"), "{told}");
+        assert_eq!((told["inc"].as_str(), told["holder"].as_str()), (Some(inc.as_str()), Some("7:3")), "{told}");
+
+        let purge = format!("/api/exports/snap-1?pool=snap-1&inc={inc}&purge=true&generation={m}&lease_revision={m}", m = u64::MAX);
+        assert_eq!(request_raw(&b, Method::DELETE, &purge, None).await.status(), StatusCode::OK);
+        let handler = a.get_handler("snap-1").await.unwrap();
+        let _ = handler.write(0, &[0xAB; 4096], false).await;
+        drop(handler);
+        let drain = request_raw(&a, Method::POST, &format!("/api/exports/snap-1/drain?pool=snap-1&inc={inc}"), None).await;
+        assert!(!drain.status().is_success(), "the old holder publishes nothing: {}", drain.status());
+        assert!(b.head_incarnation("snap-1", "snap-1").await.unwrap().is_none(), "no head came back");
     }
 
     /// The create reply carries the head's `{pool, inc}`; a retry of the same create answers the same ones (T4.2).
