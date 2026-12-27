@@ -511,6 +511,8 @@ mut_probe_skips_stale_update = ["glidefs-kernels/mut_probe_skips_stale_update"]
 mut_probe_skips_c1mp = ["glidefs-kernels/mut_probe_skips_c1mp"]
 # The metadata store probe races nothing, so a store that is atomic only on a quiet key passes: `metastore::probe::race_tests::a_store_whose_conditional_delete_is_two_steps_is_refused` must fail.
 mut_probe_skips_races = []
+# The metadata store probe starts over at every unanswered request, so a store that throttles one in ten is waited for without end: `metastore::probe::race_tests::a_store_that_throttles_one_request_in_ten_is_let_in_within_a_minute` must fail.
+mut_probe_starts_over = []
 mut_refused_delete_unread_is_gone = ["glidefs-kernels/mut_refused_delete_unread_is_gone"]
 mut_generation_zero_kept = ["glidefs-kernels/mut_generation_zero_kept"]
 mut_throttled_repeat_believed = ["glidefs-kernels/mut_throttled_repeat_believed"]
