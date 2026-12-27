@@ -91,9 +91,9 @@ pub open spec fn bound_spec(s: Site) -> u32 {
 /// writer) and the 4xx are answers about the object, not about the store: never repeated as if the store were slow.
 pub fn status_is_transient(status: u16) -> (r: bool)
     ensures
-        r == (status == 500 || status == 502 || status == 503 || status == 504),
+        r == (status == 429 || status == 500 || status == 502 || status == 503 || status == 504),
 {
-    status == 500 || status == 502 || status == 503 || status == 504
+    status == 429 || status == 500 || status == 502 || status == 503 || status == 504
 }
 
 /// The number of tries a site makes at most (every site makes at least one).

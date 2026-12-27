@@ -4,7 +4,6 @@ use crate::block::cache::{BlockCache, FoyerBlockCache, FoyerCacheConfig};
 use crate::block::router::ExportRouter;
 use crate::block::server::NBDServer;
 use crate::config::Settings;
-use crate::parse_object_store::parse_url_opts;
 use crate::task::spawn_named;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -60,23 +59,11 @@ async fn prepare_router(config_path: PathBuf) -> Result<BuiltRouter> {
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
     let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
-    // S3's conditional DELETE: the head register, the bless claims and the sweeps all rely on it. A store without one is refused here, at startup.
-    let cond_delete = crate::parse_object_store::s3_conditional_delete(
-        &url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?
-    .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE: the server needs S3's `If-Match` DELETE"))?;
+    let opened = settings.open_store()?;
+    // The conditional DELETE and the create-only upload: the head register, the bless claims, the packs and the sweeps all rely on them. A store
+    // without them is refused here, at startup.
+    let ops = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
 
     let db_path = path_from_url.to_string();
 
@@ -92,9 +79,9 @@ async fn prepare_router(config_path: PathBuf) -> Result<BuiltRouter> {
     // yet (see `wait_for_if_match_support`).
     crate::storage_compatibility::wait_for_if_match_support(
         &object_store,
-        Some(&cond_delete as &dyn crate::metastore::CondDelete),
+        Some(&*ops as &dyn crate::metastore::CondDelete),
         // S3 Std packs are multipart objects: the completion must be create-only (DESIGN-v5.1 s3.4, C1-mp), or the daemon does not start.
-        Some(&cond_delete as &dyn crate::metastore::CreateOnlyMultipart),
+        Some(&*ops as &dyn crate::metastore::CreateOnlyMultipart),
         &db_path,
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(30),
@@ -184,7 +171,7 @@ async fn prepare_router(config_path: PathBuf) -> Result<BuiltRouter> {
         })
         .await
         .context("Failed to initialize export router")?
-        .with_cond_delete(Some(Arc::new(cond_delete.clone())))
+        .with_cond_delete(Some(ops.clone()))
         .with_metastore(Arc::clone(&metastore)),
     );
 

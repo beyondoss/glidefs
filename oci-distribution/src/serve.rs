@@ -77,7 +77,7 @@ pub async fn run_serve(
     config_path: PathBuf,
 ) -> anyhow::Result<()> {
     let settings = Settings::from_file(&config_path)?;
-    let (object_store, db_path) = crate::config::setup_object_store(&settings)?;
+    let (object_store, _, db_path) = crate::config::setup_object_store(&settings)?;
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
     let oci_base = format!("{}/oci", base);

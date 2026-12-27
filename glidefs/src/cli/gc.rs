@@ -28,7 +28,6 @@ use glidefs_kernels::gc_liveness::{self, Def, DeleteOutcome, FinalAction, GcActi
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
-use crate::parse_object_store::parse_url_opts;
 
 mod pass;
 mod register;
@@ -720,26 +719,11 @@ async fn run(
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
     let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
-        std::sync::Arc::from(object_store);
-    // The collector deletes `If-Match` (dead blesses' claims, index entries): a store with no such DELETE is refused here, before any pass.
-    let s3_delete = crate::parse_object_store::s3_conditional_delete(
-        &url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?
-    .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE: the collector needs S3's `If-Match` DELETE"))?;
-    let s3_delete = Arc::new(s3_delete);
-    let cond_delete: Arc<dyn crate::metastore::CondDelete> = s3_delete.clone();
-    let index_delete = Some(&*s3_delete);
+    let opened = settings.open_store()?;
+    // The collector deletes at a version (dead blesses' claims, index entries): a store with no such DELETE is refused here, before any pass.
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let index_delete = Some(&*cond_delete);
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
     // The head register's store: the daemon's `[metastore]`, opened (and, on DynamoDB, paired) before anything is judged against it.
     // Opening waits for a table that does not answer: a stop ends the wait.
@@ -966,7 +950,7 @@ async fn gc_orchestrate(
     grace_period: Duration,
     max_deletes: usize,
     dry_run: bool,
-    index_delete: Option<&crate::parse_object_store::S3Delete>,
+    index_delete: Option<&dyn crate::metastore::CondDelete>,
     metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
     pool_drained: &[String],
     cond_delete: &Arc<dyn crate::metastore::CondDelete>,
@@ -1156,7 +1140,7 @@ async fn reconcile_snapshot_index(
     grace_period: Duration,
     budget: &AtomicUsize,
     dry_run: bool,
-    index_delete: Option<&crate::parse_object_store::S3Delete>,
+    index_delete: Option<&dyn crate::metastore::CondDelete>,
     cond_delete: &Arc<dyn crate::metastore::CondDelete>,
     stop: &CancellationToken,
 ) -> Result<GcStats> {
@@ -1235,7 +1219,7 @@ async fn reconcile_snapshot_index(
 /// DELETE fails closed: the entry is left (the next pass sees it again).
 async fn delete_index_entry(
     _object_store: &Arc<dyn object_store::ObjectStore>,
-    index_delete: Option<&crate::parse_object_store::S3Delete>,
+    index_delete: Option<&dyn crate::metastore::CondDelete>,
     target: &glidefs_kernels::purge_gate::PurgeTarget,
     read_etag: &str,
 ) -> Result<bool, String> {

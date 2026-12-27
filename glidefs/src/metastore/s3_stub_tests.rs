@@ -127,7 +127,7 @@ async fn stub() -> (ObjectMetaStore, Arc<Mutex<Option<Obj>>>, Arc<Mutex<Mode>>) 
         ("aws_region".to_string(), "us-east-1".to_string()),
         ("aws_virtual_hosted_style_request".to_string(), "false".to_string()),
     ];
-    (ObjectMetaStore::s3(&url, opts, None, None).expect("the production constructor"), st, mode)
+    (ObjectMetaStore::open(&url, opts, None, None).expect("the production constructor"), st, mode)
 }
 
 /// A conditional write that applied and answered 5xx is `Ambiguous`, never `Precondition` (the retry's 412) and never `AlreadyExists`.

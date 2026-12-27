@@ -16,6 +16,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::store_ops::StoreOps;
+use crate::store_ops::azure::AzureOps;
+use crate::store_ops::gcs::{GcsOps, GcsStore};
 use object_store::ClientOptions;
 use object_store::client::{HttpClient, HttpConnector, HttpErrorKind, ReqwestConnector};
 
@@ -79,7 +82,7 @@ impl From<Error> for object_store::Error {
 /// - `memory:///` -> [`InMemory`]
 /// - `s3://bucket/path` -> [`AmazonS3`](crate::aws::AmazonS3) (also supports `s3a`)
 /// - `gs://bucket/path` -> [`GoogleCloudStorage`](crate::gcp::GoogleCloudStorage)
-/// - `az://account/container/path` -> [`MicrosoftAzure`](crate::azure::MicrosoftAzure) (also supports `adl`, `azure`, `abfs`, `abfss`)
+/// - `az://container/path` -> [`MicrosoftAzure`](crate::azure::MicrosoftAzure) (also supports `adl`, `azure`, `abfs`, `abfss`)
 /// - `http://mydomain/path` -> [`HttpStore`](crate::http::HttpStore)
 /// - `https://mydomain/path` -> [`HttpStore`](crate::http::HttpStore)
 ///
@@ -137,8 +140,7 @@ impl ObjectStoreScheme {
             ("memory", None) => (Self::Memory, url.path()),
             ("s3" | "s3a", Some(_)) => (Self::AmazonS3, url.path()),
             ("gs", Some(_)) => (Self::GoogleCloudStorage, url.path()),
-            ("az", Some(_)) => (Self::MicrosoftAzure, strip_bucket().unwrap_or_default()),
-            ("adl" | "azure" | "abfs" | "abfss", Some(_)) => (Self::MicrosoftAzure, url.path()),
+            ("az" | "adl" | "azure" | "abfs" | "abfss", Some(_)) => (Self::MicrosoftAzure, url.path()),
             ("http", Some(_)) => (Self::Http, url.path()),
             ("https", Some(host)) => {
                 if host.ends_with("dfs.core.windows.net")
@@ -193,43 +195,68 @@ pub fn parse_url_opts<I, K, V>(
     options: I,
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
-) -> Result<(Box<dyn ObjectStore>, Path), object_store::Error>
+) -> Result<(Arc<dyn ObjectStore>, Path), object_store::Error>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: Into<String>,
 {
-    parse_url_opts_retry(url, options, connect_timeout, request_timeout, None)
+    let opened = open_store(url, options, connect_timeout, request_timeout, None)?;
+    Ok((opened.store, opened.path))
 }
 
-/// [`parse_url_opts`] with the S3 client's retry policy named: `Some(config)` replaces `object_store`'s default (10 retries of any 5xx,
-/// 429 and 408, whatever the request's idempotency). The metadata store passes `max_retries: 0`: a conditional write that landed and
-/// then answered 5xx must not be retried into a 412 that reads as "not applied".
-pub fn parse_url_opts_retry<I, K, V>(
+/// A store opened from its URL, with the operations `object_store` has no call for.
+#[derive(Clone)]
+pub struct Opened {
+    pub store: Arc<dyn ObjectStore>,
+    /// The conditional DELETE and the create-only large upload, over the store's own HTTP client and credentials. `None`: a store GlideFS cannot
+    /// serve volumes from (a local directory, memory).
+    pub ops: Option<StoreOps>,
+    /// The path of the URL, inside the bucket.
+    pub path: Path,
+}
+
+impl Opened {
+    /// The conditional operations, for a caller that cannot run without them (the server, the collector, every CLI that builds a `ContentStore`):
+    /// a store with none is refused where the caller is built, not at the first delete.
+    pub fn required_ops(&self) -> Result<Arc<StoreOps>, object_store::Error> {
+        self.ops.clone().map(Arc::new).ok_or_else(|| object_store::Error::Generic {
+            store: "object store config",
+            source: "this store has no conditional DELETE: GlideFS serves volumes from S3, Azure Blob and Google Cloud Storage".into(),
+        })
+    }
+}
+
+/// Open the store at `url`: the one place that knows the providers. `retry`: `None` is `object_store`'s default (10 retries of any 5xx, 429 and
+/// 408, whatever the request's idempotency). The metadata store passes `max_retries: 0`: a conditional write that landed and then answered 5xx
+/// must not be retried into a 412 that reads as "not applied".
+pub fn open_store<I, K, V>(
     url: &Url,
     options: I,
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
     retry: Option<object_store::RetryConfig>,
-) -> Result<(Box<dyn ObjectStore>, Path), object_store::Error>
+) -> Result<Opened, object_store::Error>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: Into<String>,
 {
-    parse_url_opts_retry_on(url, options, connect_timeout, request_timeout, retry, SharedHttp::default())
+    open_store_on(url, options, connect_timeout, request_timeout, retry, SharedHttp::default())
 }
 
-/// [`parse_url_opts_retry`] with an S3 store's HTTP client named: the one `http` holds, so a [`s3_conditional_delete_on`] built on the same
-/// `http` sends over this store's connection pool.
-pub fn parse_url_opts_retry_on<I, K, V>(
+fn config_error(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> object_store::Error {
+    object_store::Error::Generic { store: "object store config", source: e.into() }
+}
+
+fn open_store_on<I, K, V>(
     url: &Url,
     options: I,
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
     retry: Option<object_store::RetryConfig>,
     http: SharedHttp,
-) -> Result<(Box<dyn ObjectStore>, Path), object_store::Error>
+) -> Result<Opened, object_store::Error>
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
@@ -242,66 +269,115 @@ where
     // config with a longer one is refused here, so no config can break the proof's premise.
     let request_timeout = request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
     if !glidefs_kernels::snapshot_owner::store_config_admitted(request_timeout.as_secs()) {
-        return Err(object_store::Error::Generic {
-            store: "object store config",
-            source: Box::new(StoreConfigRefused { request_timeout }),
-        });
+        return Err(config_error(StoreConfigRefused { request_timeout }));
     }
     let client_options = ClientOptions::default()
         .with_connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(10)))
         .with_timeout(request_timeout);
+    let retry = retry.unwrap_or_default();
+    // The store's own client, once it is built on `http`: its operations share its connections.
+    let client = || http.client().ok_or_else(|| config_error("the store built no HTTP client"));
 
-    let store: Box<dyn ObjectStore> = match scheme {
-        ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
-        ObjectStoreScheme::Memory => Box::new(InMemory::new()),
+    let (store, ops): (Arc<dyn ObjectStore>, Option<StoreOps>) = match scheme {
+        ObjectStoreScheme::Local => (Arc::new(LocalFileSystem::new()), None),
+        ObjectStoreScheme::Memory => (Arc::new(InMemory::new()), None),
         ObjectStoreScheme::AmazonS3 => {
             http.pin(&client_options)?;
             let builder = aws_builder(url, options, client_options, http.clone());
             let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
-            let store = Arc::new(
-                match retry {
-                    Some(r) => builder.with_retry(r),
-                    None => builder,
-                }
-                .build()?,
-            );
-            // `build` has asked the connector for the client: the store's own, now shared.
-            let client = http.client().ok_or_else(|| object_store::Error::Generic { store: "S3", source: "the store built no HTTP client".into() })?;
-            Box::new(S3CreateOnly::new(store, region, client))
-        }
-        ObjectStoreScheme::GoogleCloudStorage => {
-            let builder = options.into_iter().fold(
-                object_store::gcp::GoogleCloudStorageBuilder::new()
-                    .with_url(url.to_string())
-                    .with_client_options(client_options),
-                |builder, (key, value)| match key.as_ref().parse() {
-                    Ok(k) => builder.with_config(k, value),
-                    Err(_) => builder,
-                },
-            );
-            Box::new(builder.build()?)
+            let store = Arc::new(builder.with_retry(retry).build()?);
+            let ops = S3Delete::new(Arc::clone(&store), region, client()?);
+            (Arc::new(CreateOnlyStore { inner: store, ops: StoreOps::S3(ops.clone()) }), Some(StoreOps::S3(ops)))
         }
         ObjectStoreScheme::MicrosoftAzure => {
-            let builder = options.into_iter().fold(
-                object_store::azure::MicrosoftAzureBuilder::new()
-                    .with_url(url.to_string())
-                    .with_client_options(client_options),
-                |builder, (key, value)| match key.as_ref().parse() {
-                    Ok(k) => builder.with_config(k, value),
-                    Err(_) => builder,
-                },
-            );
-            Box::new(builder.build()?)
+            use object_store::azure::{AzureConfigKey as Key, MicrosoftAzureBuilder};
+            http.pin(&client_options)?;
+            let named = AzureUrl::parse(url)?;
+            let mut builder = MicrosoftAzureBuilder::new().with_client_options(client_options).with_http_connector(http.clone()).with_retry(retry);
+            for (key, value) in options {
+                if let Some(k) = known_option("azure_", key.as_ref())? {
+                    builder = builder.with_config(k, value);
+                }
+            }
+            builder = builder.with_container_name(&named.container);
+            if let Some(account) = &named.account {
+                builder = builder.with_account(account);
+            }
+            let account = builder.get_config_value(&Key::AccountName).ok_or_else(|| config_error("[azure] names no storage_account_name, and neither does the URL"))?;
+            let endpoint = builder.get_config_value(&Key::Endpoint).unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+            let mut container: Url = endpoint.parse().map_err(config_error)?;
+            container.path_segments_mut().map_err(|()| config_error("the Azure endpoint takes no path"))?.pop_if_empty().push(&named.container);
+            let store = Arc::new(builder.build()?);
+            let ops = StoreOps::Azure(AzureOps::new(Arc::clone(&store), account, container, client()?));
+            (Arc::new(CreateOnlyStore { inner: store, ops: ops.clone() }), Some(ops))
         }
-        s => {
-            return Err(object_store::Error::Generic {
-                store: "parse_url",
-                source: format!("feature for {s:?} not enabled").into(),
-            });
+        ObjectStoreScheme::GoogleCloudStorage => {
+            use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey as Key};
+            http.pin(&client_options)?;
+            let mut builder =
+                GoogleCloudStorageBuilder::new().with_url(url.to_string()).with_client_options(client_options).with_http_connector(http.clone()).with_retry(retry);
+            for (key, value) in options {
+                if let Some(k) = known_option("google_", key.as_ref())? {
+                    builder = builder.with_config(k, value);
+                }
+            }
+            let bucket = url.host_str().ok_or_else(|| config_error("a gs:// URL names its bucket"))?.to_string();
+            let base = google_base(builder.get_config_value(&Key::ServiceAccountKey), builder.get_config_value(&Key::ServiceAccount))?;
+            let store = Arc::new(builder.build()?);
+            let ops = GcsOps::new(Arc::clone(&store), base, bucket, client()?);
+            (Arc::new(GcsStore::new(store, ops.clone())), Some(StoreOps::Gcs(ops)))
         }
+        s => return Err(config_error(format!("feature for {s:?} not enabled"))),
     };
+    Ok(Opened { store, ops, path })
+}
 
-    Ok((store, path))
+/// The provider's own option `key` names, `None` for another provider's. One of this provider's (`prefix`) that it does not know is a misspelling,
+/// and is refused: ignored, it would surface as some other fault, or not at all.
+fn known_option<K: std::str::FromStr>(prefix: &str, key: &str) -> Result<Option<K>, object_store::Error> {
+    match key.parse() {
+        Ok(k) => Ok(Some(k)),
+        Err(_) if key.starts_with(prefix) => Err(config_error(format!("unknown option {key}"))),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The container, and the account when the URL names it: `az://container/path` (the account is `[azure] storage_account_name`) or
+/// `https://account.blob.core.windows.net/container/path`.
+struct AzureUrl {
+    account: Option<String>,
+    container: String,
+}
+
+impl AzureUrl {
+    fn parse(url: &Url) -> Result<Self, object_store::Error> {
+        let refused = || config_error(format!("{url}: an Azure URL is az://container/path or https://account.blob.core.windows.net/container/path"));
+        let host = url.host_str().ok_or_else(refused)?;
+        match url.scheme() {
+            "az" => Ok(Self { account: None, container: host.to_string() }),
+            "https" => {
+                let account = host.strip_suffix(".blob.core.windows.net").ok_or_else(refused)?;
+                let container = url.path_segments().and_then(|mut s| s.next()).filter(|c| !c.is_empty()).ok_or_else(refused)?;
+                Ok(Self { account: Some(account.to_string()), container: container.to_string() })
+            }
+            _ => Err(refused()),
+        }
+    }
+}
+
+/// Google's address: the public one, unless the service account names another (`gcs_base_url`, as `object_store` reads it: an emulator).
+fn google_base(key: Option<String>, file: Option<String>) -> Result<Url, object_store::Error> {
+    #[derive(serde::Deserialize)]
+    struct Account {
+        gcs_base_url: Option<String>,
+    }
+    let text = match (key, file) {
+        (Some(key), _) => Some(key),
+        (None, Some(file)) => Some(std::fs::read_to_string(file).map_err(config_error)?),
+        (None, None) => None,
+    };
+    let named = text.map(|t| serde_json::from_str::<Account>(&t)).transpose().map_err(config_error)?.and_then(|a| a.gcs_base_url);
+    named.as_deref().unwrap_or("https://storage.googleapis.com").parse().map_err(config_error)
 }
 
 /// Set by ECS in a task that has a role. `AmazonS3Builder::new` does not read it (only `from_env` does), and without it a Fargate task asks the
@@ -325,68 +401,6 @@ where
             Err(_) => builder,
         },
     )
-}
-
-/// The conditional DELETE for the S3 store `parse_url_opts` builds from the same arguments: `None` for any other scheme, which has none.
-pub fn s3_conditional_delete<I, K, V>(
-    url: &Url,
-    options: I,
-    connect_timeout: Option<Duration>,
-    request_timeout: Option<Duration>,
-) -> Result<Option<S3Delete>, object_store::Error>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: Into<String>,
-{
-    s3_conditional_delete_on(url, options, connect_timeout, request_timeout, SharedHttp::default())
-}
-
-/// [`s3_conditional_delete`] for a caller that cannot run without one (the collector, every CLI that builds a `ContentStore`): a store with none is
-/// refused here, where the caller is built, not at the first delete.
-pub fn required_cond_delete<I, K, V>(
-    url: &Url,
-    options: I,
-    connect_timeout: Option<Duration>,
-    request_timeout: Option<Duration>,
-) -> Result<Arc<dyn crate::metastore::CondDelete>, object_store::Error>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: Into<String>,
-{
-    let d = s3_conditional_delete(url, options, connect_timeout, request_timeout)?
-        .ok_or_else(|| object_store::Error::Generic { store: "S3", source: "this store has no conditional DELETE: GlideFS needs S3's `If-Match` DELETE".into() })?;
-    Ok(Arc::new(d))
-}
-
-/// [`s3_conditional_delete`] sending over the HTTP client `http` holds (see [`SharedHttp`]).
-pub fn s3_conditional_delete_on<I, K, V>(
-    url: &Url,
-    options: I,
-    connect_timeout: Option<Duration>,
-    request_timeout: Option<Duration>,
-    http: SharedHttp,
-) -> Result<Option<S3Delete>, object_store::Error>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: Into<String>,
-{
-    let (scheme, _) = ObjectStoreScheme::parse(url)?;
-    if !matches!(scheme, ObjectStoreScheme::AmazonS3) {
-        return Ok(None);
-    }
-    let client_options = ClientOptions::default()
-        .with_connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(10)))
-        .with_timeout(request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
-    http.pin(&client_options)?;
-    let builder = aws_builder(url, options, client_options, http.clone());
-    let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
-    let store = Arc::new(builder.build()?);
-    // `build` has asked the connector for the client: the store's own, now shared.
-    let client = http.client().ok_or_else(|| object_store::Error::Generic { store: "S3", source: "the store built no HTTP client".into() })?;
-    Ok(Some(S3Delete::new(store, region, client)))
 }
 
 /// The HTTP client of an S3 store, held so a [`S3Delete`] can send over it. `object_store` asks its connector for the client once, with the
@@ -460,6 +474,10 @@ impl S3Delete {
         Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http }
     }
 
+    pub(crate) fn store(&self) -> &object_store::aws::AmazonS3 {
+        &self.store
+    }
+
     /// The signed request: `DELETE <url>` with `If-Match: <etag>`.
     pub fn request(
         &self,
@@ -489,23 +507,7 @@ impl S3Delete {
     /// retry, so a 5xx (S3's 503 SlowDown on a hot prefix) or a transport error is sent again here, signed afresh, after a jittered doubling wait,
     /// `attempts::Site::ConditionalDelete` times at most. Safe to repeat: a delete that applied answers 404 (done). A 412 or any other status is final.
     pub async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
-        use glidefs_kernels::attempts::{BACKOFF_START_MS, Next, Site, backoff_after, next_try, status_is_transient};
-        let mut failed = 0u32;
-        let mut wait = BACKOFF_START_MS;
-        loop {
-            let (transient, err) = match self.delete_if_match_once(key, etag).await {
-                Ok(Ok(done)) => return Ok(done),
-                Ok(Err(status)) => (status_is_transient(status), format!("conditional DELETE returned {status}")),
-                Err(e) => (true, e),
-            };
-            failed += 1;
-            if next_try(Site::ConditionalDelete, failed, transient) == Next::GiveUp {
-                return Err(err);
-            }
-            let jitter = rand::random::<u64>() % (wait / 2 + 1);
-            tokio::time::sleep(Duration::from_millis(wait - jitter)).await;
-            wait = backoff_after(wait);
-        }
+        crate::store_ops::retried_delete(|| self.delete_if_match_once(key, etag)).await
     }
 
     /// One conditional DELETE: `Ok(Ok(done))` the answer, `Ok(Err(status))` a status that is not an answer, `Err` no answer.
@@ -567,27 +569,6 @@ impl S3Delete {
         }
         let upload_id = xml_tag(&xml, "UploadId").ok_or_else(|| generic("CreateMultipartUpload answered no UploadId".to_string()))?;
         Ok(S3CreateOnlyUpload { ops: self.clone(), key: key.clone(), upload_id, next: 0, etags: Default::default() })
-    }
-
-    /// Create `key` with `body` as a one-part multipart upload completed with `If-None-Match: *` (clause C1-mp): `Ok(true)` created, `Ok(false)`
-    /// the key holds an object (412, or a 200 whose body is `PreconditionFailed`) and the upload is aborted. A store that rejects the request
-    /// itself (`returned 501`) or fails in any other way is `Err`, and the upload is aborted too (a failed abort is counted, never swallowed).
-    pub async fn complete_create_only(&self, key: &Path, body: bytes::Bytes) -> Result<bool, String> {
-        use object_store::MultipartUpload;
-        let mut upload = self.begin_create_only(key).await.map_err(|e| e.to_string())?;
-        let outcome = match upload.put_part(object_store::PutPayload::from(body)).await {
-            Ok(()) => upload.complete().await.map(|_| true),
-            Err(e) => Err(e),
-        };
-        let outcome = match outcome {
-            Ok(created) => return Ok(created),
-            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = upload.abort().await {
-            crate::failloud::record(crate::failloud::Leak::ProbeObject, key.as_ref(), &e.to_string());
-        }
-        outcome
     }
 }
 
@@ -666,35 +647,28 @@ impl std::fmt::Debug for S3CreateOnlyUpload {
     }
 }
 
-/// The S3 store every GlideFS reader and writer holds: `object_store`'s own `AmazonS3`, except that `put_multipart_opts` starts a create-only
-/// upload ([`S3CreateOnlyUpload`]). `object_store`'s multipart completion is unconditional (aws/mod.rs:441, no mode in `PutMultipartOptions`),
-/// so a pack completed through it could replace an object: there is no unconditional multipart path left to take.
+/// The S3 or Azure store every GlideFS reader and writer holds: `object_store`'s own, except that `put_multipart_opts` starts a create-only
+/// upload ([`StoreOps::begin_create_only`]). `object_store`'s completion is unconditional (aws/mod.rs:441, no mode in `PutMultipartOptions`), so a
+/// pack completed through it could replace an object: there is no unconditional multipart path left to take.
 #[derive(Debug)]
-pub struct S3CreateOnly {
-    inner: Arc<object_store::aws::AmazonS3>,
-    ops: S3Delete,
+pub struct CreateOnlyStore<S> {
+    inner: Arc<S>,
+    ops: StoreOps,
 }
 
-impl S3CreateOnly {
-    pub fn new(inner: Arc<object_store::aws::AmazonS3>, region: Option<String>, http: HttpClient) -> Self {
-        let ops = S3Delete::new(Arc::clone(&inner), region, http);
-        Self { inner, ops }
-    }
-}
-
-impl std::fmt::Display for S3CreateOnly {
+impl<S: ObjectStore> std::fmt::Display for CreateOnlyStore<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.inner)
     }
 }
 
 #[async_trait::async_trait]
-impl ObjectStore for S3CreateOnly {
+impl<S: ObjectStore> ObjectStore for CreateOnlyStore<S> {
     async fn put_opts(&self, l: &Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
         self.inner.put_opts(l, p, o).await
     }
     async fn put_multipart_opts(&self, l: &Path, _o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        Ok(Box::new(self.ops.begin_create_only(l).await?))
+        self.ops.begin_create_only(l).await
     }
     async fn get_opts(&self, l: &Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
         self.inner.get_opts(l, o).await
@@ -743,7 +717,7 @@ mod tests {
         let url = Url::parse("s3://bucket/prefix").unwrap();
         let http = SharedHttp::default();
         let opts = vec![("aws_region".to_string(), "us-west-2".to_string())];
-        parse_url_opts_retry_on(&url, opts, Some(Duration::from_secs(7)), None, None, http.clone()).expect("builds");
+        open_store_on(&url, opts, Some(Duration::from_secs(7)), None, None, http.clone()).map(|_| ()).expect("builds");
         assert_eq!(http.connect_timeout().as_deref(), Some("7s"));
     }
 
@@ -807,11 +781,11 @@ mod tests {
                 (ObjectStoreScheme::MicrosoftAzure, "path"),
             ),
             (
-                "az://account/container",
+                "az://container",
                 (ObjectStoreScheme::MicrosoftAzure, ""),
             ),
             (
-                "az://account/container/path",
+                "az://container/path",
                 (ObjectStoreScheme::MicrosoftAzure, "path"),
             ),
             (
@@ -1181,7 +1155,7 @@ pub(crate) mod slack_tests {
             pub asked: Mutex<Vec<(String, String, Option<String>)>>,
         }
         /// The S3 store GlideFS builds, pointed at the fake.
-        pub fn store(addr: std::net::SocketAddr) -> super::super::S3CreateOnly {
+        pub fn store(addr: std::net::SocketAddr) -> super::super::CreateOnlyStore<object_store::aws::AmazonS3> {
             let http = super::super::SharedHttp::default();
             let store = object_store::aws::AmazonS3Builder::new()
                 .with_region("eu-west-1")
@@ -1193,7 +1167,9 @@ pub(crate) mod slack_tests {
                 .with_secret_access_key("secret")
                 .build()
                 .unwrap();
-            super::super::S3CreateOnly::new(Arc::new(store), Some("eu-west-1".into()), http.client().expect("the store built a client"))
+            let store = Arc::new(store);
+            let ops = crate::store_ops::StoreOps::S3(super::super::S3Delete::new(Arc::clone(&store), Some("eu-west-1".into()), http.client().expect("the store built a client")));
+            super::super::CreateOnlyStore { inner: store, ops }
         }
         pub async fn serve(fake: Arc<Fake>) -> std::net::SocketAddr {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1263,7 +1239,8 @@ pub(crate) mod slack_tests {
     async fn the_multipart_completion_is_create_only() {
         let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), size: Default::default(), staged: Default::default(), asked: Default::default() });
         let addr = fake_mp::serve(Arc::clone(&fake)).await;
-        let d = s3_at(&format!("http://{addr}"));
+        use crate::metastore::CreateOnlyMultipart;
+        let d = StoreOps::S3(s3_at(&format!("http://{addr}")));
         let key = Path::from("probe/mp");
         assert!(d.complete_create_only(&key, bytes::Bytes::from_static(b"x")).await.unwrap(), "an absent key is created");
         assert!(!d.complete_create_only(&key, bytes::Bytes::from_static(b"y")).await.unwrap(), "a present key is refused");
@@ -1295,12 +1272,29 @@ pub(crate) mod slack_tests {
 
     /// Against real S3 (`BEYOND_S3_TEST_BUCKET`, ambient AWS credentials; a live test outside the gate, run with `-- --ignored`): a delete at a
     /// stale ETag is refused and leaves the object, and at the current one removes it.
+    /// Azure and Google open with conditional operations, and an option of theirs that is misspelled is refused by name.
+    #[test]
+    fn azure_and_google_open_and_refuse_a_misspelled_option() {
+        let opts = |o: &[(&str, &str)]| o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let azure = opts(&[("azure_storage_account_name", "acct"), ("azure_storage_account_key", "a2V5"), ("aws_region", "x")]);
+        let google = opts(&[("google_service_account_key", r#"{"disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}"#)]);
+        for (url, good, bad) in [("az://box/p", &azure, "azure_account_nam"), ("https://acct.blob.core.windows.net/box/p", &azure, "azure_x"), ("gs://bk/p", &google, "google_x")] {
+            let url: Url = url.parse().unwrap();
+            let opened = open_store(&url, good.clone(), None, None, None).unwrap_or_else(|e| panic!("{url}: {e}"));
+            opened.required_ops().unwrap();
+            assert_eq!(opened.path.as_ref(), "p", "{url}");
+            let with_bad = good.iter().cloned().chain(opts(&[(bad, "v")])).collect::<Vec<_>>();
+            let err = open_store(&url, with_bad, None, None, None).err().expect("a misspelled option is refused");
+            assert!(err.to_string().contains(bad), "{err}");
+        }
+    }
+
     /// A store with no conditional DELETE is refused where its caller is built (the daemon, the collector, every CLI), not at its first delete.
     #[test]
     fn a_store_with_no_conditional_delete_is_refused_at_construction() {
         for u in ["memory:///", "file:///tmp/glidefs-no-such-store"] {
             let url: Url = u.parse().unwrap();
-            let err = required_cond_delete(&url, std::iter::empty::<(String, String)>(), None, None).err().expect("a store with no conditional DELETE is refused");
+            let err = open_store(&url, std::iter::empty::<(String, String)>(), None, None, None).unwrap().required_ops().err().expect("a store with no conditional DELETE is refused");
             assert!(err.to_string().contains("no conditional DELETE"), "{u}: {err}");
         }
     }
@@ -1312,7 +1306,7 @@ pub(crate) mod slack_tests {
         let bucket = std::env::var("BEYOND_S3_TEST_BUCKET").expect("BEYOND_S3_TEST_BUCKET");
         let url: Url = format!("s3://{bucket}/glidefs-cond-delete").parse().unwrap();
         let (store, base) = parse_url_opts(&url, std::iter::empty::<(String, String)>(), None, None).unwrap();
-        let d = s3_conditional_delete(&url, std::iter::empty::<(String, String)>(), None, None).unwrap().expect("an S3 url");
+        let d = open_store(&url, std::iter::empty::<(String, String)>(), None, None, None).unwrap().required_ops().expect("an S3 url");
         let key = base.child("probe");
         let first = store.put_opts(&key, "one".into(), PutOptions { mode: PutMode::Overwrite, ..Default::default() }).await.unwrap().e_tag.unwrap();
         let second = store.put_opts(&key, "two".into(), PutOptions { mode: PutMode::Overwrite, ..Default::default() }).await.unwrap().e_tag.unwrap();

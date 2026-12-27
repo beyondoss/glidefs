@@ -7,7 +7,6 @@ use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::block::write_cache::{WriteCache, WriteCacheConfig};
 use crate::config::Settings;
-use crate::parse_object_store::parse_url_opts;
 use anyhow::{Context, Result};
 use oci_registry::{Credentials, RegistryClient};
 use std::path::PathBuf;
@@ -41,24 +40,12 @@ pub async fn run_push(
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let cond_delete = crate::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Load target manifest from S3 ---

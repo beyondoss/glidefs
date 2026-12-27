@@ -11,6 +11,7 @@ mod oci;
 mod head;
 mod metastore;
 mod parse_object_store;
+mod store_ops;
 mod sd_notify;
 mod storage_compatibility;
 mod task;

@@ -39,10 +39,10 @@ pub async fn run_orphan(config_path: PathBuf, list: bool, purge: Option<String>,
     let settings = Settings::from_file(&config_path).with_context(|| format!("Failed to load config from {}", config_path.display()))?;
     let url: url::Url = settings.storage.url.parse()?;
     let env = settings.cloud_provider_env_vars();
-    let (object_store, path) = crate::parse_object_store::parse_url_opts(&url, env.clone().into_iter(), Some(settings.storage.connect_timeout()), Some(settings.storage.request_timeout()))?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path) = (opened.store, opened.path);
     let meta = crate::metastore::open(&settings.metastore.clone().unwrap_or_default(), &url, env, Some(settings.storage.connect_timeout()), Some(settings.storage.request_timeout())).await?;
-    let cond_delete = crate::parse_object_store::required_cond_delete(&url, settings.cloud_provider_env_vars().into_iter(), Some(settings.storage.connect_timeout()), Some(settings.storage.request_timeout()))?;
     let store_of = |pool: &str| ContentStore::new(Arc::clone(&object_store), &format!("{path}/exports/{pool}"), Arc::clone(&cond_delete)).with_metastore(Some(Arc::clone(&meta)));
     match (list, purge) {
         (true, None) => {

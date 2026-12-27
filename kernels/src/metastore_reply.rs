@@ -17,6 +17,11 @@
 //!   readback decision: present is `ConditionFailed`, absent is `Deleted`, unreadable is `Other`. The trait reports the fact; the caller's kernel
 //!   decides whether to re-create (an inc tomb is; a snapshot must not be, D26 DIS-1).
 //!
+//! * [`refused_delete`]: a conditional delete refused on its version while the key reads back absent is done (Azure and SeaweedFS answer 412 for
+//!   an absent key where S3 answers 404); present, it is a refusal; unreadable, it is no answer, never "gone".
+//! * [`generation_condition`]: the condition a version label becomes on Google Cloud Storage. It is never 0, which there means "only if the
+//!   object is absent": a label that is no generation becomes one no object has.
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_metastore_other_is_rejected` (an unknown failure is read as
 //! "not applied": red on `thm_only_a_definite_answer_is_a_reply`), `mut_metastore_deleted_is_exists` (red on `thm_a_concurrent_delete_is_never_a_refusal`).
 
@@ -148,6 +153,45 @@ pub fn refused_create(r: Readback) -> (a: Answer)
             { Answer::ConditionFailed }
         },
         Readback::Unreadable => Answer::Other,
+    }
+}
+
+/// What a conditional delete refused on its version means once the key was read back.
+pub fn refused_delete(r: Readback) -> (a: Answer)
+    ensures
+        r == Readback::Present ==> verdict_spec(Call::DeleteIf, a) == Verdict::Rejected,
+        r == Readback::Absent ==> verdict_spec(Call::DeleteIf, a) == Verdict::Applied,
+        r == Readback::Unreadable ==> verdict_spec(Call::DeleteIf, a) == Verdict::Ambiguous,
+{
+    match r {
+        Readback::Present => Answer::ConditionFailed,
+        Readback::Absent => Answer::Absent,
+        Readback::Unreadable => {
+            #[cfg(not(feature = "mut_refused_delete_unread_is_gone"))]
+            { Answer::Other }
+            #[cfg(feature = "mut_refused_delete_unread_is_gone")]
+            { Answer::Absent }
+        },
+    }
+}
+
+/// A generation no object has: Google's are microsecond timestamps.
+pub const NO_GENERATION: u64 = 1;
+
+/// The generation to condition on for a version label (`None`: the label is no number).
+pub fn generation_condition(label: Option<u64>) -> (g: u64)
+    ensures
+        g != 0,
+        g == (match label { Some(n) => if n != 0 { n } else { NO_GENERATION }, None => NO_GENERATION }),
+{
+    match label {
+        Some(n) => {
+            #[cfg(not(feature = "mut_generation_zero_kept"))]
+            { if n != 0 { n } else { NO_GENERATION } }
+            #[cfg(feature = "mut_generation_zero_kept")]
+            { n }
+        },
+        None => NO_GENERATION,
     }
 }
 

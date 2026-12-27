@@ -19,5 +19,6 @@ pub mod cli;
 pub mod head;
 pub mod metastore;
 pub mod parse_object_store;
+pub mod store_ops;
 #[cfg(feature = "test-utils")]
 mod storage_compatibility;

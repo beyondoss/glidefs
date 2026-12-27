@@ -4,7 +4,8 @@
 use super::backend::{ConditionalDelete, ContractStore, MultipartCreate};
 use super::spec::*;
 use async_trait::async_trait;
-use glidefs::parse_object_store::{S3Delete, s3_conditional_delete};
+use glidefs::parse_object_store::open_store;
+use glidefs::store_ops::StoreOps;
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AwsAuthorizer};
 use object_store::path::Path;
@@ -54,7 +55,7 @@ impl ContractStore for Counted {
     }
 }
 
-struct S3Cd(S3Delete);
+struct S3Cd(Arc<StoreOps>);
 #[async_trait]
 impl ConditionalDelete for S3Cd {
     async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
@@ -87,7 +88,7 @@ pub fn s3(bucket: &str, run: &str) -> (Arc<dyn ObjectStore>, Arc<dyn Conditional
         }
     }
     let store = b.build().expect("the S3 store");
-    let cd = s3_conditional_delete(&url, s3_options(), None, None).expect("the production conditional delete").expect("an S3 url");
+    let cd = open_store(&url, s3_options(), None, None, None).expect("the production store").required_ops().expect("an S3 url");
     (Arc::new(store), Arc::new(S3Cd(cd)), Path::from(format!("glidefs-store-contract/{run}")))
 }
 
@@ -229,4 +230,52 @@ impl glidefs::metastore::dynamo::DdbApi for CountedApi {
         self.budget.spend();
         self.inner.call(target, body).await
     }
+}
+
+/// Where the any-provider legs run: `GLIDEFS_STORE_TEST_URL` (`az://container`, `gs://bucket`, `s3://bucket`) under `under`, with the options of
+/// `GLIDEFS_STORE_TEST_OPTIONS` (a JSON object, the keys `[azure]`, `[gcp]` and `[aws]` give with their prefix).
+pub fn cloud_target(under: &str) -> (url::Url, Vec<(String, String)>) {
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"));
+    let url = format!("{}/glidefs-store-contract/{under}", env("GLIDEFS_STORE_TEST_URL").trim_end_matches('/')).parse().expect("a store URL");
+    let options: std::collections::BTreeMap<String, String> = serde_json::from_str(&env("GLIDEFS_STORE_TEST_OPTIONS")).expect("a JSON object of strings");
+    (url, options.into_iter().collect())
+}
+
+/// The production create-only upload as the suite's multipart create.
+pub struct OpsMp(pub Arc<StoreOps>);
+
+#[async_trait]
+impl MultipartCreate for OpsMp {
+    async fn create(&self, key: &Path, bytes: Vec<u8>) -> Outcome {
+        let mut upload = match self.0.begin_create_only(key).await {
+            Ok(u) => u,
+            Err(object_store::Error::AlreadyExists { .. }) => return Outcome::Reply(Reply::AlreadyExists),
+            Err(_) => return Outcome::Ambiguous,
+        };
+        if upload.put_part(bytes.into()).await.is_err() {
+            let _ = upload.abort().await;
+            return Outcome::Ambiguous;
+        }
+        match upload.complete().await {
+            Ok(object_store::PutResult { e_tag: Some(etag), .. }) => Outcome::Reply(Reply::PutOk { etag }),
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                let _ = upload.abort().await;
+                Outcome::Reply(Reply::AlreadyExists)
+            }
+            _ => Outcome::Ambiguous,
+        }
+    }
+}
+
+/// The production store and operations of the any-provider leg, one attempt per call as [`s3`]'s.
+pub fn cloud(run: &str) -> (Arc<dyn ObjectStore>, Arc<StoreOps>, Path) {
+    let (url, options) = cloud_target(run);
+    let retry = object_store::RetryConfig { max_retries: 0, ..Default::default() };
+    let opened = open_store(&url, options, None, None, Some(retry)).expect("the production store");
+    let ops = opened.required_ops().expect("a provider with conditional operations");
+    (opened.store, ops, opened.path)
+}
+
+pub fn cond_delete(ops: Arc<StoreOps>) -> Arc<dyn ConditionalDelete> {
+    Arc::new(S3Cd(ops))
 }

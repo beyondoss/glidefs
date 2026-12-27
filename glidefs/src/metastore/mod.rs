@@ -275,7 +275,7 @@ pub async fn open(
             let mut url = storage_url.clone();
             let path = format!("{}/metastore", url.path().trim_end_matches('/'));
             url.set_path(&path);
-            Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
+            Ok(Arc::new(objects::ObjectMetaStore::open(&url, options, connect_timeout, request_timeout)?))
         }
         MetaStoreConfig::Dynamodb { .. } => {
             let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
@@ -300,7 +300,7 @@ fn ddb_store(
     let mut url = storage_url.clone();
     let path = format!("{}/metastore", url.path().trim_end_matches('/'));
     url.set_path(&path);
-    let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
+    let s3 = Arc::new(objects::ObjectMetaStore::open(&url, options.clone(), connect_timeout, request_timeout)?);
     dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)
 }
 
