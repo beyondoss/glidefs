@@ -224,11 +224,11 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum MetastoreCommand {
-    /// Pair the configured DynamoDB table with this pool's S3 metastore (run once, before the first `glidefs run`).
+    /// Pair the configured table (DynamoDB, Firestore) with this pool's bucket (run once, before the first `glidefs run`).
     ///
     /// Writes the pairing sentinel to the table and to the storage URL's `metastore/store.pair`. Idempotent: a re-run on the same pair changes
     /// nothing, and a re-run after a crash between the two writes completes the missing one. Refuses (non-zero, reason on stderr) a table or pool
-    /// already paired to something else, a pool whose head store is not empty, and a config that is not `backend = "dynamodb"`.
+    /// already paired to something else, a pool whose head store is not empty, and a config whose backend is the bucket.
     Pair {
         /// Config file (storage URL, credentials and `[metastore]`)
         #[arg(short, long)]
