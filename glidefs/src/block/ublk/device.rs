@@ -1711,6 +1711,8 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                     keepalive: Some(Box::new(crate::block::handler::ZcWriteHold::new(claims, gate, promoted))),
                                 };
                             }
+                            // No room on the disk: the deferred path waits for it.
+                            Err(crate::block::error::CommandError::NoSpace) => drop(gate),
                             Err(crate::block::error::CommandError::BlockEvicted) => {
                                 // A flush evicted a (sub-block) block out from
                                 // under us — eviction doesn't take the rotation
