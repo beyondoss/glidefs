@@ -21,7 +21,7 @@ use crate::block::volume_manifest::{VerifiedManifest, VolumeManifest};
 use crate::block::wal::WalPurge;
 use crate::block::write_cache::{CacheError, CutIndex, SnapshotResult, WriteCache, WriteCacheConfig};
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
-use crate::config::ExportConfig;
+use crate::config::{ExportConfig, FlushMode};
 use crate::task::{self, spawn_supervised};
 use std::time::Instant;
 use futures::StreamExt;
@@ -31,7 +31,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use dashmap::DashMap;
@@ -1352,7 +1352,7 @@ async fn run_flush_supervisor(
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<ExportMetrics>,
     flush_semaphore: Option<Arc<tokio::sync::Semaphore>>,
-    flush_threshold: usize,
+    flush_threshold: Arc<AtomicUsize>,
     compaction_cooldown: u64,
 ) {
     let supervisor_metrics = Arc::clone(&metrics);
@@ -1367,6 +1367,7 @@ async fn run_flush_supervisor(
         let inner_shutdown = inner_shutdown_rx.clone();
         let inner_metrics = Arc::clone(&metrics);
         let flush_semaphore = flush_semaphore.clone();
+        let flush_threshold = Arc::clone(&flush_threshold);
         let export_name = export_name.clone();
         async move {
             flush_scheduler(
@@ -4294,7 +4295,7 @@ impl ExportRouter {
         };
 
         // Resolve per-export flush_threshold: export config > global default.
-        // 0 = manual mode (no auto-flush).
+        // 0 = manual mode (no auto-flush). The handler holds the live value and the scheduler shares it (`set_flush_mode`).
         let flush_threshold = config.flush_threshold_or(self.default_flush_threshold);
 
         // Cooldown compaction window (flush cycles). 0 = disabled (default).
@@ -4366,7 +4367,7 @@ impl ExportRouter {
                 flush_shutdown_rx,
                 Arc::clone(&metrics),
                 self.flush_semaphore.clone(),
-                flush_threshold,
+                handler.flush_threshold_cell(),
                 compaction_cooldown,
             ),
         );
@@ -6745,6 +6746,44 @@ impl ExportRouter {
         state.readonly = false;
         state.handler.set_readonly(false);
         info!("Export '{}' promoted to read-write", name);
+        Ok(())
+    }
+
+    /// Switch a served export between background upload and drain-only while it runs. **Idempotent.**
+    ///
+    /// The mode is written to the head's definition first (the `W-resize` compare-and-swap, which every later open reads), then the
+    /// live threshold changes. A failure of the write leaves the live mode as it was; a write that landed but could not be confirmed
+    /// (no answer, and the read after it failed) leaves the head ahead of the live mode until the request is repeated.
+    ///
+    /// Holds the name as a resize does (`export_lifecycle::lifecycle_gate`): resize, attach, detach, purge, promote and another switch
+    /// are refused `Resizing` meanwhile, and a handoff waits for it.
+    pub async fn set_flush_mode(self: &Arc<Self>, name: &str, mode: FlushMode) -> Result<(), RouterError> {
+        validate_export_name(name)?;
+        let _set = self.export_set_changing().await;
+        let _claim = self.claim_for_resize(name)?;
+        let served = self.exports.get(name).map(|e| (Arc::clone(&e.value().cache), Arc::clone(&e.value().handler)));
+        let Some((cache, handler)) = served else {
+            use glidefs_kernels::detach_handoff::Loc;
+            return Err(match self.loc_of(name) {
+                Loc::Closing | Loc::Stranded => RouterError::Detaching(name.to_string()),
+                _ => RouterError::ExportNotFound(name.to_string()),
+            });
+        };
+        let (g, l) = cache.held_token();
+        let token = crate::block::fence::compose_token(g, l);
+        let handle = cache.head_handle().ok_or_else(|| RouterError::Fenced { name: name.to_string(), op: "flush-mode", generation: g, lease_revision: l })?;
+        let store = |e: crate::head::Error| RouterError::ContentStore(e.into());
+        // Also for a repeat that writes nothing: a writer that was fenced out or purged is never told the mode is set.
+        handle.holds(token).await.map_err(store)?;
+        let read = handle.read_stored().await.map_err(store)?.ok_or_else(|| store(crate::head::Error::Gone))?;
+        let mut config: ExportConfig = serde_json::from_slice(&read.body.def)?;
+        config.set_flush_mode(mode);
+        let def = def_bytes(&config);
+        if def != read.body.def {
+            handle.resize(token, def).await.map_err(store)?;
+        }
+        handler.set_flush_threshold(config.flush_threshold_or(self.default_flush_threshold));
+        info!(export = %name, mode = mode.as_str(), "flush mode set");
         Ok(())
     }
 

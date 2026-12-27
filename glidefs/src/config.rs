@@ -396,6 +396,23 @@ pub struct NbdConfig {
     pub nbd_dead_conn_timeout: Option<u32>,
 }
 
+/// Whether an export uploads in the background (`Auto`) or only on drain, snapshot and pressure flush (`Manual`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlushMode {
+    Auto,
+    Manual,
+}
+
+impl FlushMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// Configuration for a single NBD export (virtual block device).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -498,6 +515,15 @@ impl ExportConfig {
     /// Get the block size, falling back to the provided default.
     pub fn block_size_or(&self, default: usize) -> usize {
         self.block_size.unwrap_or(default)
+    }
+
+    /// Record `mode` in the definition. `auto` also drops a `flush_threshold` of 0, which would keep the export manual; it does not
+    /// override a node whose default threshold is 0.
+    pub fn set_flush_mode(&mut self, mode: FlushMode) {
+        self.flush_mode = Some(mode.as_str().to_string());
+        if mode == FlushMode::Auto {
+            self.flush_threshold = self.flush_threshold.filter(|t| *t != 0);
+        }
     }
 
     /// Resolve flush_threshold: export override > global default > compile-time default.

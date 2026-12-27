@@ -65,7 +65,7 @@ async fn export(name: &str) -> Export {
         rx,
         Arc::new(ExportMetrics::new()),
         None,
-        DEFAULT_FLUSH_THRESHOLD,
+        Arc::new(std::sync::atomic::AtomicUsize::new(DEFAULT_FLUSH_THRESHOLD)),
         0,
     ));
     tokio::time::sleep(Duration::from_millis(10)).await;

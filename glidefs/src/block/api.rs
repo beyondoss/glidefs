@@ -14,7 +14,7 @@ use crate::block::metrics::prometheus_header;
 use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
 use crate::block::router::{AttachHold, ExportInfo, ExportRouter, PendingLive, RouterError, UnsavedAttempt};
-use crate::config::{ExportConfig, ExportKind};
+use crate::config::{ExportConfig, ExportKind, FlushMode};
 use crate::task;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -104,6 +104,13 @@ pub struct CreateVolumeRequest {
 enum Intent {
     Create,
     Attach,
+}
+
+/// Body of POST /api/exports/{name}/flush-mode.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlushModeRequest {
+    pub mode: FlushMode,
 }
 
 /// Optional request body for POST /api/exports/{name}/snapshot.
@@ -1493,6 +1500,27 @@ where
             }
         }
 
+        // POST /api/exports/{name}/flush-mode?pool=&inc= - switch a served export between background upload and drain-only. Idempotent.
+        (Method::POST, ["api", "exports", name, "flush-mode"]) => {
+            let body = match req.into_body().collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let mode = match serde_json::from_slice::<FlushModeRequest>(&body) {
+                Ok(r) => r.mode,
+                Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {e}"))),
+            };
+            let router = Arc::clone(&router);
+            let name = name.to_string();
+            // Run to completion if the client goes away, so the live mode does not stay behind a head already written.
+            match tokio::spawn(async move { router.set_flush_mode(&name, mode).await.map_err(|e| (name, e)) }).await {
+                Ok(Ok(())) => json_response(StatusCode::OK, &ApiResponse::success(format!("flush mode is {}", mode.as_str()))),
+                Ok(Err((_, e @ RouterError::Resizing(_)))) => resize_retry_response(&e),
+                Ok(Err((name, e))) => refusal(&name, e),
+                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("flush-mode task failed: {e}")),
+            }
+        }
+
         // POST /api/exports/{name}/drain - Drain export to S3
         (Method::POST, ["api", "exports", name, "drain"]) => {
             match router.drain_export(name).await {
@@ -2689,6 +2717,215 @@ mod tests {
         write_block(router, PAST_SMALL, 0x22).await;
         assert_block(router, PAST_SMALL, 0x22).await;
         router.drain_export("vol1").await.expect("the holder still publishes");
+    }
+
+    // =========================================================================
+    // flush-mode: switched while the export is served
+    // =========================================================================
+
+    const MANUAL_5: &str = r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1, "flush_mode": "manual", "flush_threshold": 5}"#;
+    const AUTO_5: &str = r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1, "flush_threshold": 5}"#;
+    const TO_AUTO: &str = r#"{"mode": "auto"}"#;
+    const TO_MANUAL: &str = r#"{"mode": "manual"}"#;
+
+    async fn flush_mode_volume(temp: &TempDir, store: Arc<dyn object_store::ObjectStore>, body: &str) -> Arc<ExportRouter> {
+        let router = create_test_router_with_store(temp, store).await;
+        let created = request(&router, Method::PUT, "/api/exports/vol1", Some(body)).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        router
+    }
+
+    async fn switch(router: &Arc<ExportRouter>, body: &str) -> (StatusCode, String) {
+        let resp = request(router, Method::POST, "/api/exports/vol1/flush-mode", Some(body)).await;
+        let status = resp.status();
+        let text = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// Ten blocks from `first`, twice the threshold.
+    async fn write_ten(router: &Arc<ExportRouter>, first: u64, byte: u8) {
+        for i in first..first + 10 {
+            write_block(router, i * 128 * 1024, byte).await;
+        }
+    }
+
+    async fn dirty(router: &Arc<ExportRouter>) -> u64 {
+        router.get_export_metrics("vol1").await.expect("attached").dirty_blocks.unwrap()
+    }
+
+    async fn assert_uploads(router: &Arc<ExportRouter>) {
+        for _ in 0..500 {
+            if dirty(router).await == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("auto mode: {} blocks still dirty after 10 s", dirty(router).await);
+    }
+
+    async fn assert_holds_dirty(router: &Arc<ExportRouter>, at_least: u64) {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let got = dirty(router).await;
+        assert!(got >= at_least, "manual mode uploaded: {got} dirty, want {at_least}");
+    }
+
+    async fn head_def(store: &Arc<dyn object_store::ObjectStore>) -> (Option<String>, String) {
+        let key = object_store::path::Path::from(format!("test/exports/vol1/{}", crate::head::key_of("vol1")));
+        let got = store.get(&key).await.unwrap();
+        let etag = got.meta.e_tag.clone().expect("an etag");
+        let (_, body) = crate::head::decode("vol1", &got.bytes().await.unwrap()).expect("a head");
+        let def: ExportConfig = serde_json::from_slice(&body.def).unwrap();
+        (def.flush_mode, etag)
+    }
+
+    fn memory() -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(object_store::memory::InMemory::new())
+    }
+
+    #[tokio::test]
+    async fn switching_to_auto_uploads_what_is_dirty_with_no_further_write() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store.clone(), MANUAL_5).await;
+        write_ten(&router, 0, 0x11).await;
+        assert_holds_dirty(&router, 10).await;
+
+        let (status, body) = switch(&router, TO_AUTO).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_uploads(&router).await;
+        assert_eq!(head_def(&store).await.0.as_deref(), Some("auto"));
+        assert_block(&router, 9 * 128 * 1024, 0x11).await;
+    }
+
+    #[tokio::test]
+    async fn switching_to_manual_stops_uploads_and_a_drain_still_works() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store.clone(), AUTO_5).await;
+        let (status, body) = switch(&router, TO_MANUAL).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        write_ten(&router, 0, 0x22).await;
+        assert_holds_dirty(&router, 10).await;
+        assert_eq!(head_def(&store).await.0.as_deref(), Some("manual"));
+        router.drain_export("vol1").await.unwrap();
+        assert_eq!(dirty(&router).await, 0);
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_switch_writes_nothing() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store.clone(), AUTO_5).await;
+        assert_eq!(switch(&router, TO_MANUAL).await.0, StatusCode::OK);
+        let first = head_def(&store).await;
+        assert_eq!(switch(&router, TO_MANUAL).await.0, StatusCode::OK);
+        assert_eq!(head_def(&store).await, first);
+    }
+
+    /// An explicit threshold of 0 is manual too: `auto` drops it.
+    #[tokio::test]
+    async fn auto_drops_a_zero_threshold() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store, r#"{"size_gb": 0.01, "flush_threshold": 0}"#).await;
+        assert_eq!(switch(&router, TO_AUTO).await.0, StatusCode::OK);
+        let def = router.read_definition("vol1", "vol1").await.unwrap().unwrap();
+        assert_eq!((def.flush_mode.as_deref(), def.flush_threshold), (Some("auto"), None));
+    }
+
+    #[tokio::test]
+    async fn the_switched_mode_survives_a_restart_a_resize_and_a_reattach() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store.clone(), AUTO_5).await;
+        assert_eq!(switch(&router, TO_MANUAL).await.0, StatusCode::OK);
+        write_ten(&router, 0, 0x11).await;
+
+        // Restart: the definition is the head's, and recovered dirty blocks are not uploaded.
+        router.stop_flush_schedulers().await;
+        drop(router);
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let config = router.read_definition("vol1", "vol1").await.unwrap().expect("a head");
+        assert_eq!(router.boot_recover(config).await, glidefs_kernels::export_lifecycle::Fate::Serve);
+        assert_holds_dirty(&router, 10).await;
+
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        write_ten(&router, 10, 0x22).await;
+        assert_holds_dirty(&router, 10).await;
+
+        // Re-attach: a PUT that names no mode takes the recorded one.
+        let uri = format!("/api/exports/vol1?{}", attach_q(&router, "vol1", "vol1").await);
+        router.detach_export("vol1").await.unwrap();
+        let attached = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+        assert!(attached.status().is_success(), "{}", attached.status());
+        write_ten(&router, 20, 0x33).await;
+        assert_holds_dirty(&router, 10).await;
+        assert_eq!(head_def(&store).await.0.as_deref(), Some("manual"));
+
+        // And back: auto survives the same resize path.
+        assert_eq!(switch(&router, TO_AUTO).await.0, StatusCode::OK);
+        assert_uploads(&router).await;
+        router.stop_flush_schedulers().await;
+        drop(router);
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let config = router.read_definition("vol1", "vol1").await.unwrap().expect("a head");
+        assert_eq!(router.boot_recover(config).await, glidefs_kernels::export_lifecycle::Fate::Serve);
+        write_ten(&router, 30, 0x44).await;
+        assert_uploads(&router).await;
+    }
+
+    #[tokio::test]
+    async fn a_flush_mode_request_that_cannot_apply_is_refused() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store.clone(), AUTO_5).await;
+        let before = head_def(&store).await;
+        for body in [r#"{"mode": "off"}"#, r#"{"mode": "Manual"}"#, r#"{}"#, r#"{"mode": "manual", "x": 1}"#, ""] {
+            assert_eq!(switch(&router, body).await.0, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let stale = format!("/api/exports/vol1/flush-mode?pool=vol1&inc={}", inc_hex(1));
+        let resp = request_raw(&router, Method::POST, &stale, Some(TO_MANUAL)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("stale_record:"));
+        assert!(matches!(router.set_flush_mode("absent", FlushMode::Manual).await, Err(RouterError::ExportNotFound(_))));
+        assert_eq!(head_def(&store).await, before, "a refusal writes nothing");
+    }
+
+    /// A writer another node replaced is refused, for a change and for a repeat of the mode it already has.
+    #[tokio::test]
+    async fn a_replaced_holders_switch_is_refused() {
+        let shared = memory();
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = flush_mode_volume(&temp_a, shared.clone(), AUTO_5).await;
+        let q = attach_q(&node_a, "vol1", "vol1").await;
+        let node_b = create_test_router_with_store(&temp_b, shared.clone()).await;
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
+        let taken = request_raw(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 2}"#)).await;
+        assert!(taken.status().is_success(), "{}", taken.status());
+        let before = head_def(&shared).await;
+        for body in [TO_MANUAL, TO_AUTO] {
+            let (status, answer) = switch(&node_a, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        }
+        assert_eq!(head_def(&shared).await, before);
+    }
+
+    /// The head write fails: the answer is an error, both the recorded and the live mode stay, and the request repeated applies.
+    #[tokio::test]
+    async fn a_switch_that_cannot_be_recorded_changes_nothing_and_a_retry_applies_it() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let shared: Arc<dyn object_store::ObjectStore> = store.clone();
+        let router = flush_mode_volume(&temp, shared.clone(), MANUAL_5).await;
+        write_ten(&router, 0, 0x11).await;
+
+        store.set_fail(true);
+        let (status, body) = switch(&router, TO_AUTO).await;
+        assert!(status.is_server_error(), "{status}: {body}");
+        store.set_fail(false);
+        assert_eq!(head_def(&shared).await.0.as_deref(), Some("manual"));
+        assert_holds_dirty(&router, 10).await;
+
+        let (status, body) = switch(&router, TO_AUTO).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_uploads(&router).await;
     }
 
     /// Red on the base: the reopen dropped the token, was refused `ManifestFenced`, answered 500 and left the volume detached. Red under
