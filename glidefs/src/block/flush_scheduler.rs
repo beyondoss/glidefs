@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rand::Rng;
@@ -78,11 +79,17 @@ async fn flush_and_sync(
     metrics: &ExportMetrics,
     flush_backoff: &mut Duration,
     last_flush_failure: &mut Option<tokio::time::Instant>,
+    flush_threshold: &AtomicUsize,
 ) -> Option<FlushResult> {
     // Hold flush_lock for the atomic flush_packs cycle so any caller
     // that needs a serialization point (e.g. snapshot, drain) can wait
     // by acquiring the same lock.
     let _flush_guard = cache.flush_lock().lock().await;
+    // Manual mode starts no upload. Read under the lock, after every wait (backoff, semaphore, a drain holding the lock), so a switch
+    // to manual during one of them is honoured.
+    if flush_threshold.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
 
     match cache
         .flush_packs(content_store, pack_index_cache, volume_manifest, Some(clean_cache))
@@ -203,7 +210,7 @@ pub async fn flush_scheduler(
     mut shutdown: watch::Receiver<bool>,
     metrics: Arc<ExportMetrics>,
     flush_semaphore: Option<Arc<tokio::sync::Semaphore>>,
-    flush_threshold: usize,
+    flush_threshold: Arc<AtomicUsize>,
     compaction_cooldown: u64,
 ) {
     info!("flush scheduler started");
@@ -280,7 +287,7 @@ pub async fn flush_scheduler(
         // (`flush_threshold == 0`) means the operator drives drains explicitly
         // and would be surprised by a startup auto-flush — see the regression
         // test `test_manual_mode_export_no_auto_flush`.
-        if flush_threshold > 0 {
+        if flush_threshold.load(Ordering::SeqCst) > 0 {
             flush_notify.notify_one();
         }
     }
@@ -366,7 +373,7 @@ pub async fn flush_scheduler(
                 {
                     if let Some(result) = flush_and_sync(
                         &cache, &content_store, &pack_index_cache, &volume_manifest,
-                        &clean_cache, &metrics, &mut flush_backoff, &mut last_flush_failure,
+                        &clean_cache, &metrics, &mut flush_backoff, &mut last_flush_failure, &flush_threshold,
                     ).await {
                         metrics.record_s3_put_latency(start.elapsed());
                         packs_uploaded = result.packs_uploaded;
@@ -501,7 +508,7 @@ pub async fn flush_scheduler(
                     if should_retry
                         && let Some(result) = flush_and_sync(
                             &cache, &content_store, &pack_index_cache, &volume_manifest,
-                            &clean_cache, &metrics, &mut flush_backoff, &mut last_flush_failure,
+                            &clean_cache, &metrics, &mut flush_backoff, &mut last_flush_failure, &flush_threshold,
                         ).await
                             && result.manifest_conflict
                         {
@@ -546,7 +553,7 @@ mod tests {
         GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
 
     /// Object store that can toggle PUT failures for testing backoff.
@@ -817,7 +824,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -874,7 +881,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -957,7 +964,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                DEFAULT_FLUSH_THRESHOLD, // auto-flush mode — startup must self-trigger
+                Arc::new(AtomicUsize::new(DEFAULT_FLUSH_THRESHOLD)), // auto-flush mode — startup must self-trigger
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -1029,7 +1036,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // manual mode — scheduler must NOT auto-fire flush_notify
+                Arc::new(AtomicUsize::new(0)), // manual mode — scheduler must NOT auto-fire flush_notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -1091,7 +1098,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -1138,6 +1145,53 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
+    /// A switch to manual after a failed flush: neither the retry timer nor a notify left from before starts another upload, and the
+    /// switch back resumes.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_flush_is_not_retried_in_manual_mode() {
+        let failing_s3 = Arc::new(FailingObjectStore::new());
+        let (cache, content_store, pack_index_cache, volume_manifest, flush_notify, shutdown_rx, shutdown_tx, metrics, clean_cache, _temp) =
+            test_scheduler_components_with_store(failing_s3.clone() as _).await;
+        failing_s3.set_fail_puts(true); // after the head exists
+        for i in 0..DEFAULT_FLUSH_THRESHOLD {
+            cache.write(i as u64 * 128 * 1024, &[0xBB; 128 * 1024]).unwrap();
+        }
+        let threshold = Arc::new(AtomicUsize::new(DEFAULT_FLUSH_THRESHOLD));
+        let (seen_cache, seen_metrics, notify) = (Arc::clone(&cache), Arc::clone(&metrics), Arc::clone(&flush_notify));
+        let handle = tokio::spawn(flush_scheduler(
+            cache,
+            content_store,
+            pack_index_cache,
+            volume_manifest,
+            clean_cache,
+            flush_notify,
+            shutdown_rx,
+            metrics,
+            None,
+            Arc::clone(&threshold),
+            0, // compaction_cooldown (disabled in scheduler tests)
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(seen_metrics.snapshot().flush_errors, 1, "the startup flush failed");
+
+        threshold.store(0, Ordering::SeqCst);
+        failing_s3.set_fail_puts(false);
+        notify.notify_one();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(seen_cache.dirty_block_count(), DEFAULT_FLUSH_THRESHOLD as u64, "manual mode uploaded");
+
+        threshold.store(DEFAULT_FLUSH_THRESHOLD, Ordering::SeqCst);
+        for _ in 0..600 {
+            if seen_cache.dirty_block_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seen_cache.dirty_block_count(), 0, "auto mode did not resume the retry");
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
     /// Test that successful flush resets the backoff.
     #[tokio::test(start_paused = true)]
     async fn test_flush_backoff_resets_on_success() {
@@ -1181,7 +1235,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -1267,7 +1321,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -1345,7 +1399,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 None,
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
@@ -1441,7 +1495,7 @@ mod tests {
                 shutdown_rx,
                 metrics,
                 Some(sem),
-                0, // flush_threshold (manual-mode-equivalent for tests that fire their own notify)
+                Arc::new(AtomicUsize::new(usize::MAX)), // auto; these tests fire their own notify
                 0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;

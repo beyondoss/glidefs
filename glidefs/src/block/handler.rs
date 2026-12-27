@@ -29,7 +29,7 @@ use glidefs_kernels::{backfill_kernel, chunk_delta, trim_kernel};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::sync::Notify;
 
@@ -255,9 +255,9 @@ pub struct BlockHandler {
     /// Notifies the flush scheduler when dirty blocks reach the threshold.
     flush_notify: Arc<Notify>,
 
-    /// Flush threshold: auto-flush when dirty blocks reach this count.
-    /// 0 = manual mode (no auto-flush, drain/snapshot only).
-    flush_threshold: usize,
+    /// Dirty blocks that start a background upload; 0 = manual. Shared with the flush scheduler, and changed while the export runs
+    /// ([`Self::set_flush_threshold`]).
+    flush_threshold: Arc<AtomicUsize>,
 
     /// Optional write trace recorder. Zero cost when None.
     write_tracer: Option<Arc<WriteTracer>>,
@@ -367,7 +367,7 @@ impl BlockHandler {
             readahead: Mutex::new(SequentialDetector::new()),
             ssd_utilization,
             flush_notify,
-            flush_threshold,
+            flush_threshold: Arc::new(AtomicUsize::new(flush_threshold)),
             write_tracer,
             read_tracer: None,
             block_write_locks: (0..WRITE_LOCK_SHARDS)
@@ -679,13 +679,26 @@ impl BlockHandler {
 
     /// Notify the flush scheduler if dirty blocks have reached the threshold.
     /// No-op when flush_threshold == 0 (manual flush mode).
+    ///
+    /// The load is `SeqCst`, as is the store in [`Self::set_flush_threshold`], so a write that races a switch to auto is seen by one of
+    /// the two.
     #[inline]
     fn check_flush_threshold(&self) {
-        if self.flush_threshold > 0
-            && self.cache.dirty_block_count() >= self.flush_threshold as u64
-        {
+        let threshold = self.flush_threshold.load(Ordering::SeqCst);
+        if threshold > 0 && self.cache.dirty_block_count() >= threshold as u64 {
             self.flush_notify.notify_one();
         }
+    }
+
+    /// The live threshold, for the export's flush scheduler.
+    pub(crate) fn flush_threshold_cell(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.flush_threshold)
+    }
+
+    /// Change the threshold of a served export. An upload starts at once when the dirty blocks have already reached it.
+    pub(crate) fn set_flush_threshold(&self, threshold: usize) {
+        self.flush_threshold.store(threshold, Ordering::SeqCst);
+        self.check_flush_threshold();
     }
 
     /// Whether the store may hold a prior image of `block`: the one decision every backfill path takes
@@ -3378,7 +3391,7 @@ pub(crate) mod tests {
         // Verify the default handler uses DEFAULT_FLUSH_THRESHOLD
         let (handler, _temp) = test_handler().await;
         assert_eq!(
-            handler.flush_threshold, DEFAULT_FLUSH_THRESHOLD,
+            handler.flush_threshold.load(Ordering::SeqCst), DEFAULT_FLUSH_THRESHOLD,
             "default handler should use DEFAULT_FLUSH_THRESHOLD"
         );
     }
