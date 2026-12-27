@@ -196,8 +196,9 @@ pub enum RouterError {
 
     /// The caller's `{pool, inc}` is not the current incarnation of the volume (T4.13): another inc at the pool, or another pool for an export
     /// attached here. One code, one meaning: re-read your record. Never retried.
-    #[error("stale_record: '{0}' record (pool, inc) is not the current incarnation")]
-    StaleRecord(String),
+    /// `now`: the incarnation that stands at the pool asked and its holder (`0`: not known), where the refusal has it in hand.
+    #[error("stale_record: '{name}' record (pool, inc) is not the current incarnation")]
+    StaleRecord { name: String, now: Option<(u128, u128)> },
 
     /// The head at the request's pool is `Purging`: a purge of the request's own incarnation runs (T4.13: 410 is kept only for this).
     #[error("lineage_lost: the head of '{0}' is being purged")]
@@ -1475,7 +1476,7 @@ pub(crate) fn promote_refused(why: glidefs_kernels::copy_verdict::Why, name: &st
     match why {
         Why::SourceGone | Why::SourceTombed => RouterError::SnapshotNotFound(name.to_string(), sequence),
         Why::HeadPurging | Why::IncTombed => RouterError::PurgeRunning(name.to_string()),
-        Why::HeadOfAnotherInc => RouterError::StaleRecord(name.to_string()),
+        Why::HeadOfAnotherInc => RouterError::StaleRecord { name: name.to_string(), now: None },
         // The volume has no head: it is gone, and a retry finds the same.
         Why::HeadAbsent | Why::CutHeadGone => RouterError::ExportNotFound(name.to_string()),
         Why::SourceChanged => promote_gave_up(name, sequence, base_name, "the snapshot changed while it was being promoted; retry"),
@@ -1955,12 +1956,12 @@ impl ExportRouter {
         validate_export_name(name)?;
         if let Some(entry) = self.exports.get(name) {
             let s = entry.value();
-            return if s.pool == pool && (inc.is_none_or(|i| s.inc == i) || cfg!(feature = "mut_map_ignores_inc")) { Ok(None) } else { Err(RouterError::StaleRecord(name.to_string())) };
+            return if s.pool == pool && (inc.is_none_or(|i| s.inc == i) || cfg!(feature = "mut_map_ignores_inc")) { Ok(None) } else { Err(RouterError::StaleRecord { name: name.to_string(), now: (s.pool == pool).then_some((s.inc, 0)) }) };
         }
         let heads = self.content_store_for_prefix(pool).heads()?;
         match heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? {
             None => Err(RouterError::ExportNotFound(name.to_string())),
-            Some(r) if inc.is_some_and(|i| r.head().inc != i) => Err(RouterError::StaleRecord(name.to_string())),
+            Some(r) if inc.is_some_and(|i| r.head().inc != i) => Err(RouterError::StaleRecord { name: name.to_string(), now: Some((r.head().inc, r.head().holder)) }),
             Some(r) if r.head().life == crate::head::HeadLife::Purging => Err(RouterError::PurgeRunning(name.to_string())),
             Some(r) if want_def => Ok(Some((serde_json::from_slice(&r.body.def)?, r))),
             Some(_) => Ok(None),
@@ -7782,7 +7783,7 @@ impl ExportRouter {
                 let (generation, lease_revision) = token.unwrap_or_default();
                 Err(RouterError::Fenced { name: name.to_string(), op: "detach", generation, lease_revision })
             }
-            Detach::OtherIncarnation => Err(RouterError::StaleRecord(name.to_string())),
+            Detach::OtherIncarnation => Err(RouterError::StaleRecord { name: name.to_string(), now: None }),
         }
     }
 
@@ -7861,7 +7862,7 @@ impl ExportRouter {
         let hold = self.hold_for_purge(name)?;
         // The route gate read the incarnation before the name was held: a successor may have been attached since.
         if !glidefs_kernels::purge_plan::purge_reaches(self.exports.get(name).map(|e| e.inc), inc) {
-            return Err(RouterError::StaleRecord(name.to_string()));
+            return Err(RouterError::StaleRecord { name: name.to_string(), now: None });
         }
         let local = self.exports.get(name).map(|e| e.inc).or(match &hold.before {
             Some(Detaching::Stranded(s)) => Some(s.inc),
@@ -10791,7 +10792,7 @@ mod tests {
         let router = create_test_router(&dir).await;
         let (a, b) = recreated(&router).await;
         let refused = router.purge_releasing("v", "v", 0, 0, None, Some(a)).await;
-        assert!(matches!(refused, Err(RouterError::StaleRecord(_))), "{refused:?}");
+        assert!(matches!(refused, Err(RouterError::StaleRecord { .. })), "{refused:?}");
         assert!(dir.path().join("v.wal").exists() && dir.path().join("v.cache").exists(), "B's files stand");
         assert_eq!(router.get_handler("v").await.expect("B is served").read(0, 4096).await.unwrap().as_ref(), &[0xB2; 4096]);
         assert_v_is(&router, b).await;

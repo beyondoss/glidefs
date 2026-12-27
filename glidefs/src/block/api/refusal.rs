@@ -4,7 +4,7 @@
 //! here. A route that answers a variant differently on purpose says so in its own arm, before it calls [`refusal`].
 
 use super::{BoxBody, MANIFEST_MISSING_PREFIX, SOURCE_NOT_FOUND_PREFIX, SUPERSEDED_PREFIX};
-use super::{cache_lost_response, device_error_response, error_response, retry_later_response};
+use super::{cache_lost_response, device_error_response, error_response, retry_later_response, stale_record_response, stale_record_text};
 use crate::block::content_store::ContentStoreError;
 use crate::block::router::RouterError;
 use crate::block::write_cache::CacheError;
@@ -30,9 +30,10 @@ fn conflict(message: String) -> Answer {
 
 /// The answer for `e`, an error of a request on the volume `name`.
 pub(super) fn refusal(name: &str, e: RouterError) -> Response<BoxBody> {
-    // Two answers carry more than a status and a message.
+    // Three answers carry more than a status and a message.
     match e {
         RouterError::Cache(CacheError::CacheLost { attach_id, since_version, holder, inc }) => return cache_lost_response(&e, attach_id, since_version, holder, inc),
+        RouterError::StaleRecord { now: Some((inc, holder)), .. } => return stale_record_response(name, inc, holder),
         RouterError::DeviceCapacity { .. } => return device_error_response(name, &e),
         _ => {}
     }
@@ -67,7 +68,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::ManifestMissing(_) => With(StatusCode::NOT_FOUND, format!("{MANIFEST_MISSING_PREFIX} {e}")),
         R::InvalidExportName(n) => With(StatusCode::BAD_REQUEST, format!("Invalid export name '{n}'")),
         R::BaseNotByImage(_) | R::InvalidFromRef(_) => With(StatusCode::BAD_REQUEST, e.to_string()),
-        R::StaleRecord(_) => conflict(format!("stale_record: the record of '{name}' is not its current incarnation; re-read it")),
+        R::StaleRecord { .. } => conflict(stale_record_text(name)),
         R::ExpectMismatch(_) => conflict(format!("expect_mismatch: the head of '{name}' is not what the purge expected")),
         R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::BaseHeld(_) | R::Fenced { .. }
         | R::CannotShrink { .. } => {

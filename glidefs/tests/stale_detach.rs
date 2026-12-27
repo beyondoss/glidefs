@@ -112,6 +112,6 @@ async fn a_late_detach_of_a_purged_volume_is_refused() {
     let inc = router.get_export_info("vol").await.unwrap().inc;
 
     let late = router.release_export("vol", Some("vol"), Some(inc ^ 1), None).await;
-    assert!(matches!(late, Err(RouterError::StaleRecord(_))), "{late:?}");
+    assert!(matches!(late, Err(RouterError::StaleRecord { .. })), "{late:?}");
     assert!(router.get_handler("vol").await.is_some(), "the export that is here still serves");
 }
