@@ -30,6 +30,7 @@ mut_detach_ignores_token	y	kernels+glidefs:a_late_detach_of_an_older_attach_is_r
 mut_discard_before_accept	y	kernels+glidefs:a_refused_purge_discards_nothing	-
 mut_failed_recover_deletes	y	kernels	-
 mut_failed_write_keeps_its_crc	-	glidefs:a_write_that_failed_half_way_leaves_no_stale_baseline	-
+mut_gc_unknown_keys_unchecked	-	glidefs:a_pool_with_a_key_of_no_known_family_is_not_collected	-
 mut_zeroes_take_no_block_lock	-	glidefs:a_zeroing_waits_for_the_write_inside_its_block	-
 mut_baseline_after_the_bytes	-	glidefs:a_landing_leaves_no_baseline_of_bytes_another_replaced	-
 mut_gc_coverage_unchecked	y	glidefs:a_pool_with_an_unreadable_root_makes_the_run_incomplete	-
@@ -309,7 +310,6 @@ mut_gc_new_without_margin	-	kernels	-
 mut_gc_pass_base_unread	-	glidefs:a_pack_a_base_names_stays	-
 mut_gc_pass_budget_ignored	-	glidefs:the_delete_budget_caps_what_a_run_sends	-
 mut_gc_pass_dry_run_deletes	-	glidefs:a_dry_run_deletes_no_pack	-
-mut_gc_pass_legacy_snapshots_unchecked	-	glidefs:an_old_layout_snapshot_in_the_pool_means_no_verdict	-
 mut_gc_pass_list_error_is_empty	-	glidefs:a_failed_listing_is_no_verdict_never_an_empty_page	-
 mut_gc_pass_margin_off	-	glidefs:the_first_pass_of_a_run_deletes_nothing	-
 mut_gc_listing_reused	y	glidefs:a_pool_is_answered_only_by_a_listing_begun_after_it_asked	-

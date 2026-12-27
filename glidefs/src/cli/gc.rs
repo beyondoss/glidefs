@@ -269,8 +269,8 @@ struct GcStats {
     passes_done: usize,
     pass_no_verdict: usize,
     pass_own_record_lost: usize,
-    /// Passes refused because the pool still holds an old-layout `snapshots/` object (a root class the pass cannot read).
-    pass_legacy_snapshots_refused: usize,
+    /// Pools (or `p/` passes) refused because the pool holds a key of no family this build knows ([`unknown_family`]).
+    unknown_keys_refused: usize,
     pass_candidates: usize,
     pass_heads: usize,
     pass_packs_deleted: usize,
@@ -360,7 +360,7 @@ impl GcStats {
             passes_done,
             pass_no_verdict,
             pass_own_record_lost,
-            pass_legacy_snapshots_refused,
+            unknown_keys_refused,
             pass_candidates,
             pass_heads,
             pass_packs_deleted,
@@ -437,7 +437,7 @@ impl GcStats {
         self.passes_done += passes_done;
         self.pass_no_verdict += pass_no_verdict;
         self.pass_own_record_lost += pass_own_record_lost;
-        self.pass_legacy_snapshots_refused += pass_legacy_snapshots_refused;
+        self.unknown_keys_refused += unknown_keys_refused;
         self.pass_candidates += pass_candidates;
         self.pass_heads += pass_heads;
         self.pass_packs_deleted += pass_packs_deleted;
@@ -515,7 +515,7 @@ impl GcStats {
             passes_done: _,
             pass_no_verdict,
             pass_own_record_lost: _,
-            pass_legacy_snapshots_refused,
+            unknown_keys_refused,
             pass_candidates: _,
             pass_heads: _,
             pass_packs_deleted: _,
@@ -542,6 +542,7 @@ impl GcStats {
         Faults {
             unjudged: present(&[
                 ("total_wipe_refused", *total_wipe_refused),
+                ("unknown_keys_refused", *unknown_keys_refused),
                 ("head_listings_failed", *head_listings_failed),
                 ("manifest_errors", *manifest_errors),
                 ("claims_expired", *claims_expired),
@@ -568,7 +569,6 @@ impl GcStats {
                 ("base_claims_failed", *base_claims_failed),
                 ("index_unreadable", *index_unreadable),
                 ("index_deletes_failed", *index_deletes_failed),
-                ("pass_legacy_snapshots_refused", *pass_legacy_snapshots_refused),
                 // A key the delete budget refused is counted among a pass's failed deletes too: the limit is not a failure.
                 ("pass_deletes_failed", pass_deletes_failed.saturating_sub(*pass_budget_denied)),
                 ("state_failures", *state_failures),
@@ -783,7 +783,7 @@ async fn run(
     println!("Total-wipe refusals:     {}", stats.total_wipe_refused);
     println!("Head listings failed:    {}", stats.head_listings_failed);
     println!("p/ passes with a verdict: {}", stats.passes_done);
-    println!("p/ passes with none:     {} (own record lost: {}, old-layout snapshots in the pool: {})", stats.pass_no_verdict, stats.pass_own_record_lost, stats.pass_legacy_snapshots_refused);
+    println!("p/ passes with none:     {} (own record lost: {}, keys this build does not know: {})", stats.pass_no_verdict, stats.pass_own_record_lost, stats.unknown_keys_refused);
     println!("p/ candidates listed:    {}", stats.pass_candidates);
     println!("p/ heads read:           {}", stats.pass_heads);
     println!("p/ packs deleted:        {}", stats.pass_packs_deleted);
@@ -973,8 +973,8 @@ async fn gc_orchestrate(
     }
 
     // A refused pool stops every phase of the run that could delete for it: the db-wide layer and snapshot-index sweeps wait for the operator.
-    if stats.total_wipe_refused > 0 {
-        error!(refused = stats.total_wipe_refused, "REFUSED: a pool failed the total-wipe guard: the layer pool and the snapshot index are not swept this run");
+    if stats.total_wipe_refused + stats.unknown_keys_refused > 0 {
+        error!(total_wipe = stats.total_wipe_refused, unknown_keys = stats.unknown_keys_refused, "REFUSED: a pool was refused: the layer pool and the snapshot index are not swept this run");
         stats.sweeps_unfinished += 2;
     } else if !stop.is_cancelled() {
         // Reconcile the shared layer pool (layered OCI bless). Layers live outside
@@ -1941,6 +1941,35 @@ async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, kn
     }
 }
 
+/// The first segments of the keys a pool holds (`{pool}/{segment}[/..]`): `key_grammar`'s families and the oci tree. A key of any other may be a
+/// root (a newer build's snapshot, say) that this build cannot read, so nothing in its pool is judged.
+const POOL_FAMILIES: [&str; 12] = ["chunks", "gc.lease", "gc.oci.lease", "gc.pass", "h", "m", "manifests", "oci", "p", "s", "so", "store.pair"];
+
+/// The first key family in the pool at `base` that this build does not know. One LIST per family present, each skipping the family before it.
+pub(crate) async fn unknown_family(store: &dyn object_store::ObjectStore, base: &str) -> object_store::Result<Option<String>> {
+    if cfg!(feature = "mut_gc_unknown_keys_unchecked") {
+        return Ok(None);
+    }
+    let root = format!("{}/", base.trim_end_matches('/'));
+    let pool = ObjectPath::from(root.as_str());
+    let mut after: Option<ObjectPath> = None;
+    loop {
+        let mut listing = match &after {
+            None => store.list(Some(&pool)),
+            Some(key) => store.list_with_offset(Some(&pool), key),
+        };
+        let Some(first) = listing.next().await else { return Ok(None) };
+        let key = first?.location;
+        let Some(rel) = key.as_ref().strip_prefix(&root) else { return Ok(None) };
+        let family = rel.split('/').next().unwrap_or(rel);
+        if !POOL_FAMILIES.contains(&family) {
+            return Ok(Some(family.to_string()));
+        }
+        // `0` is the byte after `/`: the next key is past everything under `{family}/`, and before every family it is a prefix of.
+        after = Some(if rel == family { key } else { ObjectPath::from(format!("{root}{family}0")) });
+    }
+}
+
 /// Reconcile a single S3 prefix: find and delete orphaned packs.
 ///
 /// Two-pass algorithm with memory independent of snapshot count:
@@ -1968,6 +1997,14 @@ async fn reconcile_prefix(
     known: Option<&[String]>,
     meter: Option<&register::PoolRegister>,
 ) -> Result<(GcStateDelta, GcStats)> {
+    match unknown_family(&**content_store.object_store(), content_store.base_path()).await {
+        Ok(None) => {}
+        Ok(Some(family)) => {
+            error!(prefix = %content_store.base_path(), family, "REFUSED: this pool holds keys this build does not know, which may name what it would delete: no phase of this pool runs (run the collector of the build that wrote them)");
+            return Ok((GcStateDelta::default(), GcStats { unknown_keys_refused: 1, prefixes_scanned: 1, ..GcStats::default() }));
+        }
+        Err(e) => anyhow::bail!("the pool's key families could not be listed: {e}"),
+    }
     // The guard runs before every phase of the pool (the `p/` pass, the Creating reaper, the `chunks/` packs, the oci blobs): a refusal stops them all.
     if let Some(stats) = total_wipe_refusal(content_store, pool_drained, known).await {
         return Ok((GcStateDelta::default(), stats));
@@ -3067,9 +3104,11 @@ async fn scan_snapshots(
             let store = std::sync::Arc::clone(&store);
             async move {
                 let path = result.map_err(|e| anyhow::anyhow!("failed to list snapshots: {}", e))?.location;
-                // `s/` also holds tombs (`{inc}.purged`, `{seq}.tomb`): a marker, not a manifest.
-                if path.filename().is_none_or(|f| f.parse::<u64>().is_err()) {
-                    return Ok(None);
+                // `s/` also holds tombs (`{inc}.purged`, `{seq}.tomb`): a marker, not a manifest. Any other name may be a root this build cannot read.
+                match path.filename() {
+                    Some(f) if f.parse::<u64>().is_ok() => {}
+                    Some(f) if f.ends_with(".purged") || f.ends_with(".tomb") => return Ok(None),
+                    _ => anyhow::bail!("{path} is under s/ and is no snapshot or tomb this build knows"),
                 }
                 let response = match store.get(&path).await {
                     Ok(r) => r,

@@ -205,8 +205,8 @@ mut_gc_pass_dry_run_deletes = []
 mut_gc_pass_budget_ignored = []
 # A base's names are not read.
 mut_gc_pass_base_unread = []
-# The old-layout `snapshots/` root class is not checked at the `s/` LIST.
-mut_gc_pass_legacy_snapshots_unchecked = []
+# A pool that holds keys of a family this build does not know is collected as if it did not: `a_pool_with_a_key_of_no_known_family_is_not_collected` must fail.
+mut_gc_unknown_keys_unchecked = []
 # A failed LIST is answered with an empty page.
 mut_gc_pass_list_error_is_empty = []
 # A DynamoDB pool's pairing check is answered Paired whatever the table.
