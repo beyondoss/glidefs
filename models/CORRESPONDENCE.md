@@ -17,7 +17,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1877` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1161` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1165` |
-| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:6465` |
+| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:6474` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
 | `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2765` |
 | `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2774` |
@@ -73,8 +73,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51CutTomb` | v5.1 cut: the tomb of a refused recheck's snapshot, or of a snapshot PUT given up on (`cut_plan::Phase::Abandon`) | `kernels/src/cut_plan.rs:438` |
 | `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:3236` |
 | `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:3237` |
-| `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:5565` |
-| `V51DeleteSnapIx` | v5.1 snapshot delete: DELETE the snapshot's index entry D/ix/{vol}/{inc}/{seq} (a missing entry is success), second, only after the tomb landed | `glidefs/src/block/router.rs:5599` |
+| `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:5574` |
+| `V51DeleteSnapIx` | v5.1 snapshot delete: DELETE the snapshot's index entry D/ix/{vol}/{inc}/{seq} (a missing entry is success), second, only after the tomb landed | `glidefs/src/block/router.rs:5608` |
 | `V51TagGet` | tag: read the image-index entry of the tag's name (registry::index_image_entry: `promote_plan::index_plan` decides what the write is) | `glidefs/src/block/registry.rs:286` |
 | `V51TagPut` | tag: the entry write `index_plan` named: create-only, or a conditional replace of a tag entry (a tag never replaces a base) | `glidefs/src/block/registry.rs:295` |
 | `V51PromoteRead` | promote: the source read, first and recheck: the snapshot, its tomb, the head, the incarnation tomb (`promote_plan::step` Ev::Source / Ev::Recheck) | `glidefs/src/block/router.rs:4796` |
