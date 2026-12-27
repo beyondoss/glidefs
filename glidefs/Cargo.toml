@@ -543,6 +543,11 @@ mut_ddb_eventual_read = []
 mut_create_ungated = []
 mut_resolve_ungated = []
 mut_ddb_list_stops_at_first_page = []
+# The Firestore backend (`metastore::firestore_tests`): a write without its random bytes, so one that repeats the value keeps the version; a listing of one
+# page; a grant that trusts the last check of the database instead of making its own.
+mut_firestore_same_bytes_same_version = []
+mut_firestore_list_stops_at_first_page = []
+mut_firestore_grant_unproven = []
 # The metadata store's value bound (`MetaStore::max_value_bytes`) is not enforced: an oversized head body reaches the store instead of being refused.
 mut_metastore_cap_ignored = []
 mut_probe_landed_match_rejected = ["glidefs-kernels/mut_probe_landed_match_rejected"]

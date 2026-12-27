@@ -502,7 +502,7 @@ struct Spills {
 impl Spills {
     /// The form of a manifest of `len` bytes here: the kernel's `manifest_form` over this backend.
     fn form(&self, len: usize) -> Form {
-        manifest_form(self.store.backend() == crate::metastore::dynamo::BACKEND, len as u64)
+        manifest_form(crate::metastore::is_table(self.store.backend()), len as u64)
     }
 
     /// `P/m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` of the spill a commit of `h` (the head the commit writes: its token, its slot) names, `cid` the high 64 bits of
@@ -518,7 +518,7 @@ impl Spills {
     /// after an ambiguous PUT or a lost CAS): left as is. Any other answer is an error and nothing names the object. Only a manifest the kernel says
     /// spills is written (`manifest_form`): a caller that asks for any other is refused with nothing written.
     async fn write_m(&self, key: &str, manifest: &Bytes) -> Result<()> {
-        if glidefs_kernels::ddb_meta::manifest_form(self.store.backend() == crate::metastore::dynamo::BACKEND, manifest.len() as u64) != Form::Spill {
+        if glidefs_kernels::ddb_meta::manifest_form(crate::metastore::is_table(self.store.backend()), manifest.len() as u64) != Form::Spill {
             return Err(Error::Corrupt { key: key.to_string(), why: "an m/ for a manifest that does not spill" });
         }
         let (objects, _) = self.objects.as_ref().ok_or_else(|| Error::Store(Failure::Refused("no data store for the m/".into())))?;
@@ -538,7 +538,7 @@ impl Spills {
         loop {
             let h = *r.head();
             let Manifest::Spill(id) = h.manifest else { return Ok(r) };
-            if self.store.backend() != crate::metastore::dynamo::BACKEND {
+            if !crate::metastore::is_table(self.store.backend()) {
                 return Err(Error::Corrupt { key: head_key.to_string(), why: "a spilled manifest on an S3 head" });
             }
             if !r.body.manifest.is_empty() && content_id(&r.body.manifest) == id {

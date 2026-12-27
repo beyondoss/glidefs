@@ -15,16 +15,19 @@
 //! returned). A caller that gets `Ambiguous` reads the key back before it acts again; it never assumes either outcome. Only a failure that
 //! says the call did NOT apply (an oversized value, a key no backend can hold) is [`Failure::Refused`].
 //!
-//! One backend, behind a config enum ([`MetaStoreConfig`], S3 Standard the default): [`objects::ObjectMetaStore`]. The trait is written to
-//! host others (DynamoDB comes after gate G4, D23; S3 Express is dropped, D17): a backend answers every call with a reply or `Ambiguous`. `tests/store_contract`
-//! runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
+//! Three backends, behind a config enum ([`MetaStoreConfig`]): the bucket itself ([`objects::ObjectMetaStore`], the default), DynamoDB ([`dynamo`])
+//! and Google Firestore ([`firestore`]), the last two paired with the bucket ([`paired`]). S3 Express is dropped (D17). `tests/store_contract` runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
 pub mod dynamo;
+pub mod firestore;
 pub mod objects;
+pub mod paired;
 pub mod probe;
 #[cfg(test)]
 mod s3_stub_tests;
 #[cfg(test)]
 pub(crate) mod dynamo_tests;
+#[cfg(test)]
+mod firestore_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]
@@ -221,8 +224,14 @@ fn check_value(max: usize, value: &Bytes) -> Result<()> {
     Ok(())
 }
 
-static AMBIGUOUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-const BACKENDS: [&str; 2] = ["object", "dynamodb"];
+static AMBIGUOUS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const BACKENDS: [&str; 3] = ["object", dynamo::BACKEND, firestore::BACKEND];
+
+/// Whether a backend is a table beside the bucket (paired with it, small values): its heads spill a large manifest to an `m/` object and its
+/// collector starts a pass with the pairing check. What the kernels call `ddb`.
+pub fn is_table(backend: &str) -> bool {
+    backend == dynamo::BACKEND || backend == firestore::BACKEND
+}
 
 /// An ambiguous call: counted and returned, never retried here (a retry that lands twice is the caller's to reason about).
 fn ambiguous(backend: &'static str, op: &str, why: impl std::fmt::Display) -> Failure {
@@ -246,7 +255,7 @@ pub fn write_prometheus(out: &mut String) {
         let _ = writeln!(out, "glidefs_metastore_ambiguous_total{{backend=\"{b}\"}} {}", AMBIGUOUS[i].load(Relaxed));
     }
     probe::write_prometheus(out);
-    dynamo::write_prometheus(out);
+    paired::write_prometheus(out);
 }
 
 /// Which backend holds the metadata. S3 Standard is the default and the only required store.
@@ -259,6 +268,9 @@ pub enum MetaStoreConfig {
     /// DynamoDB (the durable fallback, DESIGN-v5.1 s10): one table made by `scripts/ddb-table/up.sh`, keys under `pool`. The S3 side of the pairing
     /// sentinel lives in the storage URL's metastore, as for S3 Standard.
     Dynamodb { table: String, pool: String, region: Option<String> },
+    /// Google Firestore: a Native-mode database made by `scripts/firestore/up.sh`, keys in the collection `pool`, with the `[gcp]` credentials (or the
+    /// machine's own identity). Paired with the storage URL's metastore as DynamoDB is.
+    Firestore { project: String, database: String, pool: String },
 }
 
 /// Build the configured backend. `storage_url` and `options` are the storage section's (credentials, region, endpoint); S3 Standard lives
@@ -271,41 +283,34 @@ pub async fn open(
     request_timeout: Option<Duration>,
 ) -> anyhow::Result<Arc<dyn MetaStore>> {
     match cfg {
-        MetaStoreConfig::S3 => {
-            let mut url = storage_url.clone();
-            let path = format!("{}/metastore", url.path().trim_end_matches('/'));
-            url.set_path(&path);
-            Ok(Arc::new(objects::ObjectMetaStore::open(&url, options, connect_timeout, request_timeout)?))
+        MetaStoreConfig::S3 => Ok(Arc::new(bucket(storage_url, options, connect_timeout, request_timeout)?)),
+        MetaStoreConfig::Dynamodb { table, pool, region } => {
+            let s3 = Arc::new(bucket(storage_url, options.clone(), connect_timeout, request_timeout)?);
+            connected(dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)?).await
         }
-        MetaStoreConfig::Dynamodb { .. } => {
-            let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
-            // The table's clauses and the pairing hold before anything is built on it: a restored or foreign table is refused here.
-            store.connect(Duration::from_secs(1), Duration::from_secs(30)).await?;
-            Ok(Arc::new(store))
+        MetaStoreConfig::Firestore { project, database, pool } => {
+            let s3 = Arc::new(bucket(storage_url, options.clone(), connect_timeout, request_timeout)?);
+            connected(firestore::FsMetaStore::open(project, database, pool, s3, options, connect_timeout, request_timeout)?).await
         }
     }
 }
 
-/// The DynamoDB store, not yet checked: `open` connects it; `pair` pairs it.
-fn ddb_store(
-    cfg: &MetaStoreConfig,
-    storage_url: &url::Url,
-    options: Vec<(String, String)>,
-    connect_timeout: Option<Duration>,
-    request_timeout: Option<Duration>,
-) -> anyhow::Result<dynamo::DdbMetaStore> {
-    let MetaStoreConfig::Dynamodb { table, pool, region } = cfg else {
-        anyhow::bail!("pairing is for `[metastore] backend = \"dynamodb\"`; this config uses S3 Standard, which has no pairing");
-    };
+/// The table's clauses and the pairing hold before anything is built on it: a restored or foreign table is refused here.
+async fn connected<T: paired::Table + 'static>(store: paired::Paired<T>) -> anyhow::Result<Arc<dyn MetaStore>> {
+    store.connect(Duration::from_secs(1), Duration::from_secs(30)).await?;
+    Ok(Arc::new(store))
+}
+
+/// The `metastore/` prefix of the storage URL.
+fn bucket(storage_url: &url::Url, options: Vec<(String, String)>, connect_timeout: Option<Duration>, request_timeout: Option<Duration>) -> anyhow::Result<objects::ObjectMetaStore> {
     let mut url = storage_url.clone();
     let path = format!("{}/metastore", url.path().trim_end_matches('/'));
     url.set_path(&path);
-    let s3 = Arc::new(objects::ObjectMetaStore::open(&url, options.clone(), connect_timeout, request_timeout)?);
-    dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)
+    objects::ObjectMetaStore::open(&url, options, connect_timeout, request_timeout)
 }
 
-/// `glidefs metastore pair`: the explicit, idempotent first pairing of the configured DynamoDB table with the storage URL's S3 metastore
-/// (DESIGN-v5.1 s10). Refuses a table already paired to another store, a non-empty head store (either side) and a non-DynamoDB config.
+/// `glidefs metastore pair`: the explicit, idempotent first pairing of the configured table (DynamoDB, Firestore) with the storage URL's metastore
+/// (DESIGN-v5.1 s10). Refuses a table already paired to another store, a non-empty head store (either side) and a config with no table.
 /// `repair`: the FA-operator re-pair instead ("restored, I accept the loss"; the way out of an item with no S3 copy).
 pub async fn pair(
     cfg: &MetaStoreConfig,
@@ -315,7 +320,13 @@ pub async fn pair(
     request_timeout: Option<Duration>,
     repair: bool,
 ) -> anyhow::Result<()> {
-    let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
-    if repair { store.repair().await? } else { store.pair().await? }
-    Ok(())
+    async fn act<T: paired::Table>(store: paired::Paired<T>, repair: bool) -> anyhow::Result<()> {
+        Ok(if repair { store.repair().await? } else { store.pair().await? })
+    }
+    let s3 = Arc::new(bucket(storage_url, options.clone(), connect_timeout, request_timeout)?);
+    match cfg {
+        MetaStoreConfig::S3 => anyhow::bail!("pairing is for `[metastore] backend = \"dynamodb\"` or `\"firestore\"`; this config keeps its heads in the bucket, which has no pairing"),
+        MetaStoreConfig::Dynamodb { table, pool, region } => act(dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)?, repair).await,
+        MetaStoreConfig::Firestore { project, database, pool } => act(firestore::FsMetaStore::open(project, database, pool, s3, options, connect_timeout, request_timeout)?, repair).await,
+    }
 }

@@ -97,8 +97,8 @@ pub(super) async fn collect(
     let quarantine: Vec<Vec<u8>> = col.quarantine.iter().filter(|k| k.starts_with(&format!("{base}/"))).map(|k| k.as_bytes().to_vec()).collect();
     let mut buckets = 4096usize;
     let memo = Memo::default();
-    // A DynamoDB pool: the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
-    let ddb = cs.meta().is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
+    // A pool with its heads in a table (DynamoDB, Firestore): the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
+    let ddb = cs.meta().is_some_and(|m| crate::metastore::is_table(m.backend()));
     for n in 1..=PASSES_PER_RUN {
         let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default(), sizes: Default::default(), meter };
         let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets, ddb).await;

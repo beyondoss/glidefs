@@ -6,7 +6,8 @@ use super::fault_store::{FaultStore, Faults};
 use super::mem_ddb::MemDdb;
 use super::suite::{SuiteCfg, conformance, stale_incarnation_is_refused};
 use bytes::Bytes;
-use glidefs::metastore::dynamo::{DdbApi, DdbMetaStore, PAIR_S3_KEY};
+use glidefs::metastore::dynamo::{DdbApi, DdbMetaStore};
+use glidefs::metastore::paired::PAIR_S3_KEY;
 use glidefs::metastore::objects::ObjectMetaStore;
 use glidefs::metastore::{Created, Failure, MetaStore};
 use object_store::path::Path;
@@ -334,7 +335,7 @@ async fn a_start_over_s3_heads_is_refused_and_counted() {
     st.pair().await.unwrap();
     st.connect(ms, ms).await.unwrap(); // paired, no S3 head: starts
     let mut before = String::new();
-    glidefs::metastore::dynamo::write_prometheus(&mut before);
+    glidefs::metastore::paired::write_prometheus(&mut before);
     for key in ["h/0a1b/vol", "exports/pool/h/0a1b/vol"] {
         let heads = s3.clone();
         heads.create(key, Bytes::from_static(b"head")).await.unwrap();
@@ -346,6 +347,6 @@ async fn a_start_over_s3_heads_is_refused_and_counted() {
     }
     store_on(api, s3).connect(ms, ms).await.unwrap(); // gone: starts again
     let mut after = String::new();
-    glidefs::metastore::dynamo::write_prometheus(&mut after);
+    glidefs::metastore::paired::write_prometheus(&mut after);
     assert_ne!(before, after, "the refusals are counted");
 }
