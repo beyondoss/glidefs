@@ -70,7 +70,7 @@ unix_socket = "/var/run/glidefs.sock"
 api_address = "127.0.0.1:8080"
 ```
 
-Runs on S3. Azure Blob Storage (`az://container/path`) and Google Cloud Storage (`gs://bucket/path`) are supported in the code: Azure is tested on its emulator, Google is not tested yet. Cloud credentials are configured via `[aws]`, `[azure]`, or `[gcp]` sections, or standard environment variables.
+Runs on S3. Azure Blob Storage (`az://container/path`) and Google Cloud Storage (`gs://bucket/path`) also work: Google is tested on the real service, Azure on its emulator. Cloud credentials are configured via `[aws]`, `[azure]`, or `[gcp]` sections, or standard environment variables.
 
 ## API
 

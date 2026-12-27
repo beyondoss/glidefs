@@ -19,6 +19,7 @@
 //!
 //! * [`refused_delete`]: a conditional delete refused on its version while the key reads back absent is done (Azure and SeaweedFS answer 412 for
 //!   an absent key where S3 answers 404); present, it is a refusal; unreadable, it is no answer, never "gone".
+//! * [`after_throttle`]: a write sent again after a 429 that is then refused may have been refused by its own first landing: no answer.
 //! * [`generation_condition`]: the condition a version label becomes on Google Cloud Storage. It is never 0, which there means "only if the
 //!   object is absent": a label that is no generation becomes one no object has.
 //!
@@ -153,6 +154,25 @@ pub fn refused_create(r: Readback) -> (a: Answer)
             { Answer::ConditionFailed }
         },
         Readback::Unreadable => Answer::Other,
+    }
+}
+
+/// What the answer to a write means when the same write was `resent` after a throttle (429). A throttle is taken as no answer: whatever the store
+/// says of it, the first send may have applied, and its own landing then refuses the repeat. So a repeat that applied is a reply, and a repeat that
+/// was refused, or found the key absent, is not: the caller reads back.
+pub fn after_throttle(resent: bool, a: Answer) -> (r: Answer)
+    ensures
+        !resent ==> r == a,
+        resent ==> forall|c: Call| #[trigger] verdict_spec(c, r) == Verdict::Applied || verdict_spec(c, r) == Verdict::Ambiguous,
+        resent && a == Answer::Applied ==> r == a,
+{
+    if resent && !matches!(a, Answer::Applied) {
+        #[cfg(not(feature = "mut_throttled_repeat_believed"))]
+        { Answer::Other }
+        #[cfg(feature = "mut_throttled_repeat_believed")]
+        { a }
+    } else {
+        a
     }
 }
 

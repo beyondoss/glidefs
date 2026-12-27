@@ -4,8 +4,8 @@
 
 use glidefs_kernels::attempts::{status_is_transient, backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 
-const SITES: [Site; 16] =
-    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease, Site::PackCreate, Site::PackReupload, Site::ProbeReread, Site::ConditionalDelete, Site::CutSnapshotPut, Site::SymlinkChain, Site::PackId];
+const SITES: [Site; 17] =
+    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease, Site::PackCreate, Site::PackReupload, Site::ProbeReread, Site::ConditionalDelete, Site::CutSnapshotPut, Site::SymlinkChain, Site::PackId, Site::HeadThrottled];
 
 /// The loop every site runs: try, on a retryable failure ask the kernel, stop on `GiveUp`. A loop whose every try fails makes exactly `bound`
 /// tries (the liveness lemma, run). Capped at `bound + 2` so a mutant that never gives up fails the test instead of hanging it.
@@ -31,7 +31,7 @@ fn a_failing_loop_gives_up_after_exactly_its_bound() {
 #[test]
 fn the_bounds_are_the_ones_the_loops_had() {
     let got: Vec<u32> = SITES.iter().map(|s| bound(*s)).collect();
-    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3, 3, 3, 3, 6, 3, 40, 8]);
+    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3, 3, 3, 3, 6, 3, 40, 8, 6]);
 }
 
 /// A failure no retry cures costs no second try, at any count.
@@ -90,7 +90,7 @@ fn a_zero_copy_write_is_given_up_on_only_at_its_deadline() {
 #[test]
 fn only_a_server_fault_or_throttle_is_transient() {
     for status in 100..=599u16 {
-        assert_eq!(status_is_transient(status), matches!(status, 500 | 502 | 503 | 504), "{status}");
+        assert_eq!(status_is_transient(status), matches!(status, 429 | 500 | 502 | 503 | 504), "{status}");
     }
 }
 

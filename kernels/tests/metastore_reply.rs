@@ -1,6 +1,6 @@
 //! `metastore_reply`: what a store's answer to a create, conditional put or conditional delete means. Red under
 //! `mut_metastore_other_is_rejected`.
-use glidefs_kernels::metastore_reply::{Answer, Call, Readback, Verdict, NO_GENERATION, generation_condition, refused_create, refused_delete, verdict};
+use glidefs_kernels::metastore_reply::{Answer, Call, Readback, Verdict, NO_GENERATION, after_throttle, generation_condition, refused_create, refused_delete, verdict};
 
 const CALLS: [Call; 3] = [Call::Create, Call::PutIf, Call::DeleteIf];
 
@@ -44,4 +44,15 @@ fn a_label_never_becomes_only_if_absent() {
     assert_eq!(generation_condition(Some(1_798_327_623_201_128)), 1_798_327_623_201_128);
     assert_eq!(generation_condition(Some(0)), NO_GENERATION);
     assert_eq!(generation_condition(None), NO_GENERATION);
+}
+
+#[test]
+fn a_refused_repeat_after_a_throttle_is_no_answer() {
+    for c in CALLS {
+        for a in [Answer::ConditionFailed, Answer::Absent, Answer::Deleted, Answer::Other] {
+            assert_eq!(verdict(c, after_throttle(true, a)), Verdict::Ambiguous, "{c:?} {a:?}");
+            assert_eq!(after_throttle(false, a), a);
+        }
+        assert_eq!(verdict(c, after_throttle(true, Answer::Applied)), Verdict::Applied, "{c:?}");
+    }
 }

@@ -64,6 +64,10 @@ pub enum Site {
     /// (`fresh_pack_id`); after this many ids the upload fails with `PackClaimed` and removes its marker. The call is
     /// `upload_verdict(claim, attempt, bound(PackId))`: [`next_try`] at `failed = attempt + 1` agrees with it (`gc_liveness::lemma_a_pack_id_tries_end_at_the_bound`).
     PackId,
+    /// `ObjectMetaStore`'s conditional write of a head: the store answered 429 (Google takes about one write a second of one object name); it is sent
+    /// again after a jittered, doubling wait inside the one `HEAD_WRITE_TIMEOUT`, then the caller gets "ambiguous". What a refusal of a repeat means
+    /// is `metastore_reply::after_throttle`.
+    HeadThrottled,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -84,6 +88,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::CutSnapshotPut => 3,
         Site::SymlinkChain => 40,
         Site::PackId => 8,
+        Site::HeadThrottled => 6,
     }
 }
 
@@ -119,6 +124,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::CutSnapshotPut => 3,
         Site::SymlinkChain => 40,
         Site::PackId => 8,
+        Site::HeadThrottled => 6,
     }
 }
 

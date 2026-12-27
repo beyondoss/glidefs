@@ -446,6 +446,8 @@ mut_metastore_deleted_is_exists = []
 mut_refused_delete_unread_is_gone = []
 # A version label of 0 is sent to Google as it stands, where it means "only if absent": Verus red on `metastore_reply::generation_condition`; kernels test `a_label_never_becomes_only_if_absent`.
 mut_generation_zero_kept = []
+# A write repeated after a 429 and refused is read as "not applied", though its first send may have landed: Verus red on `metastore_reply::after_throttle`; kernels test `a_refused_repeat_after_a_throttle_is_no_answer`.
+mut_throttled_repeat_believed = []
 # D18: a conditional write drops the incarnation: Verus red on `ddb_meta::thm_a_conditional_write_names_version_and_incarnation`; kernels test `a_conditional_write_names_the_incarnation`.
 mut_ddb_condition_drops_inc = []
 # A missing table read as an absent key: Verus red on `ddb_meta::thm_a_missing_table_is_never_a_reply`; kernels test `a_missing_table_is_ambiguous`.

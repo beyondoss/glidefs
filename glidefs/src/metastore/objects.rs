@@ -4,7 +4,7 @@
 //! A key is the object `<base>/<key>`; its ETag is the object's. Which `object_store` error says "not applied" is the whole mapping:
 //! `AlreadyExists` (412 on `If-None-Match`, or a create-only 409: a delete won the race), `Precondition` (412 on `If-Match`) and `NotFound`
 //! are replies; anything else (a transport error, a timeout, a 5xx, a 503 SlowDown) is [`Failure::Ambiguous`], whatever `object_store`'s own
-//! retries did before it (C10).
+//! retries did before it (C10). A 429 is the one answer after which a write is sent again here (`ObjectMetaStore::write`).
 use super::{Cas, Created, Failure, MetaStore, OBJECT_MAX_VALUE_BYTES, Result, Versioned, ambiguous, check_value, head_write_timeout, parse_key, parse_prefix};
 use crate::parse_object_store::open_store;
 use async_trait::async_trait;
@@ -74,6 +74,38 @@ impl ObjectMetaStore {
         Ok(Self::new(writer.store, cd, writer.path).with_reader(reader.store))
     }
 
+    /// One conditional write (over the version `etag` names; `None`: only if the key is absent) and what its answer means. Only a 429 sends it again: Google limits how often one object may change, and a
+    /// volume's head is one object. Every send and wait is inside the one bound a head write has.
+    async fn write(&self, path: &Path, value: Bytes, etag: Option<&str>) -> (std::result::Result<object_store::PutResult, Error>, Answer) {
+        use glidefs_kernels::attempts::{BACKOFF_START_MS, Next, Site, backoff_after, next_try};
+        let mode = match etag {
+            Some(e) => PutMode::Update(UpdateVersion { e_tag: Some(e.to_string()), version: None }),
+            None => PutMode::Create,
+        };
+        let until = tokio::time::Instant::now() + super::HEAD_WRITE_TIMEOUT;
+        let (mut failed, mut wait) = (0u32, BACKOFF_START_MS);
+        let mut r = self.store.put_opts(path, PutPayload::from(value.clone()), PutOptions::from(mode.clone())).await;
+        loop {
+            // A repeat the store refuses on its If-None-Match or e_tag may have been refused by its own first landing (`after_throttle`).
+            let answer = metastore_reply::after_throttle(failed > 0, answer_of(&r));
+            if !throttled(&r) {
+                return (r, answer);
+            }
+            failed += 1;
+            let pause = Duration::from_millis(wait - rand::random::<u64>() % (wait / 2 + 1));
+            if next_try(Site::HeadThrottled, failed, true) == Next::GiveUp || tokio::time::Instant::now() + pause >= until {
+                return (r, answer);
+            }
+            tokio::time::sleep(pause).await;
+            wait = backoff_after(wait);
+            let again = self.store.put_opts(path, PutPayload::from(value.clone()), PutOptions::from(mode.clone()));
+            r = match tokio::time::timeout_at(until, again).await {
+                Ok(r) => r,
+                Err(late) => return (Err(Error::Generic { store: "object", source: Box::new(late) }), Answer::Other),
+            };
+        }
+    }
+
     fn path(&self, key: &str) -> Result<Path> {
         Ok(self.base.parts().chain(parse_key(key)?.parts()).collect())
     }
@@ -88,6 +120,11 @@ fn answer_of<T>(r: &std::result::Result<T, Error>) -> Answer {
         Err(Error::NotFound { .. }) => Answer::Absent,
         Err(_) => Answer::Other,
     }
+}
+
+/// Whether the store answered 429. `object_store` keeps the status only in the error's text.
+fn throttled<T>(r: &std::result::Result<T, Error>) -> bool {
+    matches!(r, Err(e @ Error::Generic { .. }) if e.to_string().contains("429 Too Many Requests"))
 }
 
 /// A definite client error (403, 401): the call did not apply and no retry fixes it. [`Failure::Refused`], so the startup probe exits
@@ -108,9 +145,8 @@ impl MetaStore for ObjectMetaStore {
     async fn create(&self, key: &str, value: Bytes) -> Result<Created> {
         check_value(OBJECT_MAX_VALUE_BYTES, &value)?;
         let path = self.path(key)?;
-        let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(PutMode::Create)).await;
+        let (r, mut answer) = self.write(&path, value, None).await;
         refused(&r)?;
-        let mut answer = answer_of(&r);
         // `object_store` reads a 412 and a 409 alike as AlreadyExists; the key says which, and the kernel reads it (`refused_create`):
         // present, it exists; absent, a delete won (S3's create-only 409); unreadable, no answer.
         if answer == Answer::ConditionFailed {
@@ -132,11 +168,10 @@ impl MetaStore for ObjectMetaStore {
     async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> Result<Cas> {
         check_value(OBJECT_MAX_VALUE_BYTES, &value)?;
         let path = self.path(key)?;
-        let mode = PutMode::Update(UpdateVersion { e_tag: Some(etag.to_string()), version: None });
-        let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(mode)).await;
+        let (r, answer) = self.write(&path, value, Some(etag)).await;
         refused(&r)?;
         // A 409 (a racing conditional write) did not apply, but it is not a refusal of this version: no answer, so the caller reads back.
-        let answer = if matches!(r, Err(Error::AlreadyExists { .. })) { Answer::Other } else { answer_of(&r) };
+        let answer = if matches!(r, Err(Error::AlreadyExists { .. })) { Answer::Other } else { answer };
         match metastore_reply::verdict(Call::PutIf, answer) {
             Verdict::Applied => r.ok().and_then(|p| p.e_tag).map(Cas::Put).ok_or_else(|| ambiguous("object", "put_if", "applied, but the store returned no ETag")),
             // 412 stale, 404 absent (folded in by object_store): not applied

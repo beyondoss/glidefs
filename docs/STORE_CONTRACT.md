@@ -13,7 +13,7 @@ suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractSt
   `scripts/store-contract-aws.sh`, which writes `~/.cache/tmp/pgfs/store-contract/<sha9>.pass`; DynamoDB by hand from the homelab host;
   `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`; Express is out of this build, D17: the adapter seam takes it back unchanged). A live leg fails, never skips, without its resource.
   Any other bucket (Azure, Google, an emulator): `live_cloud_store_conforms` and `live_cloud_metastore_conforms`, given `GLIDEFS_STORE_TEST_URL` and
-  `GLIDEFS_STORE_TEST_OPTIONS` (JSON). Azurite passes both; Google has not been run.
+  `GLIDEFS_STORE_TEST_OPTIONS` (JSON). Azurite, Google Cloud Storage and S3 pass both (2026-12-26).
   Each leg is at most 25 histories (S3 20, DynamoDB scan 20: a Scan pages) of 4 clients x 9 calls, no ramp, and a HARD request budget in
   code (`live::BUDGET` 1,200 per leg; every S3 and DynamoDB request is spent, cleanup and the stale-incarnation check included, and the
   leg panics past it; the S3 store is built with `max_retries` 0, so one call is one request). The env may only lower the history count. The DynamoDB legs need a DEDICATED empty table (a 1-page Scan precheck fails the
