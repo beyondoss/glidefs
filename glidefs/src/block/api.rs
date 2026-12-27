@@ -167,6 +167,10 @@ pub struct ExportInfoResponse {
     /// which same-node incarnation won the attach.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_revision: Option<u64>,
+    /// Cache losses accepted for the volume (`POST /api/exports/{name}/rollback`), of the head this answer is about: a consumer that must not
+    /// trust older state (a saved memory image) compares it. Absent when the export holds no head: trust nothing older then.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub rollbacks: Option<u64>,
 }
 
 /// A snapshot's size, from its own manifest.
@@ -195,6 +199,7 @@ impl From<ExportInfo> for ExportInfoResponse {
             fs_used_bytes: e.fs_used_bytes,
             generation: (e.generation > 0).then_some(e.generation),
             lease_revision: (e.lease_revision > 0).then_some(e.lease_revision),
+            rollbacks: e.rollbacks,
         }
     }
 }
@@ -307,6 +312,11 @@ pub struct ApiResponse {
     pub mark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
+    /// Whose loss it is: the marked head's holder, `<node_id>:<incarnation>` (as in [`HeadRow`]), and its incarnation. Absent when the head records none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inc: Option<String>,
 }
 
 impl ApiResponse {
@@ -318,6 +328,8 @@ impl ApiResponse {
             dropped_blocks: None,
             mark: None,
             since: None,
+            holder: None,
+            inc: None,
         }
     }
 
@@ -329,6 +341,8 @@ impl ApiResponse {
             error: Some(error.into()),
             mark: None,
             since: None,
+            holder: None,
+            inc: None,
         }
     }
 }
@@ -399,10 +413,21 @@ fn error_response(status: StatusCode, message: &str) -> Response<BoxBody> {
     json_response(status, &ApiResponse::error(message))
 }
 
-/// `409 cache_lost:`, carrying the name a rollback must send back (`mark`, `since`).
-fn cache_lost_response(e: &RouterError, attach_id: u128, since_version: u64) -> Response<BoxBody> {
-    let body = ApiResponse { mark: Some(format!("{attach_id:032x}")), since: Some(since_version), ..ApiResponse::error(format!("cache_lost: {e}")) };
+/// `409 cache_lost:`, carrying the name a rollback must send back (`mark`, `since`) and whose loss it is (`holder`, `inc`).
+fn cache_lost_response(e: &RouterError, attach_id: u128, since_version: u64, holder: u128, inc: u128) -> Response<BoxBody> {
+    let body = ApiResponse {
+        mark: Some(format!("{attach_id:032x}")),
+        since: Some(since_version),
+        holder: (holder != 0).then(|| holder_text(holder)),
+        inc: (inc != 0).then(|| inc_hex(inc)),
+        ..ApiResponse::error(format!("cache_lost: {e}"))
+    };
     json_response(StatusCode::CONFLICT, &body)
+}
+
+/// A holder as the PUT's `holder` writes it: `<node_id>:<incarnation>`, both decimal u64.
+fn holder_text(holder: u128) -> String {
+    format!("{}:{}", (holder >> 64) as u64, holder as u64)
 }
 
 /// The 32 lowercase hex digits an `inc` travels as (T4.13): fixed width, no bigint needed by a Go or JS client.
@@ -1252,7 +1277,7 @@ where
                                     inc: inc_hex(h.inc),
                                     ver: h.ver,
                                     life: format!("{:?}", h.life).to_lowercase(),
-                                    holder: format!("{}:{}", (h.holder >> 64) as u64, h.holder as u64),
+                                    holder: holder_text(h.holder),
                                     class: match h.class {
                                         crate::head::HeadClass::Instance => "instance",
                                         crate::head::HeadClass::DataVolume => "data_volume",
@@ -4289,6 +4314,7 @@ mod tests {
         let put = request(&a, Method::PUT, "/api/exports/vol1", Some(&body(1))).await;
         assert_eq!(put.status(), StatusCode::CREATED);
         let info = body_json(put).await;
+        assert_eq!(info["rollbacks"].as_u64(), Some(0), "{info}");
         let q = format!("intent=attach&pool={}&inc={}&class=instance", info["pool"].as_str().unwrap(), info["inc"].as_str().unwrap());
         assert_eq!(request(&a, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
 
@@ -4303,6 +4329,7 @@ mod tests {
         let json = body_json(resp).await;
         assert_eq!(status, StatusCode::CONFLICT, "{json}");
         assert!(json["error"].as_str().unwrap().starts_with("cache_lost"), "{json}");
+        assert_eq!((json["holder"].as_str(), json["inc"].as_str()), (Some("1:1"), info["inc"].as_str()), "the late writer is named, not the caller: {json}");
     }
 
     /// A blank volume (no `from`) gets its own pool (= its name).
@@ -4506,6 +4533,7 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         let refused = body_json(refused).await;
         let lost = head().await;
+        assert_eq!((refused["holder"].as_str(), refused["inc"].as_str()), (Some(holder_text(lost.holder).as_str()), Some(inc.as_str())), "{refused}");
 
         // The writer the refusal named attaches again (its cache was not lost after all): the name the operator holds is stale.
         let resp = request_raw(a, Method::PUT, &attach(1), Some(&body(3))).await;
@@ -4526,7 +4554,11 @@ mod tests {
         assert_eq!(again.status(), StatusCode::OK);
         assert_eq!(body_json(again).await, first, "a repeat answers as the first did");
         let resp = request_raw(b, Method::PUT, &attach(2), Some(&body(4))).await;
-        assert!(resp.status().is_success(), "{:?}", body_json(resp).await);
+        assert!(resp.status().is_success());
+        let attached = body_json(resp).await;
+        assert_eq!(attached["rollbacks"].as_u64(), Some(1), "{attached}");
+        let info = body_json(request_raw(b, Method::GET, &format!("/api/exports/vol1?pool=vol1&inc={inc}"), None).await).await;
+        assert_eq!(info["rollbacks"].as_u64(), Some(1), "{info}");
         let theirs = head().await;
         assert_ne!(theirs.mark, 0);
         let late = request_raw(c, Method::POST, &accept, None).await;

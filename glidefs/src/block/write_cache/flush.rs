@@ -538,7 +538,13 @@ impl WriteCache<Active> {
     pub async fn set_head(&self, handle: Arc<crate::head::HeadHandle>) {
         let (h, _) = handle.current().await;
         *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        *self.inner.head_rollbacks.lock() = Some(h.rollbacks);
         *self.inner.head.lock() = Some(handle);
+    }
+
+    /// The `rollbacks` of the head this writer attached to; `None` while it holds no head (an open that was fenced).
+    pub fn head_rollbacks(&self) -> Option<u64> {
+        *self.inner.head_rollbacks.lock()
     }
 
     /// Settle a commit that may have landed unanswered, and name the next packs after it (`HeadHandle::resolve`). Called under `flush_lock` before
@@ -573,7 +579,7 @@ impl WriteCache<Active> {
         // `mut_attach_dir_ahead_refused`: a directory holding an id the head's clear mark never held (the persist ran, the seize's CAS did not) is a lost cache.
         let go = if cfg!(feature = "mut_attach_dir_ahead_refused") && head.mark == 0 && matches!(local, Local::Attached(_)) { None } else { attach_go(head.mark, local, id) };
         go.ok_or_else(|| {
-            let err = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
+            let err = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since, holder: head.holder, inc: head.inc };
             crate::failloud::record(crate::failloud::Leak::CacheLost, name, &err);
             err
         })
@@ -615,7 +621,7 @@ impl WriteCache<Active> {
             Local::Attached(id) => Ok(id),
             // A head that does not exist yet holds no mark: the go-ahead is decided over mark `0` and an absent directory (a `Proceed`).
             Local::Absent => {
-                let go = attach_go(0, Local::Absent, glidefs_kernels::cache_loss::attach_id(rand::random::<u128>())).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
+                let go = attach_go(0, Local::Absent, glidefs_kernels::cache_loss::attach_id(rand::random::<u128>())).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0, holder: 0, inc: 0 })?;
                 Ok(self.persist_attach_id(go)?.mark())
             }
         }
