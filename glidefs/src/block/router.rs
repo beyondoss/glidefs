@@ -515,6 +515,8 @@ pub struct ExportInfo {
     /// owning this export (0 = un-fenced on this half). Composed with
     /// `generation` into the fence token; see [`crate::block::fence`].
     pub lease_revision: u64,
+    /// Cache losses accepted for the volume (the head's `rollbacks`); `None` for an export that holds no head.
+    pub rollbacks: Option<u64>,
 }
 
 /// Readiness check result for health endpoint.
@@ -1931,6 +1933,7 @@ impl ExportRouter {
             fs_used_bytes: None,
             generation: (tok >> 64) as u64,
             lease_revision: tok as u64,
+            rollbacks: Some(read.head().rollbacks),
         }))
     }
 
@@ -2153,9 +2156,9 @@ impl ExportRouter {
             return Err(e);
         }
         // With no head, only a volume this node never served (`cache_loss::may_make_head`) is known to have nothing here the store lacks.
-        let (mark, mark_since, head_tok) = match stored {
-            Some(read) => (read.head().mark, read.head().mark_since, read.head().tok),
-            None if glidefs_kernels::cache_loss::may_make_head(self.local_pool(name)?.is_some(), !brought, false, None) => (0, 0, 0),
+        let (mark, mark_since, head_tok, holder, inc) = match stored {
+            Some(read) => (read.head().mark, read.head().mark_since, read.head().tok, read.head().holder, read.head().inc),
+            None if glidefs_kernels::cache_loss::may_make_head(self.local_pool(name)?.is_some(), !brought, false, None) => (0, 0, 0, 0, 0),
             None => return Err(e),
         };
         let reads = match crate::block::local_record::read(&config.token_path(), Some(16), "the held token") {
@@ -2172,7 +2175,7 @@ impl ExportRouter {
             }
             glidefs_kernels::local_record::Damaged::Lost if mark == 0 => Err(e),
             glidefs_kernels::local_record::Damaged::Lost => {
-                let lost = CacheError::CacheLost { attach_id: mark, since_version: mark_since };
+                let lost = CacheError::CacheLost { attach_id: mark, since_version: mark_since, holder, inc };
                 crate::failloud::record(crate::failloud::Leak::CacheLost, name, &e);
                 Err(lost.into())
             }
@@ -5625,6 +5628,7 @@ impl ExportRouter {
                 fs_used_bytes: None,
                 generation,
                 lease_revision,
+                rollbacks: state.cache.head_rollbacks(),
             };
             (info, Arc::downgrade(&state.handler), StoredSource::of(state))
         };
@@ -5671,6 +5675,7 @@ impl ExportRouter {
                     fs_used_bytes: None,
                     generation,
                     lease_revision,
+                    rollbacks: state.cache.head_rollbacks(),
                 };
                 (info, (Arc::downgrade(&state.handler), StoredSource::of(state)))
             })
@@ -9416,7 +9421,7 @@ mod tests {
         let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
         let err = c.create_export(test_export_config("vol-lost"), false, None, None).await.unwrap_err();
         assert!(
-            matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, since_version }) if *attach_id == marked.mark && *since_version == marked.mark_since),
+            matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, since_version, .. }) if *attach_id == marked.mark && *since_version == marked.mark_since),
             "{err}"
         );
         assert_eq!(crate::failloud::count(crate::failloud::Leak::CacheLost), before + 1, "the refusal is counted (paged)");
@@ -9458,7 +9463,7 @@ mod tests {
         // Another node is refused, and names the writer.
         let b = create_test_router_on(&db, Arc::clone(&s3)).await;
         let err = b.create_export(test_export_config("vol-back"), false, None, None).await.unwrap_err();
-        let RouterError::Cache(CacheError::CacheLost { attach_id, since_version }) = err else { panic!("{err}") };
+        let RouterError::Cache(CacheError::CacheLost { attach_id, since_version, .. }) = err else { panic!("{err}") };
 
         let a = crashed_and_restarted(a, &da, &s3).await;
         a.create_export(test_export_config("vol-back"), false, None, None).await.unwrap();
@@ -9854,7 +9859,7 @@ mod tests {
         std::fs::write(config.attach_path(), crate::block::local_record::seal(&7u128.to_le_bytes())).unwrap();
         assert_eq!(WriteCache::attach_go_on("vol-restart", &config, &head(7)).unwrap().mark(), 0, "a replay sets no mark");
         // Another attach's mark, or none in the directory, is refused.
-        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(8)), Err(CacheError::CacheLost { attach_id: 8, since_version: 3 })));
+        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(8)), Err(CacheError::CacheLost { attach_id: 8, since_version: 3, .. })));
         std::fs::remove_file(config.attach_path()).unwrap();
         assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(7)), Err(CacheError::CacheLost { .. })));
         // No mark: proceed and mint an id.

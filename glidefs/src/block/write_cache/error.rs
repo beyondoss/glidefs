@@ -136,7 +136,8 @@ pub enum CacheError {
     /// acknowledged writes silently, so nothing is opened. `attach_id` names the writer; `since_version` is the head version it attached at. The
     /// operator accepts the loss with `POST /api/exports/{name}/rollback`, naming both (`HeadRegister::rollback`).
     #[error("cache lost: the head holds writer mark {attach_id:032x} (set at head version {since_version}) and this cache does not own it; acknowledged writes may be unpublished (accept the loss with a rollback)")]
-    CacheLost { attach_id: u128, since_version: u64 },
+    /// `holder` (`(node_id << 64) | incarnation`, `0`: not recorded) and `inc` are the marked head's.
+    CacheLost { attach_id: u128, since_version: u64, holder: u128, inc: u128 },
 
     /// A file this cache wrote for itself does not check (`local_record`): it is never read as absent, never written, or an older format. The
     /// open decides what becomes of the directory (`local_record::damaged_open`).

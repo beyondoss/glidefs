@@ -123,7 +123,7 @@ PUT is idempotent. Same size → returns current state. Larger size → grows th
 | `/api/exports/{name}` | DELETE | Remove export. `?purge=true` deletes local cache and all S3 snapshots. |
 | `/api/exports/{name}/drain` | POST | Flush all dirty blocks to S3 (no snapshot created) |
 | `/api/exports/{name}/flush-mode?pool=&inc=` | POST | Switch a running export between `auto` (background upload) and `manual` (upload only on drain, snapshot or SSD pressure). Body `{"mode":"auto"\|"manual"}`. Idempotent. |
-| `/api/exports/{name}/rollback?pool=&inc=&mark=&since=` | POST | Accept a cache loss: clear the writer mark an attach was refused for (`409 cache_lost`, whose body carries `mark` and `since`); the volume rolls back to its last published head. `409 mark_moved` if another writer attached since |
+| `/api/exports/{name}/rollback?pool=&inc=&mark=&since=` | POST | Accept a cache loss: clear the writer mark an attach was refused for (`409 cache_lost`, whose body carries `mark`, `since`, `holder` and `inc`); the volume rolls back to its last published head. `409 mark_moved` if another writer attached since |
 | `/api/exports/{name}/snapshot` | POST | Flush dirty blocks + create versioned snapshot. Optional body `{"tag": "..."}`. Returns `{sequence, manifest_etag, tag}`. |
 | `/api/exports/{name}/snapshots` | GET | List snapshot sequences in ascending order |
 | `/api/exports/{name}/snapshots/{seq}` | DELETE | Delete a specific snapshot (idempotent) |

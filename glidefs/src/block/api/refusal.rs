@@ -32,7 +32,7 @@ fn conflict(message: String) -> Answer {
 pub(super) fn refusal(name: &str, e: RouterError) -> Response<BoxBody> {
     // Two answers carry more than a status and a message.
     match e {
-        RouterError::Cache(CacheError::CacheLost { attach_id, since_version }) => return cache_lost_response(&e, attach_id, since_version),
+        RouterError::Cache(CacheError::CacheLost { attach_id, since_version, holder, inc }) => return cache_lost_response(&e, attach_id, since_version, holder, inc),
         RouterError::DeviceCapacity { .. } => return device_error_response(name, &e),
         _ => {}
     }

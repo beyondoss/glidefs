@@ -927,6 +927,9 @@ pub(crate) struct CacheInner {
     /// nothing (`CacheError::NoHead`).
     pub(crate) head: Mutex<Option<Arc<crate::head::HeadHandle>>>,
 
+    /// The `rollbacks` of that head, set with it: a rollback counted after this writer attached also fences it.
+    pub(crate) head_rollbacks: Mutex<Option<u64>>,
+
     /// The `pack_epoch` of the manifest this writer last stored (`WriteCache::publish_live`). The in-memory manifest is *ahead* of the stored
     /// one while its `pack_epoch` is greater: a flush then PUTs before it evicts anything (`manifest_cover::needs_put`).
     pub(crate) manifest_published_epoch: std::sync::atomic::AtomicU64,
