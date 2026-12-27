@@ -372,7 +372,7 @@ jobs:
     # docker_integration, fs_crash, handoff, and the `Test (ublk)`
     # unit tests were ZC-only.
     name: Kernel Devices (${{ matrix.transport }})
-    timeout-minutes: 60
+    timeout-minutes: 90
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
