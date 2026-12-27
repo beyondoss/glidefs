@@ -340,8 +340,9 @@ impl MinioFixture {
 
 /// A proxy in front of MinIO that enforces `If-Match` on DELETE (clause C3): the DELETE goes through only when the object's ETag is the one
 /// named, else 412 and the object stays. Every other request is forwarded as it came (the client's SigV4 signature covers its own `Host`,
-/// which is kept). The check is a HEAD then a DELETE, not one atomic step: enough for a fixture with one writer per key, which is all the
-/// handoff tests have. It runs on its own thread and runtime, so a test that blocks its own runtime does not stall the daemons.
+/// which is kept). The check is a HEAD then a DELETE, so no other write goes through between them (`Upstream::writes`): the daemon's startup
+/// probe races an update against a delete, and refuses a store where both can win. The proxy runs on its own thread and runtime, so a test
+/// that blocks its own runtime does not stall the daemons.
 mod cond_delete_proxy {
     use http_body_util::{BodyExt, Full};
     use hyper::body::{Bytes, Incoming};
@@ -357,11 +358,17 @@ mod cond_delete_proxy {
     struct Upstream {
         base: String,
         client: reqwest::Client,
+        /// Held shared by every write and alone by a conditional DELETE, from its HEAD to its answer.
+        writes: tokio::sync::RwLock<()>,
     }
 
     /// Serve on a free loopback port; the returned URL is the proxy's.
     pub fn spawn(upstream: &str) -> anyhow::Result<String> {
-        let up = Arc::new(Upstream { base: upstream.trim_end_matches('/').to_string(), client: reqwest::Client::new() });
+        let up = Arc::new(Upstream {
+            base: upstream.trim_end_matches('/').to_string(),
+            client: reqwest::Client::new(),
+            writes: tokio::sync::RwLock::new(()),
+        });
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -417,6 +424,14 @@ mod cond_delete_proxy {
         let (parts, body) = req.into_parts();
         let body = body.collect().await?.to_bytes();
         let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+        let conditional_delete = parts.method == http::Method::DELETE && parts.headers.contains_key(http::header::IF_MATCH);
+        let is_read = parts.method == http::Method::GET || parts.method == http::Method::HEAD;
+        let (mut _alone, mut _shared) = (None, None);
+        if conditional_delete {
+            _alone = Some(up.writes.write().await);
+        } else if !is_read {
+            _shared = Some(up.writes.read().await);
+        }
         if parts.method == http::Method::DELETE
             && let Some(want) = parts.headers.get(http::header::IF_MATCH).and_then(|v| v.to_str().ok())
         {
