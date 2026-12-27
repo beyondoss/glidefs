@@ -30,7 +30,11 @@ mut_detach_ignores_token	y	kernels+glidefs:a_late_detach_of_an_older_attach_is_r
 mut_discard_before_accept	y	kernels+glidefs:a_refused_purge_discards_nothing	-
 mut_failed_recover_deletes	y	kernels	-
 mut_failed_write_keeps_its_crc	-	glidefs:a_write_that_failed_half_way_leaves_no_stale_baseline	-
+<<<<<<< HEAD
 mut_gc_unknown_keys_unchecked	-	glidefs:a_pool_with_a_key_of_no_known_family_is_not_collected	-
+=======
+mut_full_disk_fails_writes	-	glidefs:a_write_that_finds_the_disk_full_waits_for_room	-
+>>>>>>> origin/main
 mut_zeroes_take_no_block_lock	-	glidefs:a_zeroing_waits_for_the_write_inside_its_block	-
 mut_baseline_after_the_bytes	-	glidefs:a_landing_leaves_no_baseline_of_bytes_another_replaced	-
 mut_gc_coverage_unchecked	y	glidefs:a_pool_with_an_unreadable_root_makes_the_run_incomplete	-

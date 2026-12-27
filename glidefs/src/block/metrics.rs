@@ -44,7 +44,7 @@ pub struct ExportMetrics {
     /// Backfill fetches abandoned at the write deadline: the claim they held is released (`fetch_within`). Expected 0.
     pub backfill_fetch_timeouts: AtomicU64,
 
-    /// Guest requests that waited for a store that was not answering (`BlockHandler::ride_out`).
+    /// Guest requests that waited for a store that was not answering, or for room on the local disk (`BlockHandler::ride_out`).
     pub store_waits: AtomicU64,
 
     /// Of those, the ones failed with EIO: the store did not come back in time, or the export was going away.
@@ -1006,9 +1006,9 @@ pub fn prometheus_header() -> &'static str {
 # TYPE glidefs_clean_wait_timeouts_total counter
 # HELP glidefs_backfill_fetch_timeouts_total Backfill fetches abandoned at the write deadline, the claim they held released (expected 0)
 # TYPE glidefs_backfill_fetch_timeouts_total counter
-# HELP glidefs_store_waits_total Guest requests that waited for an object store that was not answering
+# HELP glidefs_store_waits_total Guest requests that waited for an object store that was not answering, or for room on a full local disk
 # TYPE glidefs_store_waits_total counter
-# HELP glidefs_store_waits_failed_total Guest requests failed with EIO after such a wait (expected 0)
+# HELP glidefs_store_waits_failed_total Guest requests failed after such a wait (expected 0)
 # TYPE glidefs_store_waits_failed_total counter
 # HELP glidefs_guest_bytes_read_total Total bytes read by guest
 # TYPE glidefs_guest_bytes_read_total counter

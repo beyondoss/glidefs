@@ -66,7 +66,8 @@ async fn handler_with_ssd_util() -> (BlockHandler, Arc<AtomicU64>, TempDir) {
         Arc::new(Notify::const_new()),
         DEFAULT_FLUSH_THRESHOLD,
         None,
-    );
+    )
+    .with_store_wait_ms(200);
 
     (handler, ssd_util, temp_dir)
 }
@@ -75,7 +76,7 @@ async fn handler_with_ssd_util() -> (BlockHandler, Arc<AtomicU64>, TempDir) {
 // SSD full rejects new blocks
 // =============================================================================
 
-/// At >95% SSD utilization, writes to new blocks return ENOSPC.
+/// At >95% SSD utilization, writes to new blocks wait, and return ENOSPC when no room comes.
 /// Overwrites to existing blocks succeed. Reads still work.
 #[tokio::test]
 async fn test_ssd_full_rejects_new_blocks() {
