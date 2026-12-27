@@ -14,7 +14,6 @@ use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
 use glidefs::config::Settings;
-use glidefs::parse_object_store::parse_url_opts;
 
 /// Fixed block size for the chunked architecture: 128KB.
 const BLOCK_SIZE: u32 = 131_072;
@@ -27,29 +26,14 @@ pub struct ReadonlyHandler {
     _temp_dir: tempfile::TempDir,
 }
 
-/// Parse the GlideFS config file and create an object store + base path.
+/// Open the store of `settings`: the store, its conditional DELETE (a `ContentStore` is built with it, and a store without one is refused here)
+/// and the base path.
 pub fn setup_object_store(
     settings: &Settings,
-) -> Result<(Arc<dyn ObjectStore>, String)> {
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    Ok((Arc::from(object_store), path_from_url.to_string()))
-}
-
-/// S3's conditional DELETE for the store `setup_object_store` opens: a `ContentStore` is built with it, and a store without one is refused here.
-pub fn setup_cond_delete(settings: &Settings) -> Result<Arc<dyn glidefs::metastore::CondDelete>> {
-    Ok(glidefs::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?)
+) -> Result<(Arc<dyn ObjectStore>, Arc<dyn glidefs::metastore::CondDelete>, String)> {
+    let opened = settings.open_store()?;
+    let cond_delete = opened.required_ops()?;
+    Ok((opened.store, cond_delete, opened.path.to_string()))
 }
 
 /// Load a volume manifest from S3 and create a read-only BlockHandler.

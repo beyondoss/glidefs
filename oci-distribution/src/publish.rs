@@ -26,10 +26,9 @@ pub async fn run_publish(
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
-    let (object_store, db_path) = config::setup_object_store(&settings)?;
+    let (object_store, cond_delete, db_path) = config::setup_object_store(&settings)?;
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let cond_delete = config::setup_cond_delete(&settings)?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, cond_delete));
 
     let layers = if let Some(ref base_name) = base_manifest {

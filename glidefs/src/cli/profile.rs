@@ -20,7 +20,6 @@ use crate::block::content_store::ContentStore;
 use crate::config::Settings;
 use crate::oci::profile_runner::{ProfileOutcome, ProfileSpec, profile_base};
 use crate::oci::sandbox::SandboxKind;
-use crate::parse_object_store::parse_url_opts;
 
 pub struct ProfileArgs {
     pub name: String,
@@ -48,21 +47,10 @@ pub async fn run_profile(args: ProfileArgs) -> Result<()> {
     // --- Setup (mirrors bless) ---
     let settings = Settings::from_file(&args.config)
         .with_context(|| format!("load config from {}", args.config.display()))?;
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &settings.storage.url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let base = format!("{}/exports/{}", path_from_url, args.s3_prefix);
-    let cond_delete = crate::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     let sandbox = match &args.sandbox {

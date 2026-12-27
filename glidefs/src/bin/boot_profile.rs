@@ -37,7 +37,6 @@ async fn main() -> anyhow::Result<()> {
     use glidefs::config::Settings;
     use glidefs::oci::boot_capture_served::{capture_boot_blocks_served, BootProfileOptions};
     use glidefs::oci::sandbox::{select_sandbox, Sandbox};
-    use glidefs::parse_object_store::parse_url_opts;
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -68,22 +67,10 @@ async fn main() -> anyhow::Result<()> {
 
     // ---- store + content store (mirrors bless) ----
     let settings = Settings::from_file(&config)?;
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn glidefs::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
-    let cond_delete = glidefs::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
 
     // Layered images are stored as N content-addressed ext4 layer blobs, served
     // via overlayfs over per-layer block devices. Profile that faithfully.

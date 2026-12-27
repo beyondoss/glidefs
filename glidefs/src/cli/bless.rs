@@ -17,7 +17,6 @@ use crate::oci::layer_store::{
 };
 use crate::oci::pull::{pull_image, pull_layer_to_tempfile};
 use crate::oci::sandbox::{select_sandbox, Sandbox};
-use crate::parse_object_store::parse_url_opts;
 use anyhow::{Context, Result};
 use ext4::writer::WriterOption;
 use oci_registry::{Credentials, RegistryClient};
@@ -184,24 +183,12 @@ pub async fn run_bless(
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let cond_delete = crate::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     info!(image = %image_path.display(), name = %name, "starting bless");
@@ -293,24 +280,12 @@ pub async fn run_bless_oci(
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let cond_delete = crate::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Resolve OCI image to get layer sizes for device size estimation ---
@@ -577,23 +552,11 @@ pub async fn run_bless_oci_erofs(
     // --- S3 setup ---
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let cond_delete = crate::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Resolve image + estimate device size (same headroom as ext4 path) ---
@@ -835,21 +798,9 @@ pub async fn run_bless_oci_layered(
     // --- S3 setup ---
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
-    let url = settings.storage.url.clone();
-    let env_vars = settings.cloud_provider_env_vars();
-    let (object_store, path_from_url) = parse_url_opts(
-        &url.parse()?,
-        env_vars.into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
-    let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
-    let cond_delete = crate::parse_object_store::required_cond_delete(
-        &settings.storage.url.parse()?,
-        settings.cloud_provider_env_vars().into_iter(),
-        Some(settings.storage.connect_timeout()),
-        Some(settings.storage.request_timeout()),
-    )?;
+    let opened = settings.open_store()?;
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = opened.required_ops()?;
+    let (object_store, path_from_url) = (opened.store, opened.path);
     let db_path = path_from_url.to_string();
 
     // --- Resolve image ---

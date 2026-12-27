@@ -272,6 +272,29 @@ mod live_tests {
         .await;
     }
 
+    /// Any provider: `GLIDEFS_STORE_TEST_URL`, its credentials as a JSON object of options in `GLIDEFS_STORE_TEST_OPTIONS`. The metadata store's
+    /// startup probe (its race included) and the conformance suite, through the production opener.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: any provider (GLIDEFS_STORE_TEST_URL, GLIDEFS_STORE_TEST_OPTIONS)"]
+    async fn live_cloud_metastore_conforms() {
+        let (run, budget) = (live::run_id(), Arc::new(live::Budget::default()));
+        guarded(
+            async {
+                let probe = live::cloud(&run, "probe", &budget);
+                glidefs::metastore::probe::run_once(probe.as_ref(), "dir").await.unwrap_or_else(|e| panic!("the startup probe refused it: {e}"));
+                let sum = conformance(SuiteCfg { histories: histories(12), ..s3_cfg() }, |seed| Arc::new(MetaBackend(live::cloud(&run, &format!("h{seed}"), &budget))))
+                    .await
+                    .unwrap_or_else(|v| panic!("the store broke the contract:\n{}", v.0));
+                eprintln!("metastore: {sum:?}; requests spent: {}", budget.used());
+                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
+                sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
+                stale_incarnation_is_refused(&MetaBackend(live::cloud(&run, "inc", &budget)), 1 << 41).await.unwrap_or_else(|e| panic!("stale incarnation: {e}"));
+            },
+            live::clean(live::cloud(&run, "", &Arc::new(live::Budget::default())), &run),
+        )
+        .await;
+    }
+
     /// The startup probe on the live backend: it passes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: the startup probe (BEYOND_S3_TEST_BUCKET)"]
@@ -343,14 +366,24 @@ mod live {
     /// S3 Standard under `glidefs-store-contract/{run}/{ns}/`.
     pub fn s3(bucket: &str, run: &str, ns: &str, budget: &Arc<Budget>) -> Arc<dyn MetaStore> {
         let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}/{ns}").parse().unwrap();
-        let inner: Arc<dyn MetaStore> = Arc::new(ObjectMetaStore::s3(&url, vec![("aws_region".into(), region())], None, None).expect("the production store builder"));
+        let inner: Arc<dyn MetaStore> = Arc::new(ObjectMetaStore::open(&url, vec![("aws_region".into(), region())], None, None).expect("the production store builder"));
+        Arc::new(Counted { inner, budget: budget.clone() })
+    }
+
+    /// The metadata store of `GLIDEFS_STORE_TEST_URL`, under `glidefs-store-contract/{run}/{ns}/`.
+    pub fn cloud(run: &str, ns: &str, budget: &Arc<Budget>) -> Arc<dyn MetaStore> {
+        let (url, options) = super::super::live::cloud_target(&format!("{run}/{ns}"));
+        let inner: Arc<dyn MetaStore> = Arc::new(ObjectMetaStore::open(&url, options, None, None).expect("the production store builder"));
         Arc::new(Counted { inner, budget: budget.clone() })
     }
 
     /// Remove every key of the run, and fail (panic) if any is left or any removal failed: a leak is a finding.
     pub async fn clean_run(bucket: &str, run: &str) {
         // its own budget: a leg that died over its cap must still clean up (one request per key, bounded by what the leg wrote)
-        let store = s3(bucket, run, "", &Arc::new(Budget::default()));
+        clean(s3(bucket, run, "", &Arc::new(Budget::default())), run).await;
+    }
+
+    pub async fn clean(store: Arc<dyn MetaStore>, run: &str) {
         let mut failed = Vec::new();
         for k in store.list("").await.unwrap_or_else(|e| panic!("cleanup of run {run}: list failed: {e}")) {
             match store.get(&k).await {

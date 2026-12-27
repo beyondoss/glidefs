@@ -442,6 +442,10 @@ mut_probe_c1mp_duplicate_unprobed = []
 mut_metastore_other_is_rejected = []
 # A create refused while its key reads back absent (S3 409 ConditionalRequestConflict) is reported as already existing: Verus red on `metastore_reply::thm_a_concurrent_delete_is_never_a_refusal`; kernels test `a_create_deleted_concurrently_is_not_already_exists`.
 mut_metastore_deleted_is_exists = []
+# A conditional delete refused while its key cannot be read back is taken as gone: Verus red on `metastore_reply::refused_delete`; kernels test `a_refused_delete_is_read_from_its_key`.
+mut_refused_delete_unread_is_gone = []
+# A version label of 0 is sent to Google as it stands, where it means "only if absent": Verus red on `metastore_reply::generation_condition`; kernels test `a_label_never_becomes_only_if_absent`.
+mut_generation_zero_kept = []
 # D18: a conditional write drops the incarnation: Verus red on `ddb_meta::thm_a_conditional_write_names_version_and_incarnation`; kernels test `a_conditional_write_names_the_incarnation`.
 mut_ddb_condition_drops_inc = []
 # A missing table read as an absent key: Verus red on `ddb_meta::thm_a_missing_table_is_never_a_reply`; kernels test `a_missing_table_is_ambiguous`.

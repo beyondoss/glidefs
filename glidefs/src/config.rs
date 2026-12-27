@@ -890,6 +890,17 @@ impl Settings {
         Ok(())
     }
 
+    /// Open the store `[storage] url` names, with the credentials and timeouts of this config.
+    pub fn open_store(&self) -> anyhow::Result<crate::parse_object_store::Opened> {
+        Ok(crate::parse_object_store::open_store(
+            &self.storage.url.parse()?,
+            self.cloud_provider_env_vars(),
+            Some(self.storage.connect_timeout()),
+            Some(self.storage.request_timeout()),
+            None,
+        )?)
+    }
+
     pub fn cloud_provider_env_vars(&self) -> Vec<(String, String)> {
         let mut env_vars = Vec::new();
         if let Some(aws) = &self.aws {

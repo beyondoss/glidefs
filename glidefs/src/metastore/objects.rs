@@ -1,12 +1,12 @@
-//! S3 Standard: `object_store` for the writes and reads, and the conditional DELETE `object_store` has no call for
-//! (`parse_object_store::S3Delete`, `If-Match` on DELETE, the same signer).
+//! The storage URL's own store (S3, Azure Blob or Google): `object_store` for the writes and reads, and the conditional DELETE it has no call for
+//! (`store_ops::StoreOps`).
 //!
 //! A key is the object `<base>/<key>`; its ETag is the object's. Which `object_store` error says "not applied" is the whole mapping:
 //! `AlreadyExists` (412 on `If-None-Match`, or a create-only 409: a delete won the race), `Precondition` (412 on `If-Match`) and `NotFound`
 //! are replies; anything else (a transport error, a timeout, a 5xx, a 503 SlowDown) is [`Failure::Ambiguous`], whatever `object_store`'s own
 //! retries did before it (C10).
 use super::{Cas, Created, Failure, MetaStore, OBJECT_MAX_VALUE_BYTES, Result, Versioned, ambiguous, check_value, head_write_timeout, parse_key, parse_prefix};
-use crate::parse_object_store::{S3Delete, SharedHttp, parse_url_opts_retry_on, s3_conditional_delete_on};
+use crate::parse_object_store::open_store;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -23,26 +23,12 @@ pub trait CondDelete: Send + Sync {
     async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String>;
 }
 
-#[async_trait]
-impl CondDelete for S3Delete {
-    async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
-        S3Delete::delete_if_match(self, key, etag).await
-    }
-}
-
 /// The create-only multipart completion of an object store (clause C1-mp, DESIGN-v5.1 s3.4), which `object_store` has no call for: upload
 /// `body` as a one-part multipart upload and complete it with `If-None-Match: *`. `Ok(true)` the object was created, `Ok(false)` the key
 /// already holds an object (412) and the upload was aborted; `Err` ambiguous, or a refusal of the request itself (`returned 501` and the like).
 #[async_trait]
 pub trait CreateOnlyMultipart: Send + Sync {
     async fn complete_create_only(&self, key: &Path, body: Bytes) -> std::result::Result<bool, String>;
-}
-
-#[async_trait]
-impl CreateOnlyMultipart for S3Delete {
-    async fn complete_create_only(&self, key: &Path, body: Bytes) -> std::result::Result<bool, String> {
-        S3Delete::complete_create_only(self, key, body).await
-    }
 }
 
 fn bounded(reader: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
@@ -70,8 +56,8 @@ impl ObjectMetaStore {
         self
     }
 
-    /// The production S3 store and conditional DELETE for `url` (`s3://bucket/prefix`), through the builders every other GlideFS store goes through.
-    pub fn s3(
+    /// The production store and conditional DELETE for `url`, on any provider `open_store` serves.
+    pub fn open(
         url: &url::Url,
         options: Vec<(String, String)>,
         connect_timeout: Option<Duration>,
@@ -80,15 +66,12 @@ impl ObjectMetaStore {
         // One attempt per call: object_store's own retry resends a conditional write after a 5xx, and a write that had landed then answers
         // 412 (or 409), which reads as "not applied". Mutation: the default policy.
         let retry = (!cfg!(feature = "mut_metastore_retries")).then(|| object_store::RetryConfig { max_retries: 0, ..Default::default() });
-        // One HTTP client for the reads and writes and the conditional DELETE: one connection pool, one set of client options.
-        let http = SharedHttp::default();
-        let write_timeout = head_write_timeout(request_timeout);
-        let (store, base) = parse_url_opts_retry_on(url, options.clone(), connect_timeout, write_timeout, retry, http.clone())?;
+        // The writes and the conditional DELETE share one HTTP client: one connection pool, one set of client options.
+        let writer = open_store(url, options.clone(), connect_timeout, head_write_timeout(request_timeout), retry)?;
         // The reads keep the default retry policy and the configured request bound, on a client of their own (a client's timeouts are its own).
-        let (reader, _) = parse_url_opts_retry_on(url, options.clone(), connect_timeout, request_timeout, None, SharedHttp::default())?;
-        let cd = s3_conditional_delete_on(url, options, connect_timeout, write_timeout, http)?
-            .ok_or_else(|| anyhow::anyhow!("the metadata store needs a conditional DELETE: {url} is not an S3 URL"))?;
-        Ok(Self::new(Arc::from(store), Arc::new(cd), base).with_reader(Arc::from(reader)))
+        let reader = open_store(url, options, connect_timeout, request_timeout, None)?;
+        let cd = writer.required_ops()?;
+        Ok(Self::new(writer.store, cd, writer.path).with_reader(reader.store))
     }
 
     fn path(&self, key: &str) -> Result<Path> {

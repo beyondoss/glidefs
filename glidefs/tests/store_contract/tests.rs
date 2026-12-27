@@ -451,6 +451,76 @@ mod live_tests {
         .await;
     }
 
+    /// Any provider (`live::cloud_target`): the whole store contract through the production store and operations; a large upload that starts on an
+    /// absent key and finishes over one written meanwhile is refused; one of several parts lands whole; the versions a listing names are the
+    /// ones a read names, and a DELETE takes them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: any provider (GLIDEFS_STORE_TEST_URL, GLIDEFS_STORE_TEST_OPTIONS)"]
+    async fn live_cloud_store_conforms() {
+        use object_store::ObjectStore;
+        let run = live::run_id();
+        let (store, ops, base) = live::cloud(&run);
+        let budget = Arc::new(live::Budget::default());
+        let (st, dir) = (store.clone(), base.clone());
+        guarded(
+            async move {
+                let cd = live::cond_delete(ops.clone());
+                let mp = Arc::new(live::OpsMp(ops.clone()));
+                let sum = conformance(s3_cfg(), |seed| {
+                    let inner = Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: Some(mp.clone()), base: dir.child(format!("h{seed}")) });
+                    Arc::new(live::Counted { inner, budget: budget.clone() })
+                })
+                .await
+                .unwrap_or_else(|v| panic!("the store broke the contract:\n{}", v.0));
+                eprintln!("store: {sum:?} (requests: {} of {})", budget.used(), live::BUDGET);
+                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
+                sum.at_least(&[&KINDS[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
+                sum.landed_at_least(&[&LANDED[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
+
+                // Written between the start and the finish of a large upload: the finish is refused and the newer object stands.
+                let raced = dir.child("raced");
+                let mut late = ops.begin_create_only(&raced).await.unwrap();
+                late.put_part(vec![7u8; 1 << 20].into()).await.unwrap();
+                store_put(&*st, &raced, b"newer").await;
+                let r = late.complete().await;
+                assert!(matches!(r, Err(object_store::Error::AlreadyExists { .. })), "FINDING: a large upload finished over an object: {r:?}");
+                late.abort().await.unwrap();
+                assert_eq!(st.get(&raced).await.unwrap().bytes().await.unwrap().as_ref(), b"newer");
+
+                // Parts of the size the packs use, polled last first; nothing appears before the finish.
+                let big = dir.child("big");
+                let part = |n: u8, len: usize| (0..len).map(|i| (i % 251) as u8 ^ n).collect::<Vec<u8>>();
+                let parts = [part(1, 8 << 20), part(2, 8 << 20), part(3, 12_345)];
+                let mut up = ops.begin_create_only(&big).await.unwrap();
+                let mut sends: Vec<_> = parts.iter().map(|p| up.put_part(p.clone().into())).collect();
+                sends.reverse();
+                futures::future::try_join_all(sends).await.unwrap();
+                assert!(matches!(st.head(&big).await, Err(object_store::Error::NotFound { .. })), "an unfinished upload shows an object");
+                let label = up.complete().await.unwrap().e_tag.expect("a finished upload names its version");
+                assert!(st.get(&big).await.unwrap().bytes().await.unwrap() == parts.concat(), "the parts are not the object's bytes");
+
+                // One version, one label: write, HEAD, listing; and the listing's label deletes.
+                assert_eq!(st.head(&big).await.unwrap().e_tag.as_deref(), Some(label.as_str()));
+                let listed: Vec<_> = st.list(Some(&dir)).try_collect().await.unwrap();
+                let listed = listed.iter().find(|m| m.location == big).and_then(|m| m.e_tag.clone()).expect("the listing names the version");
+                assert!(ops.delete_if_match(&raced, &listed).await.is_ok_and(|gone| !gone), "another object's version deleted this one");
+                assert!(ops.delete_if_match(&big, &listed).await.unwrap(), "the listing's label is not the object's version");
+                assert!(matches!(st.head(&big).await, Err(object_store::Error::NotFound { .. })));
+            },
+            async {
+                let keys: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_else(|e| panic!("cleanup: LIST of {base} failed ({e}): its objects may remain"));
+                for m in keys {
+                    store.delete(&m.location).await.unwrap_or_else(|e| panic!("cleanup: {} stays: {e}", m.location));
+                }
+            },
+        )
+        .await;
+    }
+
+    async fn store_put(store: &dyn object_store::ObjectStore, key: &Path, body: &'static [u8]) {
+        store.put(key, body.into()).await.unwrap();
+    }
+
     /// The production DynamoDB store (`DdbMetaStore`) on the standing table `scripts/ddb-table/up.sh` makes (`BEYOND_DDB_TEST_TABLE`, hash key `pk`
     /// only): the contract suite, the stale incarnation, the item limit, then pairing, the table clauses and a grant. At most `live::BUDGET`
     /// requests (a panic past it); cleanup included. Never load.

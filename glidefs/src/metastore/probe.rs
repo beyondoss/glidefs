@@ -13,8 +13,11 @@
 //! | `delete_if` at a stale etag must be `false` and leave the key; at the current etag `true` and the key is then absent; again `true` (gone) | `conditional_delete` (C7) |
 //! | `list(dir)` holds the key while it stands and not after the delete | `complete_list` (C8) |
 //!
-//! One probe checks sequential behaviour on a quiet key: it cannot show atomicity under races or monotonic reads across clients; those are
-//! the conformance suite's (`tests/store_contract`), run against the production backends in CI and on AWS.
+//! | [`RACES`] fresh keys, each raced by two `put_if` and one `delete_if` at the version it was created with: at most one is applied | `atomic` (C3) |
+//!
+//! The race is what refuses a store that checks the condition and then acts on it in two steps (Ceph RGW 20.2.6 passes every sequential step and
+//! deleted a newer write in about one race in five). It can show that a store is not atomic, never prove that one is; that, and monotonic
+//! reads across clients, are the conformance suite's (`tests/store_contract`), run against the production backends in CI and on AWS.
 use super::{Cas, Created, Failure, MetaStore};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -27,17 +30,19 @@ pub enum Clause {
     ConditionalDelete,
     StrongRead,
     CompleteList,
+    Atomic,
 }
 
-const CLAUSES: [(Clause, &str); 5] = [
+const CLAUSES: [(Clause, &str); 6] = [
     (Clause::CreateOnly, "create_only"),
     (Clause::IfMatch, "if_match"),
     (Clause::ConditionalDelete, "conditional_delete"),
     (Clause::StrongRead, "strong_read"),
     (Clause::CompleteList, "complete_list"),
+    (Clause::Atomic, "atomic"),
 ];
 
-static REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn name(c: Clause) -> &'static str {
     CLAUSES.iter().find(|(k, _)| *k == c).map_or("?", |(_, n)| n)
@@ -155,6 +160,46 @@ async fn checks(store: &dyn MetaStore, dir: &str, key: &str, created: &mut Optio
     Ok(())
 }
 
+/// How many keys the race step races, all at once: a store that loses one race in five gets past them about once in 1,200 starts.
+pub const RACES: usize = 32;
+
+/// One race on `key`, which must be absent: created, then two updates and a delete at once, each on condition of the created version. `Ok(None)`: at
+/// most one was applied. `Ok(Some(answers))`: more were, so the store dropped a write it acknowledged. A contender that got no answer says nothing.
+async fn race(store: &dyn MetaStore, key: &str) -> Result<Option<String>, ProbeError> {
+    let created = match store.create(key, Bytes::from_static(b"race")).await? {
+        Created::Created(e) => e,
+        r => return Err(ProbeError::Unreachable(format!("the race's own key answered its create with {r:?}"))),
+    };
+    let (a, b, gone) = tokio::join!(
+        store.put_if(key, &created, Bytes::from_static(b"race-a")),
+        store.put_if(key, &created, Bytes::from_static(b"race-b")),
+        store.delete_if(key, &created),
+    );
+    let applied = [matches!(a, Ok(Cas::Put(_))), matches!(b, Ok(Cas::Put(_))), matches!(gone, Ok(true))].iter().filter(|w| **w).count();
+    // Remove what stands: only this run knows the key.
+    match store.get(key).await {
+        Ok(None) => {}
+        Ok(Some(v)) => remove(store, key, &v.etag).await,
+        Err(e) => crate::failloud::record(crate::failloud::Leak::ProbeObject, key, &e),
+    }
+    Ok((applied > 1).then(|| format!("two updates and a delete at one version answered {a:?}, {b:?} and {gone:?}")))
+}
+
+/// C3: the condition and the write are one step, or the store loses writes it acknowledged. [`RACES`] races at once.
+async fn races(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError> {
+    // Mutation: the race is not run, so a store that is atomic only on a quiet key passes.
+    if cfg!(feature = "mut_probe_skips_races") {
+        return Ok(());
+    }
+    let keys: Vec<String> = (0..RACES).map(|i| format!("{dir}/race-{i}")).collect();
+    let answers = futures::future::join_all(keys.iter().map(|k| race(store, k))).await;
+    // A race that was lost refuses the store, whatever the others answered.
+    if let Some(detail) = answers.iter().find_map(|r| r.as_ref().ok().and_then(Clone::clone)) {
+        return Err(ProbeError::Refused { clause: Clause::Atomic, detail });
+    }
+    answers.into_iter().collect::<Result<Vec<_>, _>>().map(|_| ())
+}
+
 /// Remove the version `etag` names at `key`, counted (never swallowed) when that fails. Conditional on the etag this run's own create
 /// returned, so it can only remove what this run wrote.
 async fn remove(store: &dyn MetaStore, key: &str, etag: &str) {
@@ -175,7 +220,8 @@ pub async fn run_once(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError
     if let Some(etag) = created {
         remove(store, &key, &etag).await;
     }
-    outcome
+    outcome?;
+    races(store, &run).await
 }
 
 /// Refuse the backend, or wait for it: probe until it passes (`Ok`), breaks a clause or is misconfigured (`Err`, counted and logged), with
@@ -201,5 +247,65 @@ pub async fn startup(store: &dyn MetaStore, dir: &str, initial: Duration, max: D
                 return Err(e.into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::metastore::{MemMetaStore, Versioned};
+
+    /// A store right on a quiet key whose DELETE checks the version and removes the key in two steps, as Ceph RGW's does.
+    struct TwoStepDelete(MemMetaStore);
+
+    #[async_trait::async_trait]
+    impl MetaStore for TwoStepDelete {
+        async fn create(&self, key: &str, value: Bytes) -> super::super::Result<Created> {
+            self.0.create(key, value).await
+        }
+        async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> super::super::Result<Cas> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.0.put_if(key, etag, value).await
+        }
+        async fn delete_if(&self, key: &str, etag: &str) -> super::super::Result<bool> {
+            match self.0.get(key).await? {
+                None => return Ok(true),
+                Some(v) if v.etag != etag => return Ok(false),
+                Some(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            match self.0.get(key).await? {
+                None => Ok(true),
+                Some(now) => self.0.delete_if(key, &now.etag).await,
+            }
+        }
+        async fn get(&self, key: &str) -> super::super::Result<Option<Versioned>> {
+            self.0.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> super::super::Result<Vec<String>> {
+            self.0.list(prefix).await
+        }
+        fn backend(&self) -> &'static str {
+            "two-step"
+        }
+        fn max_value_bytes(&self) -> usize {
+            self.0.max_value_bytes()
+        }
+    }
+
+    /// Red under `mut_probe_skips_races`: the store answers every sequential step rightly and is let in.
+    #[tokio::test]
+    async fn a_store_whose_conditional_delete_is_two_steps_is_refused() {
+        let store = TwoStepDelete(MemMetaStore::default());
+        checks(&store, "seq", "seq/k", &mut None).await.expect("every sequential step is answered rightly");
+        let r = run_once(&store, "dir").await;
+        assert!(matches!(r, Err(ProbeError::Refused { clause: Clause::Atomic, .. })), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn an_atomic_store_passes_and_keeps_nothing_of_the_probe() {
+        let store = MemMetaStore::default();
+        run_once(&store, "dir").await.expect("an atomic store passes");
+        assert_eq!(store.list("").await.unwrap(), Vec::<String>::new());
     }
 }
