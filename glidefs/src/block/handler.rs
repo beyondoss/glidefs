@@ -424,7 +424,8 @@ impl BlockHandler {
         self.store_waits_ended.store(end, Ordering::Release);
     }
 
-    /// Run a guest request, and run it again while the store does not supply the bytes it needs (`CommandError::Unfilled`), until
+    /// Run a guest request, and run it again while the store does not supply the bytes it needs (`CommandError::Unfilled`) or the local disk has
+    /// no room for them (`CommandError::NoSpace`; the capacity monitor's pressure flush makes room), until
     /// [`STORE_WAIT_MS`] after `started`, the device's removal or the handler's close. `attempt` gets the time its own deadlines count from. An
     /// attempt that failed holds nothing (no claim, block lock, pin or gate admission), so a request that waits here holds up no flush, handoff,
     /// teardown or other request. Running a write again is safe: it was not acknowledged, and it writes the same bytes.
@@ -438,17 +439,21 @@ impl BlockHandler {
         use glidefs_kernels::attempts::{zc_refused_next, Next};
         let mut result = attempt(started).await;
         let mut pauses = 0u64;
-        while matches!(result, Err(CommandError::Unfilled)) {
+        while let Err(refused @ (CommandError::Unfilled | CommandError::NoSpace)) = result {
+            let disk_full = matches!(refused, CommandError::NoSpace);
+            if disk_full && cfg!(feature = "mut_full_disk_fails_writes") {
+                break;
+            }
             let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ended = self.store_waits_ended.load(Ordering::Acquire) || self.closed.is_cancelled();
             if ended || zc_refused_next(waited_ms, self.store_wait_ms) == Next::GiveUp {
                 self.metrics.record_store_wait_failed();
-                tracing::error!(op, offset, waited_ms, ended, "the bytes of a guest request did not arrive in time (from the store, or through the local disk): failing it with EIO");
-                return Err(CommandError::IoError);
+                tracing::error!(op, offset, waited_ms, ended, disk_full, "a guest request got no bytes in time (from the store, or through the local disk) or no room on the local disk: failing it");
+                return Err(if disk_full { CommandError::NoSpace } else { CommandError::IoError });
             }
             if pauses == 0 {
                 self.metrics.record_store_wait();
-                tracing::warn!(op, offset, "a guest request has no bytes to work with yet (the store has not answered, or the local disk is slow): it waits");
+                tracing::warn!(op, offset, disk_full, "a guest request cannot go on yet (the store has not answered, or the local disk is slow or full): it waits");
             }
             pauses += 1;
             let pause = (pauses * 50).min(STORE_WAIT_PAUSE_MS).min(self.store_wait_ms.saturating_sub(waited_ms));
@@ -1428,8 +1433,8 @@ impl BlockHandler {
     /// Write data to the cache.
     ///
     /// Writes go to local SSD immediately. S3 sync happens in background.
-    /// Returns error if the export is readonly or SSD is near-full and
-    /// the write touches blocks not yet present on SSD.
+    /// A write that needs room on a near-full SSD waits for it (`ride_out`).
+    /// Returns error if the export is readonly.
     pub async fn write(&self, offset: u64, data: &[u8], fua: bool) -> CommandResult<()> {
         let _panics = self.entered("write");
         let start = Instant::now();
@@ -1508,12 +1513,9 @@ impl BlockHandler {
         let block_size = self.cache.block_size() as u64;
         let (first, end) = trim_kernel::whole_blocks(offset, length, block_size);
         for run in trim_kernel::trim_runs(first, &self.known_of(first..end).await) {
-            match self.zero_filled(run.from * block_size, (run.to - run.from) * block_size, started).await {
-                // The one write of a trim that takes room is the copy out of the file being uploaded (`Promoted::promote`), and the end of that
-                // upload gives the room back: the trim waits for it.
-                Err(CommandError::NoSpace) => return Err(CommandError::Unfilled),
-                emptied => emptied?,
-            }
+            // The one write of a trim that takes room is the copy out of the file being uploaded (`Promoted::promote`); the end of that upload
+            // gives the room back, and the trim waits for it.
+            self.zero_filled(run.from * block_size, (run.to - run.from) * block_size, started).await?;
         }
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(offset, length, super::write_trace::TraceOp::Trim);
@@ -1716,9 +1718,9 @@ impl BlockHandler {
     /// awaiting anything (warm cache, full-block writes, all blocks
     /// PRESENT — the steady-state for sustained workloads). Returns
     /// `Some(Err(..))` if validation rejects the request synchronously
-    /// (readonly, bounds, NoSpace). Returns `None` if any block in the
-    /// range needs S3 backfill — caller must fall back to the async
-    /// `pre_write`.
+    /// (readonly, bounds). Returns `None` if any block in the
+    /// range needs S3 backfill, or the local disk has no room — caller must
+    /// fall back to the async `pre_write`, which can wait.
     ///
     /// Used by the ZC inline fast path to keep the loop thread out of
     /// the async runtime entirely when no S3 traffic is needed.
@@ -1732,6 +1734,7 @@ impl BlockHandler {
         match self.admit_write(offset, length, fua, Brings::Data) {
             Ok(Some(_)) => {}
             Ok(None) => return Some(Ok(self.cache.claim_set())),
+            Err(CommandError::NoSpace) => return None,
             Err(e) => return Some(Err(e)),
         }
 
@@ -1783,12 +1786,11 @@ impl BlockHandler {
             }
         }
         // On failure the set drops here and releases every claim; on success it is handed on.
-        Some(
-            self.cache
-                .pre_write(offset, length, &mut claimed)
-                .map(|()| claimed)
-                .map_err(CommandError::from),
-        )
+        match self.cache.pre_write(offset, length, &mut claimed).map_err(CommandError::from) {
+            Ok(()) => Some(Ok(claimed)),
+            Err(CommandError::NoSpace) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// Pwrite data into the cache file at a chunk's actual device offset
@@ -3808,12 +3810,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// At >95% SSD utilization, writes to NEW blocks return ENOSPC while
+    /// At >95% SSD utilization, writes to NEW blocks wait, and end in ENOSPC only when no room comes, while
     /// overwrites to existing blocks are still allowed (they don't grow the
     /// data file). Lowering utilization re-enables new-block writes.
     #[tokio::test]
     async fn test_enospc_rejects_new_blocks_allows_overwrites() {
         let (handler, ssd_util, _temp) = test_handler_with_ssd_util().await;
+        let handler = handler.with_store_wait_ms(200);
 
         // Write block 0 at normal pressure — establishes it as "present" on SSD
         handler.write(0, &[0xAA; 4096], false).await.unwrap();
@@ -3841,6 +3844,47 @@ pub(crate) mod tests {
             handler.write(4096, &[0xDD; 4096], false).await.is_ok(),
             "write to new block should succeed after pressure drops"
         );
+    }
+
+    /// `mut_full_disk_fails_writes`: a write that finds the disk full is served once there is room, with no error to the guest, and holds up
+    /// neither a write that needs no room nor a handoff's cut while it waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_finds_the_disk_full_waits_for_room() {
+        let (handler, ssd_util, _temp) = test_handler_with_ssd_util().await;
+        let handler = Arc::new(handler);
+        handler.write(0, &[0xAA; 4096], false).await.unwrap();
+        ssd_util.store(0.96f64.to_bits(), Ordering::Relaxed);
+
+        let h = Arc::clone(&handler);
+        let waiting = tokio::spawn(async move { h.write(4096, &[0xCC; 4096], false).await });
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!waiting.is_finished(), "the write waits for room, it does not fail");
+        assert_eq!(handler.metrics.store_waits.load(Ordering::Relaxed), 1);
+        handler.write(0, &[0xBB; 4096], false).await.expect("an overwrite needs no room and goes on");
+        handler.freeze();
+        assert!(handler.cut_for_handoff(), "a waiting write is not in flight");
+        handler.unfreeze(true);
+
+        ssd_util.store(0.50f64.to_bits(), Ordering::Relaxed);
+        waiting.await.unwrap().expect("the write is served once there is room");
+        assert_eq!(&handler.read(4096, 4096).await.unwrap()[..], &[0xCC; 4096][..]);
+    }
+
+    /// The inline zero-copy path hands a write that finds the disk full to the path that can wait.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_copy_write_that_finds_the_disk_full_waits_for_room() {
+        let (handler, ssd_util, _temp) = test_handler_with_ssd_util().await;
+        let handler = Arc::new(handler);
+        ssd_util.store(0.96f64.to_bits(), Ordering::Relaxed);
+        assert!(handler.pre_write_sync(0, 4096, false).is_none(), "not failed inline");
+
+        let h = Arc::clone(&handler);
+        let waiting = tokio::spawn(async move { h.zc_prepare_write(0, 4096, false).await.map(drop) });
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!waiting.is_finished(), "the write waits for room, it does not fail");
+        ssd_util.store(0.50f64.to_bits(), Ordering::Relaxed);
+        waiting.await.unwrap().expect("the write goes on once there is room");
     }
 
 }

@@ -698,6 +698,8 @@ mut_zc_ring_failure_permanent = ["ublk-core?/mut_zc_ring_failure_permanent"]
 mut_handoff_ctl_failure_uncounted = []
 mut_unlink_dir_sync_uncounted = []
 mut_pressure_timeout_uncounted = []
+# A write that finds the local disk full fails at once instead of waiting for room: `a_write_that_finds_the_disk_full_waits_for_room` must fail.
+mut_full_disk_fails_writes = []
 mut_checkpoint_failure_uncounted = []
 mut_local_remove_forgiven = ["glidefs-kernels/mut_local_remove_forgiven"]
 mut_x10_stale_zero_copied = ["glidefs-kernels/mut_x10_stale_zero_copied"]

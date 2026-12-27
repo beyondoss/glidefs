@@ -17,7 +17,7 @@ Transport ──► ExportRouter ──► BlockHandler
                               │     ├── degraded or fenced?    → EIO
                               │     ├── readonly?              → EPERM
                               │     ├── offset > device_size?  → EINVAL
-                              │     └── SSD >95% + needs room? → ENOSPC
+                              │     └── SSD >95% + needs room? → wait, then ENOSPC
                               │
                               ▼ OK
                          BlockHandler::backfill_and_write()
@@ -1367,7 +1367,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 |-----------|-------|-------------|
 | SSD warn | 80% | Warning logged + metric emitted |
 | SSD escalate | 90% | Pressure-flush: dirtiest exports flushed to S3 every 5s until utilization drops below 80% |
-| SSD reject | 95% | An operation that takes room for a block the disk does not hold is rejected with ENOSPC (`durability::needs_room`): a write of it, or a WRITE_ZEROES of part of it. Overwrites, zeroing whole blocks and trims go on. |
+| SSD reject | 95% | An operation that takes room for a block the disk does not hold waits for room (`BlockHandler::ride_out`), and gets ENOSPC only after 300 s without any (`durability::needs_room`): a write of it, or a WRITE_ZEROES of part of it. Overwrites, zeroing whole blocks and trims go on. |
 
 **Compaction thresholds** (not user-configurable):
 
@@ -1388,7 +1388,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 - Dirty block integrity: CRC32 verified at flush time before uploading to S3
 - Export name format: 1–128 chars, alphanumeric/hyphen/underscore/dot only
 - Device bounds: writes beyond device_size rejected
-- SSD capacity: writes to new blocks rejected above 95% utilization
+- SSD capacity: writes to new blocks wait above 95% utilization, and are rejected after 300 s without room
 
 **What passes through unchecked:**
 
@@ -1414,7 +1414,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | A power loss or hard reset just after a purge was answered | The volume stays gone: every removal of an export's local files ends with a sync of the cache directory (`remove_local_data`), and the purge is not answered, and stays owed, until that sync succeeds | None needed. Files that a reset brought back under a release without this sync are withheld as `head_absent`; a purge `DELETE` of the name releases them |
 | A crash between a snapshot manifest's delete and its index entry's (the order before `purge_index`) | The entry `index/snapshots/{volume}@{sequence}.json` outlives its manifest; no purge lists it (a purge finds entries through the manifest listing). `glidefs gc` lists the index prefix, reads each entry (GET) and HEADs its manifest (reads bounded to 8 in flight), and deletes the entry only when the HEAD says absent and the entry is older than `--grace-period`; an entry it cannot read or HEAD, or that does not name its own key, stays and is logged. Counted in the GC report (`Index entries checked`, `Orphan index entries`, `Orphan entries deleted`); `--dry-run` deletes nothing | Run `glidefs gc`; a pass cut short by the delete budget resumes on the next |
 | Manifest PUT fails after pack upload | Packs are orphaned in S3 (uploaded but not referenced). `manifest_pending` flag set. | Retry on next checkpoint fire (5s interval, active while manifest pending). On drain/snapshot: 3 retries with exponential backoff. GC grace period (24h) prevents premature deletion of orphaned packs. |
-| SSD full (>95%) | New-block writes rejected with ENOSPC. Overwrites and trims succeed. At 90%: pressure-flush dirtiest exports every 5s. | Automatic: pressure-flush frees SSD space. Normal mode resumes when utilization drops below 80%. |
+| SSD full (>95%) | New-block writes wait and run again (`BlockHandler::ride_out`, as for an unreachable store; `mut_full_disk_fails_writes`): they are served once there is room, and get ENOSPC only after 300 s without any. Overwrites, trims and reads go on. At 90%: pressure-flush dirtiest exports every 5s. | Automatic: pressure-flush frees SSD space. Normal mode resumes when utilization drops below 80%. |
 | WAL append fails | Write returns error to guest. Block state changes are not committed. | Guest retries the write. If SSD is the issue, capacity monitor will pressure-flush. |
 | Crash mid-flush (flushing file exists) | On restart: `load_metadata()` converts SYNCING→DIRTY. Dirty block data copied from flushing file to active file. Flushing file deleted. | Automatic. All blocks re-flushed on next cycle. Packs uploaded before crash may be orphaned — GC cleans them after grace period. |
 | Circuit breaker opens (5 consecutive S3 failures) | All S3 operations fail immediately (no network call). Writes continue to local SSD. Guest requests for non-local blocks wait (the row above); API calls fail. | Half-open after 1s: 3 probe requests allowed. If one succeeds, the circuit closes. If one fails, it opens for another 1s. |

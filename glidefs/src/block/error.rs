@@ -33,7 +33,8 @@ pub enum CommandError {
     InvalidArgument,
     /// I/O error (EIO)
     IoError,
-    /// No space left (ENOSPC)
+    /// The local disk has no room. Nothing was acknowledged and nothing is held: the request runs again until there is room, and the guest sees
+    /// ENOSPC only when none came (`BlockHandler::ride_out`).
     NoSpace,
     /// Read-only device (EROFS)
     ReadOnly,
