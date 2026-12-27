@@ -494,6 +494,7 @@ mut_probe_overwrites	y	kernels	-
 mut_probe_reread_unbounded	y	kernels+glidefs:a_scratch_key_that_keeps_failing_is_refused_after_its_bound	-
 mut_refused_delete_unread_is_gone	y	kernels	-
 mut_generation_zero_kept	y	kernels	-
+mut_throttled_repeat_believed	y	kernels	-
 mut_probe_skips_races	y	glidefs:a_store_whose_conditional_delete_is_two_steps_is_refused	-
 mut_probe_skips_c1mp	y	glidefs:a_store_whose_multipart_completion_ignores_if_none_match_is_refused	-
 mut_probe_skips_conditional_delete	y	glidefs:a_store_that_ignores_if_match_on_delete_is_refused	GATES-1

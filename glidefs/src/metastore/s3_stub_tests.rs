@@ -22,6 +22,8 @@ enum Mode {
     Apply500,
     /// A create-only PUT is refused 409 without applying.
     Create409,
+    /// This many more PUTs are answered 429; `true`: the first of them applies all the same.
+    Throttled(u32, bool),
     Forbidden,
 }
 
@@ -64,7 +66,16 @@ async fn serve(listener: tokio::net::TcpListener, st: Arc<Mutex<Option<Obj>>>, m
                 let (status, etag) = {
                     let mut g = st.lock().unwrap();
                     let cur = g.as_ref().map(|o| format!("\"{}\"", o.etag));
-                    if m == Mode::Forbidden {
+                    let throttled = match m {
+                        Mode::Throttled(n, applies) if method == "PUT" && n > 0 => {
+                            *mode.lock().unwrap() = Mode::Throttled(n - 1, false);
+                            Some(applies)
+                        }
+                        _ => None,
+                    };
+                    if throttled == Some(false) {
+                        (429, None)
+                    } else if m == Mode::Forbidden {
                         (403, None)
                     } else {
                         match method.as_str() {
@@ -84,7 +95,9 @@ async fn serve(listener: tokio::net::TcpListener, st: Arc<Mutex<Option<Obj>>>, m
                                     o.puts += 1;
                                     o.etag = o.puts + 100;
                                     o.body = body;
-                                    if m == Mode::Apply500 {
+                                    if throttled == Some(true) {
+                                        (429, None)
+                                    } else if m == Mode::Apply500 {
                                         *mode.lock().unwrap() = Mode::Ok;
                                         (500, None)
                                     } else {
@@ -168,4 +181,31 @@ async fn a_403_is_refused_and_the_probe_exits_at_once() {
     let q = std::time::Duration::from_millis(1);
     let r = tokio::time::timeout(std::time::Duration::from_secs(10), crate::metastore::probe::startup(&m, "dir", q, q)).await;
     assert!(matches!(r, Ok(Err(_))), "the probe must fail closed at once: {r:?}");
+}
+
+/// A throttled write (429) waits and goes again. A repeat refused by the first send's own landing is `Ambiguous`, never "not applied"; a store that
+/// keeps throttling is `Ambiguous` too, inside the bound of one head write.
+#[tokio::test]
+async fn a_throttled_head_write_goes_again_and_never_disowns_its_own_landing() {
+    let (m, st, mode) = stub().await;
+    *mode.lock().unwrap() = Mode::Throttled(2, false);
+    let Ok(Created::Created(e1)) = m.create("k", Bytes::from_static(b"one")).await else { panic!("a create throttled twice") };
+    *mode.lock().unwrap() = Mode::Throttled(3, false);
+    let Ok(Cas::Put(e2)) = m.put_if("k", &e1, Bytes::from_static(b"two")).await else { panic!("a write throttled three times") };
+    assert_eq!(st.lock().unwrap().as_ref().unwrap().puts, 2);
+    // Never repeated: a refusal with no throttle before it is a refusal.
+    assert_eq!(m.put_if("k", &e1, Bytes::from_static(b"old")).await, Ok(Cas::Precondition));
+    *mode.lock().unwrap() = Mode::Throttled(1, true);
+    let r = m.put_if("k", &e2, Bytes::from_static(b"three")).await;
+    assert_eq!(st.lock().unwrap().as_ref().unwrap().body, b"three", "the throttled write landed");
+    assert!(matches!(r, Err(Failure::Ambiguous(_))), "a write that landed answered {r:?}");
+    let (m, st, mode) = stub().await;
+    *mode.lock().unwrap() = Mode::Throttled(1, true);
+    let r = m.create("c", Bytes::from_static(b"one")).await;
+    assert!(st.lock().unwrap().is_some(), "the throttled create landed");
+    assert!(matches!(r, Err(Failure::Ambiguous(_))), "a create that landed answered {r:?}");
+    *mode.lock().unwrap() = Mode::Throttled(u32::MAX, false);
+    let began = std::time::Instant::now();
+    assert!(matches!(m.create("d", Bytes::from_static(b"one")).await, Err(Failure::Ambiguous(_))));
+    assert!(began.elapsed() < crate::metastore::HEAD_WRITE_TIMEOUT, "{:?}", began.elapsed());
 }
