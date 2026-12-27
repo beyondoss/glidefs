@@ -7,10 +7,9 @@
 //!
 //! Two fail-closed facts live in the plumbing, because they are about what the plumbing can read, not about what is dead:
 //!
-//! * A pool that still holds an old-layout snapshot object (`snapshots/{name}/{seq}`, which names `p/` packs) has a root class this pass cannot
-//!   read: the `s/` LIST is answered `ListErr`, so the pass has no verdict and deletes nothing (counted: `legacy_snapshots_refused`). The check is
-//!   made at the `s/` LIST, after every head was read (CE-D3), so a snapshot cut after the heads were read is seen. It goes with the old `snapshots/`
-//!   key family (W4, T3.2).
+//! * A pool that holds a key of no family this build knows (`super::unknown_family`) may hold a root class this pass cannot read: the `s/` LIST is
+//!   answered `ListErr`, so the pass has no verdict and deletes nothing (counted: `unknown_keys_refused`). `reconcile_prefix` asks before any
+//!   phase; the pass asks again at the `s/` LIST, after every head was read (CE-D3), so a root cut after the heads were read is seen.
 //! * DELETE is one `delete_stream` per `Next::Delete` (one bulk request per 1000 keys); GETs of `s/` and `manifests/` objects are skipped when the LIST ETag is the memo's (`Memo`).
 //! * `--dry-run` answers every data DELETE as done without sending it; the pass's own records are still created and deleted (they are the
 //!   collector's bookkeeping, not data), and the `--max-deletes` budget caps the keys a DELETE actually sends (the rest are reported as failed:
@@ -118,7 +117,7 @@ pub(super) async fn collect(
             }
         }
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
-        stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
+        stats.unknown_keys_refused += io.counts.unknown_keys.load(Ordering::Relaxed);
         stats.bytes_deleted += io.counts.bytes_deleted.load(Ordering::Relaxed);
         match end {
             End::Done(r) => {
@@ -164,7 +163,7 @@ pub(super) async fn run_pass(gc: &mut Gc, io: &Io<'_>, quarantine: Vec<Vec<u8>>,
 #[derive(Default)]
 pub(super) struct Counts {
     pub budget_denied: AtomicUsize,
-    pub legacy_snapshots: AtomicUsize,
+    pub unknown_keys: AtomicUsize,
     /// GETs of an `s/` or `manifests/` object the memo answered (its LIST ETag was the memo's).
     pub memo_hits: AtomicUsize,
     /// Bytes of the `p/` and `m/` objects a DELETE removed.
@@ -275,16 +274,16 @@ impl Io<'_> {
                 }
             }
         } else {
-            if prefix == s && !cfg!(feature = "mut_gc_pass_legacy_snapshots_unchecked") {
-                match self.legacy_snapshots().await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.counts.legacy_snapshots.fetch_add(1, Ordering::Relaxed);
-                        error!(prefix = %self.base, "an old-layout snapshot (snapshots/) is in this pool: its names are a root class the p/ pass cannot read, so it has no verdict");
+            if prefix == s {
+                match super::unknown_family(&**self.cs.object_store(), self.base).await {
+                    Ok(None) => {}
+                    Ok(Some(family)) => {
+                        self.counts.unknown_keys.fetch_add(1, Ordering::Relaxed);
+                        error!(prefix = %self.base, family, "this pool holds keys this build does not know: they may name packs, so the p/ pass has no verdict");
                         return err(prefix);
                     }
                     Err(e) => {
-                        warn!(error = %e, "the old-layout snapshots could not be listed");
+                        warn!(error = %e, "the pool's key families could not be listed");
                         return err(prefix);
                     }
                 }
@@ -327,16 +326,6 @@ impl Io<'_> {
         let Some(meter) = self.meter else { return Ok(()) };
         let keys = self.listed.lock().unwrap().len();
         meter.hold(keys).await
-    }
-
-    /// Does the pool still hold an old-layout snapshot object?
-    async fn legacy_snapshots(&self) -> Result<bool, object_store::Error> {
-        let p = ObjectPath::from(format!("{}/snapshots", self.base));
-        match self.cs.object_store().list(Some(&p)).next().await {
-            None => Ok(false),
-            Some(Ok(_)) => Ok(true),
-            Some(Err(e)) => Err(e),
-        }
     }
 
     async fn head(&self, key: Vec<u8>) -> Obs {

@@ -300,17 +300,39 @@ async fn a_pack_a_snapshot_names_stays() {
     assert!(w.present(&only_snap).await, "a snapshot names it");
 }
 
-/// A pool that still holds an old-layout snapshot (`snapshots/{name}/{seq}`) has a root class the pass cannot read: no verdict, nothing deleted, the
-/// pass's record removed. Red under `mut_gc_pass_legacy_snapshots_unchecked`.
+/// A pool that holds a key of no family this build knows (a newer build's root, or an old layout's) is not collected: no phase runs, nothing is
+/// deleted, and the run is not green. The families it knows do not stop it. Red under `mut_gc_unknown_keys_unchecked`.
 #[tokio::test]
-async fn an_old_layout_snapshot_in_the_pool_means_no_verdict() {
+async fn a_pool_with_a_key_of_no_known_family_is_not_collected() {
+    for unknown in ["snapshots/src/00000000000000000001", "p0/x", "zz", "a.new/root"] {
+        let w = World::new();
+        let named_by_it = w.pack(vol_pack("src", 3)).await;
+        let key = format!("{BASE}/{unknown}");
+        w.put(&key, manifest_naming(&[vol_pack("src", 3)])).await;
+        for known in ["chunks/0000/x", "gc.lease", "gc.oci.lease", "gc.pass/x", "h/0/x", "m/x", "oci/x", "so/x", "store.pair"] {
+            w.put(&format!("{BASE}/{known}"), b"{}".to_vec()).await;
+        }
+        w.head("child", &[]).await;
+        assert_eq!(super::unknown_family(&*w.store, BASE).await.unwrap().as_deref(), unknown.split('/').next());
+        let stats = reconcile_prefix_bare_for_test(&w.cs, &mut new_gc_state_for_test(), Duration::ZERO, 100, false, false).await.unwrap().stats;
+        assert_eq!((stats.passes_done, stats.pass_no_verdict, stats.unknown_keys_refused), (0, 0, 1), "{unknown}");
+        assert!(!stats.verdict().1, "{unknown}: the run is not green");
+        assert!(w.present(&named_by_it).await, "{unknown}: it names the pack");
+        w.store.inner.delete(&ObjectPath::from(key)).await.unwrap();
+        assert_eq!(super::unknown_family(&*w.store, BASE).await.unwrap(), None);
+    }
+}
+
+/// The pass asks again after it read the heads: a key that came after `reconcile_prefix` asked still leaves it without a verdict.
+#[tokio::test]
+async fn a_key_of_no_known_family_that_comes_during_a_run_means_no_verdict() {
     let w = World::new();
-    let only_old_snapshot = w.pack(vol_pack("src", 3)).await;
+    let named_by_it = w.pack(vol_pack("src", 3)).await;
     w.put(&format!("{BASE}/snapshots/src/00000000000000000001"), manifest_naming(&[vol_pack("src", 3)])).await;
     w.head("child", &[]).await;
     let stats = w.run(false, 100).await;
-    assert_eq!((stats.passes_done, stats.pass_no_verdict, stats.pass_legacy_snapshots_refused), (0, 1, 1));
-    assert!(w.present(&only_old_snapshot).await, "the old snapshot names it");
+    assert_eq!((stats.passes_done, stats.pass_no_verdict, stats.unknown_keys_refused), (0, 1, 1));
+    assert!(w.present(&named_by_it).await);
     assert!(w.records().await.is_empty(), "a pass with no verdict deletes its own record");
 }
 
@@ -444,9 +466,10 @@ async fn a_second_pass_over_an_unchanged_pool_reads_no_root_it_read_before() {
     let roots = |p: &[String]| count(p, "GET", "/s/") + count(p, "GET", "/manifests/");
     assert_eq!(roots(&ps[0]), 3, "the first pass reads the snapshot, the base and the sidecar: {:#?}", ps[0]);
     assert_eq!(roots(&ps[1]), 0, "the second reads none of them: {:#?}", ps[1]);
-    // 6 LISTs a pass over the pool's keys (`p/`, `s/`, the old-layout `snapshots/` probe, `manifests/`, `gc.pass/` at the decision, `gc.pass/` for the
-    // open records); the first pass of a process makes one more at its start (the own records of earlier boots).
-    assert_eq!((count(&ps[0], "LIST", ""), count(&ps[1], "LIST", "")), (7, 6), "{ps:#?}");
+    // 5 LISTs a pass over the pool's keys (`p/`, `s/`, `manifests/`, `gc.pass/` at the decision, `gc.pass/` for the open records) and one per key family
+    // present and one more (`unknown_family`; here `gc.pass`, `manifests`, `s`); the first pass of a process makes one more at its start (the own
+    // records of earlier boots).
+    assert_eq!((count(&ps[0], "LIST", ""), count(&ps[1], "LIST", "")), (10, 9), "{ps:#?}");
     for (i, p) in ps.iter().enumerate() {
         assert_eq!(count(p, "GET", "/gc.pass/"), 1, "pass {i}: the own record is read once (the recheck)");
         assert_eq!(count(p, "PUT", ""), 1, "pass {i}: one create-only PUT, the own record");
