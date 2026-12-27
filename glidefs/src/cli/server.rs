@@ -672,11 +672,8 @@ async fn serve_with_router_inner(
                 }
                 drop(_guard);
             }
-            ctrl = ctrl_rx.recv() => {
-                let Some(request) = ctrl else {
-                    warn!("handoff control socket channel closed");
-                    continue;
-                };
+            // The listener ends (and says why) when its socket cannot be opened: the channel is then closed for good and this arm is out.
+            Some(request) = ctrl_rx.recv() => {
                 let exit = serve_ctl_request(request, &handoff_in_progress, |dry_run| {
                     dispatch_handoff(&router, &config_path, dry_run, &mut handoff_succeeded, &mut not_served)
                 })

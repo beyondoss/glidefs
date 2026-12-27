@@ -269,6 +269,25 @@ static DEFER_HEAD_COMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// Restamps in flight at once on a node.
 static RESTAMP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
+/// Those of `blocks` (ascending) for which `file` holds any bytes.
+fn holding(file: &super::inner::SyncFile, blocks: impl Iterator<Item = usize>, block_size: u64) -> std::io::Result<Vec<u64>> {
+    let mut held = Vec::new();
+    // The stretch of data at or after the last place looked; `None` once the rest of the file is a hole.
+    let mut data = Some((0, 0));
+    for block in blocks {
+        let (from, to) = (block as u64 * block_size, (block as u64 + 1) * block_size);
+        while data.is_some_and(|(_, end)| end <= from) {
+            data = file.next_data(from)?;
+        }
+        match data {
+            None => break,
+            Some((start, _)) if start < to => held.push(block as u64),
+            Some(_) => {}
+        }
+    }
+    Ok(held)
+}
+
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
     /// `block_map::COMPRESSION_LZ4` selects legacy LZ4; any other value selects
@@ -431,6 +450,25 @@ impl WriteCache<Active> {
     /// Get the number of blocks currently being synced.
     pub fn syncing_block_count(&self) -> u64 {
         self.inner.syncing_block_count.load(Ordering::Acquire)
+    }
+
+    /// The blocks whose bytes only this node has: changed or being uploaded, and not a hole (a trimmed block is dirty and holds nothing). In
+    /// ascending order. The caller reads the manifest AFTER this: a flush names a block there before it gives the block up, so a block that
+    /// lands meanwhile is in one of the two, or in both, never in neither.
+    pub(crate) fn held_blocks(&self) -> std::io::Result<Vec<u64>> {
+        use crate::block::block_map::SparseBlockState;
+        if self.dirty_block_count() == 0 && self.syncing_block_count() == 0 {
+            return Ok(Vec::new());
+        }
+        // No rotation runs while this is held: a dirty block's bytes are in the active file, an uploading one's in the rotated file.
+        let active = self.inner.data_file.read();
+        let rotated = self.inner.flushing_file.lock().clone();
+        let mut held = holding(&active, self.inner.state_map.iter_with_state(SparseBlockState::DIRTY), self.block_size() as u64)?;
+        let uploading = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING);
+        held.extend(holding(rotated.as_deref().unwrap_or(&active), uploading, self.block_size() as u64)?);
+        held.sort_unstable();
+        held.dedup();
+        Ok(held)
     }
 
     /// Number of CRC entries pending drain. Indicates queue memory pressure —

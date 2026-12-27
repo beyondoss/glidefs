@@ -20,7 +20,9 @@ use super::content_store::{ContentStore, ContentStoreError};
 use super::pack::PackIndexEntry;
 use super::pack_ref::PackRef;
 use super::pack_index_cache::{ExistingBlocks, PackIndexCache, live_blocks_after};
+use super::state::Active;
 use super::volume_manifest::VolumeManifest;
+use super::write_cache::WriteCache;
 
 /// Chunks whose indexes are being fetched at once, across every export in the
 /// process. Each fetches its packs one at a time, so this is also the cap on
@@ -107,6 +109,65 @@ pub async fn stored_bytes_exact(
         }
     }
     vm.read().stored_bytes()
+}
+
+/// The bytes the volume holds: what the store has ([`stored_bytes_exact`]) and the changed or uploading blocks it does not have yet. A block
+/// both have counts once; a hole counts only while the store still has the block's old bytes. `None` when an exact figure could not be produced.
+pub async fn held_bytes_exact(
+    cache: &Arc<WriteCache<Active>>,
+    vm: &Arc<parking_lot::RwLock<VolumeManifest>>,
+    content_store: &ContentStore,
+    pack_index_cache: &Arc<PackIndexCache>,
+) -> Option<u64> {
+    let look = Arc::clone(cache);
+    // Before the manifest (`held_blocks`). Off the runtime: a seek waits for a write that is changing the file.
+    let held = match tokio::task::spawn_blocking(move || look.held_blocks()).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(e)) => {
+            warn!(error = %e, "stored bytes unavailable: the cache file could not be searched for data");
+            return None;
+        }
+        Err(e) => {
+            warn!(error = %e, "stored bytes unavailable: the look at the cache file did not finish");
+            return None;
+        }
+    };
+    stored_bytes_exact(vm, content_store, pack_index_cache).await?;
+    // The figure and the packs it was counted from, in one read.
+    let (stored, chunks) = {
+        let vm = vm.read();
+        let mut chunks: Vec<(u32, Vec<PackRef>, Vec<u32>)> = Vec::new();
+        for &block in &held {
+            let (at, place) = (vm.chunk_idx_for_block(block), vm.block_offset_in_chunk(block));
+            match chunks.last_mut() {
+                Some((last, _, places)) if *last == at => places.push(place),
+                _ => chunks.push((at, vm.chunk_pack_ids(at).unwrap_or_default().to_vec(), vec![place])),
+            }
+        }
+        (vm.stored_bytes()?, chunks)
+    };
+    let added: Vec<Result<u64, ContentStoreError>> = stream::iter(chunks)
+        .map(|(at, packs, places)| async move {
+            let _permit = CHUNK_PERMITS.acquire().await.expect("semaphore is never closed");
+            let existing = load_existing(pack_index_cache, content_store, at, &packs).await?;
+            let count = |new: Vec<(u32, bool)>| {
+                live_blocks_after(&existing, new)
+                    .map(u64::from)
+                    .ok_or_else(|| ContentStoreError::Undecodable(format!("chunk {at}: the live-block count is not a u32")))
+            };
+            // Every held block taken as landed, less what the figure already has.
+            Ok(count(places.into_iter().map(|p| (p, true)).collect())? - count(Vec::new())?)
+        })
+        .buffer_unordered(PER_CALL_CONCURRENCY)
+        .collect()
+        .await;
+    match added.into_iter().sum::<Result<u64, _>>() {
+        Ok(added) => Some(stored + added * cache.block_size() as u64),
+        Err(e) => {
+            warn!(error = %e, "stored bytes unavailable: a chunk's pack indexes could not be loaded");
+            None
+        }
+    }
 }
 
 /// Why a snapshot could not be sized.

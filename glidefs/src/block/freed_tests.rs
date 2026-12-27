@@ -178,6 +178,11 @@ impl Node {
         self.vm.read().stored_bytes().unwrap() / B
     }
 
+    /// The figure the API answers, in blocks.
+    async fn held(&self) -> u64 {
+        crate::block::live_count::held_bytes_exact(&self.cache, &self.vm, &self.cs, &self.indexes).await.unwrap() / B
+    }
+
     fn packs(&self) -> usize {
         self.vm.read().all_pack_ids().len()
     }
@@ -1176,4 +1181,72 @@ async fn a_volume_reads_as_a_plain_copy_of_it() {
     }
     println!("{all:?}");
     assert!(all.compactions > 20 && all.deaths_in_a_pass > 20 && all.power_losses > 20 && all.undone > 0 && all.forks > 10, "{all:?}");
+}
+
+/// The volume's size counts a written block at once, whatever its upload is doing, and each block once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_size_counts_what_is_not_uploaded_yet() {
+    let w = World::new().await;
+    let node = w.open().await;
+    assert_eq!(node.held().await, 0);
+    for b in [0, 1, 2, 1023, 1024, 1087] {
+        node.h.write(b * B, &data(b, 1), false).await.unwrap();
+    }
+    // Part of a block is a block.
+    node.h.write(700 * B + 4096, &sectors(0, 8, 1), false).await.unwrap();
+    assert_eq!((node.held().await, node.stored_blocks()), (7, 0));
+    // Trimmed before any upload: nothing. Emptying what was never written: nothing.
+    node.trim(1..2).await;
+    node.h.write_zeroes(40 * B, (3 * B) as u32, false).await.unwrap();
+    assert_eq!(node.held().await, 6);
+    node.upload().await;
+    assert_eq!((node.held().await, node.stored_blocks()), (6, 6));
+    // Written again over what the store has: still one block each. A new one adds.
+    for b in [0, 2, 5] {
+        node.h.write(b * B, &data(b, 2), false).await.unwrap();
+    }
+    assert_eq!((node.held().await, node.stored_blocks()), (7, 6));
+    // The store holds a trimmed block until the upload says otherwise.
+    node.trim(1023..1024).await;
+    assert_eq!(node.held().await, 7);
+    node.upload().await;
+    assert_eq!((node.held().await, node.stored_blocks()), (6, 6));
+    // On a node with no pack index in memory, with a change there too.
+    drop(node);
+    let (cold, _dirs) = w.elsewhere().await;
+    cold.h.write(0, &data(0, 3), false).await.unwrap();
+    cold.h.write(9 * B, &data(9, 3), false).await.unwrap();
+    assert_eq!(cold.held().await, 7);
+}
+
+/// Uploads never move the size: every look during them answers the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_size_stands_still_while_blocks_upload() {
+    let w = World::new().await;
+    let node = Arc::new(w.open().await);
+    for b in 0..200 {
+        node.h.write(b * 5 * B, &data(b * 5, 1), false).await.unwrap();
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let looker = {
+        let (node, done) = (Arc::clone(&node), Arc::clone(&done));
+        tokio::spawn(async move {
+            let mut looks = 0;
+            while !done.load(Relaxed) {
+                assert_eq!(node.held().await, 200, "look {looks}");
+                looks += 1;
+            }
+            looks
+        })
+    };
+    for round in 2..12 {
+        for b in 0..200 {
+            node.h.write(b * 5 * B, &data(b * 5, round), false).await.unwrap();
+        }
+        node.upload().await;
+    }
+    done.store(true, Relaxed);
+    let looks = looker.await.unwrap();
+    assert!(looks >= 20, "only {looks} looks");
+    assert_eq!((node.held().await, node.stored_blocks()), (200, 200));
 }

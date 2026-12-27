@@ -461,8 +461,9 @@ pub struct ProfileParams {
     pub max_blocks: usize,
 }
 
-/// What an export's stored-bytes answer needs if a chunk count is unknown.
+/// What an export's stored-bytes answer is made of.
 struct StoredSource {
+    cache: Arc<WriteCache<Active>>,
     vm: Arc<parking_lot::RwLock<VolumeManifest>>,
     content_store: Arc<ContentStore>,
     pack_index_cache: Arc<PackIndexCache>,
@@ -471,19 +472,15 @@ struct StoredSource {
 impl StoredSource {
     fn of(s: &ExportState) -> Self {
         Self {
+            cache: Arc::clone(&s.cache),
             vm: Arc::clone(&s.volume_manifest),
             content_store: Arc::clone(&s.content_store),
             pack_index_cache: Arc::clone(&s.pack_index_cache),
         }
     }
 
-    /// `known` when the manifest already had every count; otherwise compute the
-    /// unknown ones (globally bounded) or withhold the figure.
-    async fn exact(&self, known: Option<u64>) -> Option<u64> {
-        if known.is_some() {
-            return known;
-        }
-        crate::block::live_count::stored_bytes_exact(&self.vm, &self.content_store, &self.pack_index_cache).await
+    async fn exact(&self) -> Option<u64> {
+        crate::block::live_count::held_bytes_exact(&self.cache, &self.vm, &self.content_store, &self.pack_index_cache).await
     }
 }
 
@@ -5611,9 +5608,6 @@ impl ExportRouter {
             let entry = self.exports.get(name)?;
             let state = entry.value();
             let block_size = state.cache.block_size() as u64;
-            let manifest = state.volume_manifest.read();
-            let stored_bytes = manifest.stored_bytes();
-            drop(manifest);
             // The fence token this writer holds (the head's `tok` once attached): the head, not the manifest, carries the fence.
             let (generation, lease_revision) = state.cache.held_token();
             let info = ExportInfo {
@@ -5626,14 +5620,14 @@ impl ExportRouter {
                 inc: state.inc,
                 kind: state.kind,
                 dirty_bytes: state.cache.dirty_block_count() * block_size,
-                stored_bytes,
+                stored_bytes: None,
                 fs_used_bytes: None,
                 generation,
                 lease_revision,
             };
             (info, Arc::downgrade(&state.handler), StoredSource::of(state))
         };
-        info.stored_bytes = stored.exact(info.stored_bytes).await;
+        info.stored_bytes = stored.exact().await;
         info.device = self.get_device_path(name).await;
         info.fs_used_bytes = fs_used_bytes_until_closed(handler).await;
         Some(info)
@@ -5660,7 +5654,6 @@ impl ExportRouter {
             .map(|entry| {
                 let state = entry.value();
                 let block_size = state.cache.block_size() as u64;
-                let manifest = state.volume_manifest.read();
                 // The token this writer holds: the head carries it, never the manifest.
                 let (generation, lease_revision) = state.cache.held_token();
                 let info = ExportInfo {
@@ -5673,7 +5666,7 @@ impl ExportRouter {
                     inc: state.inc,
                     kind: state.kind,
                     dirty_bytes: state.cache.dirty_block_count() * block_size,
-                    stored_bytes: manifest.stored_bytes(),
+                    stored_bytes: None,
                     fs_used_bytes: None,
                     generation,
                     lease_revision,
@@ -5689,7 +5682,7 @@ impl ExportRouter {
         let paths = self.get_device_paths(result.iter().map(|i| i.name.as_str())).await;
         futures::stream::iter(result.into_iter().zip(handlers).zip(paths))
             .map(|((mut info, (handler, stored)), path)| async move {
-                info.stored_bytes = stored.exact(info.stored_bytes).await;
+                info.stored_bytes = stored.exact().await;
                 info.device = path;
                 info.fs_used_bytes = fs_used_bytes_until_closed(handler).await;
                 info
