@@ -5494,22 +5494,29 @@ impl ExportRouter {
         owner: Option<&str>,
     ) -> Result<Vec<u64>, RouterError> {
         validate_export_name(name)?;
-        if let Some(o) = owner {
-            validate_owner_name(o)?;
-        }
-        let cs = {
-            let entry = self
-                .exports
-                .get(name)
-                .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-            Arc::clone(&entry.value().content_store)
-        };
-        let inc = self.export_inc(name)?;
+        let (pool, inc) = self.served_record(name)?;
+        self.list_snapshots_at(name, &pool, inc, owner).await
+    }
+
+    /// [`Self::list_export_snapshots_owned`] of the volume `(pool, inc)`, whether or not it is served here: only the store is read. A cut still
+    /// running on the volume's holder may land after the answer; only a closed tag's listing is final.
+    pub async fn list_snapshots_at(&self, name: &str, pool: &str, inc: u128, owner: Option<&str>) -> Result<Vec<u64>, RouterError> {
+        validate_export_name(name)?;
+        let cs = self.content_store_for_prefix(pool);
         match owner {
-            Some(o) => cs.list_snapshots_owned(name, inc, o).await,
+            Some(o) => {
+                validate_owner_name(o)?;
+                cs.list_snapshots_owned(name, inc, o).await
+            }
             None => cs.list_snapshots(name, inc).await,
         }
         .map_err(RouterError::ContentStore)
+    }
+
+    /// The `(pool, inc)` of an export served here.
+    fn served_record(&self, name: &str) -> Result<(String, u128), RouterError> {
+        let entry = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
+        Ok((entry.pool.clone(), entry.inc))
     }
 
     /// A registered snapshot's stored bytes (non-zero blocks x block size),
@@ -5544,14 +5551,16 @@ impl ExportRouter {
         sequence: u64,
     ) -> Result<(), RouterError> {
         validate_export_name(name)?;
-        let cs = {
-            let entry = self
-                .exports
-                .get(name)
-                .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-            Arc::clone(&entry.value().content_store)
-        };
-        self.delete_snapshot_of(&cs, name, self.export_inc(name)?, sequence).await
+        let (pool, inc) = self.served_record(name)?;
+        self.delete_snapshot_at(name, &pool, inc, sequence).await
+    }
+
+    /// [`Self::delete_export_snapshot`] of the volume `(pool, inc)`, whether or not it is served here: a volume that moved leaves the cuts its earlier
+    /// node owns. Every step is a store request keyed by `(name, inc, sequence)`, and none takes the holder's lock, so the volume's holder cuts, lists
+    /// and forks beside it exactly as beside its own delete.
+    pub async fn delete_snapshot_at(&self, name: &str, pool: &str, inc: u128, sequence: u64) -> Result<(), RouterError> {
+        validate_export_name(name)?;
+        self.delete_snapshot_of(&self.content_store_for_prefix(pool), name, inc, sequence).await
     }
 
     /// [`Self::delete_export_snapshot`] of the snapshot `(name, inc, sequence)` of `cs`, whether or not the volume is served here.

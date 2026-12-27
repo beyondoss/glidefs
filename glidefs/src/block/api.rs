@@ -1660,7 +1660,12 @@ where
 
         // GET /api/exports/{name}/snapshots - List snapshot sequences
         (Method::GET, ["api", "exports", name, "snapshots"]) => {
-            match router.list_export_snapshots(name).await {
+            // The store answers, for a volume served here or not: the gate admitted the record.
+            let listed = match &record {
+                Some((pool, inc)) => router.list_snapshots_at(name, pool, *inc, None).await,
+                None => router.list_export_snapshots(name).await,
+            };
+            match listed {
                 Ok(sequences) => json_response(StatusCode::OK, &sequences),
                 Err(e) => refusal(name, e),
             }
@@ -1669,7 +1674,11 @@ where
         // GET /api/exports/{name}/snapshot-owners/{owner} - The sequences cut under an owner tag. A distinct
         // route, not a query on the list: a daemon that predates it answers 404, never every sequence of the export.
         (Method::GET, ["api", "exports", name, "snapshot-owners", owner]) => {
-            match router.list_export_snapshots_owned(name, Some(owner)).await {
+            let listed = match &record {
+                Some((pool, inc)) => router.list_snapshots_at(name, pool, *inc, Some(owner)).await,
+                None => router.list_export_snapshots_owned(name, Some(owner)).await,
+            };
+            match listed {
                 Ok(sequences) => json_response(StatusCode::OK, &sequences),
                 Err(RouterError::InvalidExportName(_)) => error_response(
                     StatusCode::BAD_REQUEST,
@@ -1711,7 +1720,10 @@ where
                     StatusCode::BAD_REQUEST,
                     "snapshot sequence must be a valid u64",
                 ),
-                Ok(sequence) => match router.delete_export_snapshot(name, sequence).await {
+                Ok(sequence) => match match &record {
+                    Some((pool, inc)) => router.delete_snapshot_at(name, pool, *inc, sequence).await,
+                    None => router.delete_export_snapshot(name, sequence).await,
+                } {
                     Ok(()) => json_response(
                         StatusCode::OK,
                         &ApiResponse::success(format!(
@@ -4452,6 +4464,52 @@ mod tests {
         let drain = request_raw(&a, Method::POST, &format!("/api/exports/snap-1/drain?pool=snap-1&inc={inc}"), None).await;
         assert!(!drain.status().is_success(), "the old holder publishes nothing: {}", drain.status());
         assert!(b.head_incarnation("snap-1", "snap-1").await.unwrap().is_none(), "no head came back");
+    }
+
+    /// A volume cut on one node and served on another: the first node, which no longer serves it, lists and deletes its cut by `{pool, inc}`. A later
+    /// cut of the holder stands and forks, a repeat is success, a wrong incarnation is `stale_record`, and only a volume with no head is 404.
+    #[tokio::test]
+    async fn a_node_that_no_longer_serves_a_volume_lists_and_deletes_its_cut() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (a_dir, b_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_with_store(&a_dir, Arc::clone(&s3)).await;
+        let b = create_test_router_with_store(&b_dir, Arc::clone(&s3)).await;
+        let body = |generation: u64| format!(r#"{{"size_gb": 0.01, "generation": {generation}, "lease_revision": 1}}"#);
+        let put = request_raw(&a, Method::PUT, "/api/exports/vm1?intent=create&holder=1:1&class=instance", Some(&body(1))).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let info = body_json(put).await;
+        let r = format!("pool={}&inc={}", info["pool"].as_str().unwrap(), info["inc"].as_str().unwrap());
+        let parked = a.snapshot_export_owned("vm1", None, Some("cap-a")).await.unwrap().sequence;
+        assert_eq!(request_raw(&a, Method::DELETE, &format!("/api/exports/vm1?{r}"), None).await.status(), StatusCode::OK);
+        let woke = request_raw(&b, Method::PUT, &format!("/api/exports/vm1?intent=attach&{r}&holder=2:1&class=instance"), Some(&body(2))).await;
+        assert!(woke.status().is_success(), "{}", body_json(woke).await);
+        let handler = b.get_handler("vm1").await.unwrap();
+        handler.write(0, &[0xCD; 4096], false).await.unwrap();
+        drop(handler);
+        let kept = b.snapshot_export_owned("vm1", None, Some("cap-b")).await.unwrap().sequence;
+        assert_ne!(parked, kept);
+
+        let list = |owner: &str| format!("/api/exports/vm1/snapshot-owners/{owner}?{r}");
+        assert_eq!(body_json(request_raw(&a, Method::GET, &list("cap-a"), None).await).await, serde_json::json!([parked]));
+        let wrong = format!("/api/exports/vm1/snapshots/{parked}?pool=vm1&inc={}", inc_hex(0));
+        assert_eq!(request_raw(&a, Method::DELETE, &wrong, None).await.status(), StatusCode::CONFLICT);
+        let delete = format!("/api/exports/vm1/snapshots/{parked}?{r}");
+        for _ in 0..2 {
+            assert_eq!(request_raw(&a, Method::DELETE, &delete, None).await.status(), StatusCode::OK);
+        }
+        for node in [&a, &b] {
+            assert_eq!(body_json(request_raw(node, Method::GET, &format!("/api/exports/vm1/snapshots?{r}"), None).await).await, serde_json::json!([kept]));
+            assert_eq!(body_json(request_raw(node, Method::GET, &list("cap-a"), None).await).await, serde_json::json!([]));
+        }
+        let from = |sequence: u64| format!(r#"{{"size_gb": 0.01, "from": "snapshot:vm1@{}@{sequence}"}}"#, info["inc"].as_str().unwrap());
+        let gone = request_raw(&b, Method::PUT, "/api/exports/f1?intent=create&holder=2:1&class=instance", Some(&from(parked))).await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{}", body_json(gone).await);
+        let fork = request_raw(&b, Method::PUT, "/api/exports/f2?intent=create&holder=2:1&class=instance", Some(&from(kept))).await;
+        assert_eq!(fork.status(), StatusCode::CREATED, "{}", body_json(fork).await);
+
+        let purge = format!("/api/exports/vm1?{r}&purge=true&generation=2&lease_revision=1");
+        assert_eq!(request_raw(&b, Method::DELETE, &purge, None).await.status(), StatusCode::OK);
+        assert_eq!(request_raw(&a, Method::DELETE, &delete, None).await.status(), StatusCode::NOT_FOUND, "no head: every snapshot went with the volume");
     }
 
     /// The create reply carries the head's `{pool, inc}`; a retry of the same create answers the same ones (T4.2).
