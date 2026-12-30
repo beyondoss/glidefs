@@ -51,7 +51,6 @@ const VERDICTS: &[(&str, fn() -> String, Ending, &[&str])] = &[
     ("stuck", stuck, Ending::Exit(simos::EXIT_STUCK), &["\"stuck\"", "without reaching a preemption point"]),
     ("too_long", too_long, Ending::Exit(simos::EXIT_LIMIT), &["passed the limit"]),
     ("machine_full", machine_full, Ending::Exit(simos::EXIT_FULL), &["the machine's own filesystem is full"]),
-    ("refused_poll", refused_poll, Ending::Abort, &["made poll,"]),
     ("refused_exit", refused_exit, Ending::Abort, &["made exit,"]),
     ("unknown_syscall", unknown_syscall, Ending::Abort, &["syscall number 39"]),
     ("refused_realpath", refused_realpath, Ending::Abort, &["made realpath,"]),
@@ -776,7 +775,7 @@ fn machine_facts() -> String {
     // SAFETY: no pointers.
     let (pid, cpus, free_pages) = unsafe { (libc::getpid(), libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_AVPHYS_PAGES)) };
     assert_eq!((std::process::id(), pid, cpus, free_pages), (100_000, 100_000, 4, 1 << 22));
-    for path in ["/proc/cpuinfo", "/sys/fs/cgroup/cpu.max", "/dev/urandom", "/dev/shm"] {
+    for path in ["/proc/cpuinfo", "/sys/fs/cgroup/cpu.max", "/dev/shm"] {
         // Opened and not read: a device can be read without end.
         let error = std::fs::File::open(path).expect_err(path);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path}");
@@ -1295,12 +1294,6 @@ fn process_ends() -> String {
         });
     });
     format!("{pid}")
-}
-
-fn refused_poll() -> String {
-    // SAFETY: no descriptors.
-    unsafe { libc::poll(std::ptr::null_mut(), 0, 1) };
-    String::new()
 }
 
 fn refused_exit() -> String {

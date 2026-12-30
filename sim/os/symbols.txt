@@ -102,9 +102,8 @@ rmdir : hooked
 mkdir : hooked
 mkdirat : hooked
 
-# the ublk device's own buffers, which only a ublk worker reaches
-mlock : refused
-munlock : refused
+mlock : harmless keeps pages in memory
+munlock : harmless as mlock
 exit : refused
 _exit : refused
 kill : refused
@@ -230,8 +229,8 @@ calloc : harmless as malloc
 realloc : harmless as malloc
 free : harmless as malloc
 posix_memalign : harmless as malloc
-munmap : harmless as mmap
-mprotect : harmless as mmap
+munmap : hooked
+mprotect : harmless changes no content
 madvise : harmless advice about pages
 bcmp : harmless reads memory
 memcmp : harmless reads memory

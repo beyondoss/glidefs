@@ -388,7 +388,7 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     if let Some(r) = pids::by_number(n, [a, b, c, d]) {
         return r;
     }
-    if simulated() && ![libc::SYS_futex, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
+    if simulated() && ![libc::SYS_futex, libc::SYS_futex_waitv, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
         unsimulated(format_args!("syscall number {n}"));
     }
     if n == libc::SYS_futex {
@@ -396,6 +396,25 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
         if let Some(r) = enter(|ctx| unsafe { futex(ctx, a, b as c_int, c as u32, d as *const timespec, f as u32) }) {
             return errno_result(r);
         }
+    }
+    if n == libc::SYS_futex_waitv
+        && let Some(r) = enter(|ctx| {
+            if d != 0 {
+                unsimulated(format_args!("a futex_waitv with a deadline"));
+            }
+            // SAFETY: the call's contract: `b` entries at `a`, each naming a live, aligned word.
+            let words = unsafe { std::slice::from_raw_parts(a as *const sched::Waitv, b as usize) };
+            // SAFETY: as above.
+            let changed = || words.iter().position(|w| unsafe { std::ptr::read_volatile(w.uaddr as *const u32) } != w.val as u32);
+            if changed().is_some() {
+                return i64::from(-libc::EAGAIN);
+            }
+            ctx.block(Wait::AnyFutex(a as usize, b as usize), None);
+            // The first that was changed stands for the one that was woken.
+            changed().unwrap_or(0) as i64
+        })
+    {
+        return errno_result(r);
     }
     if n == libc::SYS_getrandom {
         // SAFETY: the caller's arguments, unchanged.
@@ -463,32 +482,54 @@ unsafe extern "C" fn epoll_wait(ep: c_int, events: *mut epoll_event, max: c_int,
     errno_result(r.unwrap_or_else(|| poll(timeout_ms))) as c_int
 }
 
-/// As `epoll_wait`, for the `ppoll` that waits for one of a few descriptors.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ppoll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: *const timespec, sigs: *const libc::sigset_t) -> c_int {
-    let poll = |t: *const timespec| {
-        // SAFETY: the caller's arguments, with a given timeout. The last argument is the size of the kernel's signal set.
-        unsafe { raw::syscall(libc::SYS_ppoll, [fds as i64, n as i64, t as i64, sigs as i64, 8, 0]) }
+/// As `epoll_wait`, for a `poll` or `ppoll` of a few descriptors, until `within` from now. None: not a simulated thread's.
+///
+/// # Safety
+/// `fds` holds `n` entries, as libc's contract.
+unsafe fn poll_within(fds: *mut libc::pollfd, n: libc::nfds_t, within: Option<u64>) -> Option<i64> {
+    let look = || {
+        // SAFETY: the caller's entries.
+        let r = unsafe { raw::syscall(libc::SYS_poll, [fds as i64, n as i64, 0, 0, 0, 0]) };
+        if r < 0 || n == 0 {
+            return r;
+        }
+        // SAFETY: the caller's entries.
+        let entries = unsafe { std::slice::from_raw_parts_mut(fds, n as usize) };
+        for e in entries.iter_mut() {
+            if let Some(now) = hooks_net::polled(e.fd, e.events) {
+                e.revents = now;
+            }
+        }
+        entries.iter().filter(|e| e.revents != 0).count() as i64
     };
-    // The kernel writes the time left into its timeout.
-    let zero = || {
-        let t = timespec { tv_sec: 0, tv_nsec: 0 };
-        poll(&raw const t)
-    };
-    let r = enter(|c| {
-        // SAFETY: null or the caller's timespec.
-        let deadline = unsafe { timeout.as_ref() }.map(|t| c.now().saturating_add(ns(t)));
+    enter(|c| {
+        let deadline = within.map(|t| c.now().saturating_add(t));
         loop {
             let arrives = hooks_net::deliver(c);
-            let r = zero();
+            let r = look();
             if r != 0 || deadline.is_some_and(|d| d <= c.now()) {
                 c.preempt(Event::Net, r as u64);
                 return r;
             }
             c.block(Wait::Epoll, [deadline, arrives].into_iter().flatten().min());
         }
-    });
-    errno_result(r.unwrap_or_else(|| poll(timeout))) as c_int
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ppoll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: *const timespec, sigs: *const libc::sigset_t) -> c_int {
+    // SAFETY: null or the caller's timespec, and its entries.
+    let r = unsafe { poll_within(fds, n, timeout.as_ref().map(ns)) };
+    // SAFETY: the caller's arguments, unchanged. The last is the size of the kernel's signal set.
+    errno_result(r.unwrap_or_else(|| unsafe { raw::syscall(libc::SYS_ppoll, [fds as i64, n as i64, timeout as i64, sigs as i64, 8, 0]) })) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: c_int) -> c_int {
+    // SAFETY: the caller's entries.
+    let r = unsafe { poll_within(fds, n, (timeout >= 0).then(|| timeout as u64 * 1_000_000)) };
+    // SAFETY: the caller's arguments, unchanged.
+    errno_result(r.unwrap_or_else(|| unsafe { raw::syscall(libc::SYS_poll, [fds as i64, n as i64, i64::from(timeout), 0, 0, 0]) })) as c_int
 }
 
 /// Any write may be what a poller waits for (tokio wakes its driver through an eventfd), so every poller looks again.
@@ -574,7 +615,7 @@ macro_rules! refused {
 
 refused!(exit _exit kill fork execvp pidfd_spawnp waitid pause select accept getaddrinfo
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
-    dlopen mlock munlock pthread_cond_clockwait pthread_condattr_setclock pthread_mutex_timedlock pthread_mutex_clocklock
+    dlopen pthread_cond_clockwait pthread_condattr_setclock pthread_mutex_timedlock pthread_mutex_clocklock
     pthread_rwlock_timedrdlock pthread_rwlock_timedwrlock);
 
 pub(crate) fn unsimulated(what: std::fmt::Arguments) -> ! {
@@ -606,7 +647,7 @@ pub fn assert_linked() {
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the simulation would not be one");
     }
-    std::hint::black_box([ppoll as *const (), sched_getaffinity as *const (), sched_getcpu as *const (), get_nprocs as *const (), random_device_getval as *const ()]);
+    std::hint::black_box([ppoll as *const (), poll as *const (), sched_getaffinity as *const (), sched_getcpu as *const (), get_nprocs as *const (), random_device_getval as *const ()]);
     link_refused();
     pids::assert_linked();
     node::assert_linked();

@@ -80,7 +80,7 @@ fn elsewhere(event: Event, detail: i64) {
 }
 
 /// A descriptor that reads `said`, or the kernel's error.
-pub(crate) fn in_memory(said: &str) -> i64 {
+pub(crate) fn in_memory(said: &[u8]) -> i64 {
     let fd = sys(libc::SYS_memfd_create, [c"proc".as_ptr() as i64, i64::from(libc::MFD_CLOEXEC), 0, 0, 0, 0]);
     if fd >= 0 {
         let wrote = sys(libc::SYS_pwrite64, [fd, said.as_ptr() as i64, said.len() as i64, 0, 0, 0]);
@@ -93,6 +93,8 @@ const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
 
 // --- the machine's own files ---
 
+const URANDOM: &CStr = c"/dev/urandom";
+
 /// Whether `path` is under `/proc`, `/sys` or `/dev`.
 pub(crate) fn machines(path: &[u8]) -> bool {
     let under = |root: &[u8]| path.strip_prefix(root).is_some_and(|rest| matches!(rest.first(), None | Some(b'/')));
@@ -101,7 +103,7 @@ pub(crate) fn machines(path: &[u8]) -> bool {
 
 /// Whether this is the code under simulation asking about `/proc`, `/sys` or a device. What they hold is the machine's: its load, its memory, its
 /// locks, its drivers, its randomness. A simulated machine has none of them, so they are not there. `/dev/zero` and `/dev/null` are the same
-/// everywhere, and `/proc/self/fd/<n>` is the process's own descriptor.
+/// everywhere, `/dev/urandom` holds the seed's bytes, and `/proc/self/fd/<n>` is the process's own descriptor.
 ///
 /// # Safety
 /// `path` is a C string.
@@ -338,7 +340,7 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         return fd;
     }
     // SAFETY: the caller's C string, as libc's contract.
-    if unsafe { of_the_machine(path) && !crate::proc::answers(CStr::from_ptr(path).to_bytes()) && CStr::from_ptr(path) != c"/proc/sys/kernel/random/boot_id" } {
+    if unsafe { of_the_machine(path) && !crate::proc::answers(CStr::from_ptr(path).to_bytes()) && ![c"/proc/sys/kernel/random/boot_id", URANDOM].contains(&CStr::from_ptr(path)) } {
         set_errno(libc::ENOENT);
         return -1;
     }
@@ -349,9 +351,15 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
         if name == c"/proc/sys/kernel/random/boot_id" {
             return boot_id(c.proc().0 / 1000);
         }
+        if name == URANDOM {
+            // As many as one open is read for; a reader of more meets the end of the file.
+            let mut bytes = [0; 4096];
+            c.fill(&mut bytes);
+            return in_memory(&bytes);
+        }
         if let Some(said) = crate::proc::read(name.to_bytes(), c.proc()) {
             c.preempt(Event::Open, flags as u64);
-            return in_memory(&said);
+            return in_memory(said.as_bytes());
         }
         if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 || parent(dirfd, name).is_none() {
             c.preempt(Event::Open, flags as u64);
@@ -464,6 +472,14 @@ pub(crate) fn release(proc: Proc) {
             sys(libc::SYS_flock, [i64::from(fd), i64::from(libc::LOCK_UN), 0, 0, 0, 0]);
             sys(libc::SYS_close, [i64::from(fd), 0, 0, 0, 0, 0]);
             false
+        });
+        // Its memory is not unmapped, for its stopped threads are in it: only what the mappings held goes.
+        mapped().retain(|m| {
+            if m.proc == proc {
+                sys(libc::SYS_flock, [m.open, i64::from(libc::LOCK_UN), 0, 0, 0, 0]);
+                sys(libc::SYS_close, [m.open, 0, 0, 0, 0, 0]);
+            }
+            m.proc != proc
         });
     });
 }
@@ -635,7 +651,47 @@ unsafe fn map(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_i
     if shared && enter(|_| tracked(fd)).flatten().is_some() && status_flags(fd) & libc::O_ACCMODE != libc::O_RDONLY {
         refuse("a shared mapping of a writable descriptor");
     }
-    errno_result(sys(libc::SYS_mmap, [addr as i64, len as i64, i64::from(prot), i64::from(flags), i64::from(fd), off])) as *mut c_void
+    let at = sys(libc::SYS_mmap, [addr as i64, len as i64, i64::from(prot), i64::from(flags), i64::from(fd), off]);
+    if shared && at > 0 {
+        enter(|c| {
+            let open = sys(libc::SYS_fcntl, [i64::from(fd), i64::from(libc::F_DUPFD_CLOEXEC), 0, 0, 0, 0]);
+            assert!(open >= 0, "one more descriptor");
+            mapped().push(Mapping { proc: c.proc(), at, len: len as i64, open });
+        });
+    }
+    errno_result(at) as *mut c_void
+}
+
+/// A shared mapping, and a descriptor of its own of the open file it is of: a mapping keeps that open, and an `flock` taken through it.
+struct Mapping {
+    proc: Proc,
+    at: i64,
+    len: i64,
+    open: i64,
+}
+
+static MAPPED: std::sync::Mutex<Vec<Mapping>> = std::sync::Mutex::new(Vec::new());
+
+fn mapped() -> std::sync::MutexGuard<'static, Vec<Mapping>> {
+    MAPPED.lock().expect("the mappings are whole")
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn munmap(at: *mut c_void, len: size_t) -> c_int {
+    let r = sys(libc::SYS_munmap, [at as i64, len as i64, 0, 0, 0, 0]);
+    if r == 0 {
+        let gone = at as i64..at as i64 + len as i64;
+        enter(|_| {
+            mapped().retain(|m| {
+                let keep = !(gone.start <= m.at && m.at + m.len <= gone.end);
+                if !keep {
+                    sys(libc::SYS_close, [m.open, 0, 0, 0, 0, 0]);
+                }
+                keep
+            });
+        });
+    }
+    errno_result(r) as c_int
 }
 
 #[unsafe(no_mangle)]

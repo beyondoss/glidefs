@@ -658,6 +658,38 @@ pub(crate) fn arrived(fd: c_int) -> Option<usize> {
     .flatten()
 }
 
+/// What `poll` says of a socket asked for `events`: the kernel's answer is the eventfd's.
+pub(crate) fn polled(fd: c_int, events: i16) -> Option<i16> {
+    let net = net();
+    let id = net.id(fd)?;
+    let mut now = 0;
+    if net.readable(id) {
+        now |= libc::POLLIN;
+    }
+    if net.writable(id) {
+        now |= libc::POLLOUT;
+    }
+    let (mut hung, mut half) = (false, false);
+    let mut failed = false;
+    if let Role::Stream(s) = &net.socks[id].role {
+        half = s.eof || s.reset;
+        hung = s.reset || s.eof && s.write_shut;
+        failed = s.error.is_some();
+    }
+    if half {
+        now |= libc::POLLRDHUP;
+    }
+    now &= events;
+    // These two are said whether asked for or not.
+    if hung {
+        now |= libc::POLLHUP;
+    }
+    if failed {
+        now |= libc::POLLERR;
+    }
+    Some(now)
+}
+
 pub(crate) fn is_socket(fd: c_int) -> bool {
     enter(|_| net().id(fd).is_some()).unwrap_or(false)
 }

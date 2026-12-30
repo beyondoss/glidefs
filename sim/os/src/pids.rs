@@ -179,9 +179,9 @@ pub(crate) unsafe fn open(path: *const c_char, flags: c_int) -> Option<c_int> {
         at(c, path)?;
         c.preempt(Event::Open, flags as u64);
         Some(match at(c, path)? {
-            Found::File(said) => in_memory(&said),
+            Found::File(said) => in_memory(said.as_bytes()),
             Found::Zeros(len) => {
-                let fd = in_memory("");
+                let fd = in_memory(b"");
                 sys(libc::SYS_ftruncate, [fd, len, 0, 0, 0, 0]);
                 fd
             }
@@ -344,30 +344,6 @@ pub(crate) fn by_number(n: c_long, a: [c_long; 4]) -> Option<c_long> {
     }
 }
 
-/// To ask whether a process has ended (one pidfd, no wait), or for what is ready now. Any other `poll` would be a wait the scheduler cannot see.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn poll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: c_int) -> c_int {
-    if simulated() {
-        // SAFETY: the caller's array of `n` entries, as libc's contract.
-        let asked = (n == 1 && timeout == 0).then(|| unsafe { (*fds).fd });
-        let pidfd = asked.and_then(|fd| enter(|c| {
-            c.preempt(Event::Process, fd as u64);
-            named_by(fd)
-        }))
-        .flatten();
-        // A spawned program's pipes, all written and closed before its spawn returned, are ready however long the caller would wait.
-        if pidfd.is_none() {
-            let ready = sys(libc::SYS_poll, [fds as i64, n as i64, 0, 0, 0, 0]);
-            if ready <= 0 {
-                unsimulated(format_args!("poll"));
-            }
-            return errno_result(ready) as c_int;
-        }
-    }
-    errno_result(sys(libc::SYS_poll, [fds as i64, n as i64, i64::from(timeout), 0, 0, 0])) as c_int
-}
-
 pub(crate) fn assert_linked() {
-    assert_eq!(poll as *const () as usize, libc::poll as *const () as usize, "poll still reaches libc");
     assert_eq!(opendir as *const () as usize, libc::opendir as *const () as usize, "opendir still reaches libc");
 }

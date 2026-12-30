@@ -90,11 +90,37 @@ pub struct Report {
 pub enum Wait {
     Ready,
     Futex(usize),
+    /// Any of the `futex_waitv` words, that many from that address on: the waiter's own array, there for as long as it waits.
+    AnyFutex(usize, usize),
     Epoll,
     Sleep,
     Join(usize),
     Exited,
     Killed,
+}
+
+/// `struct futex_waitv`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Waitv {
+    pub(crate) val: u64,
+    pub(crate) uaddr: u64,
+    pub(crate) flags: u32,
+    reserved: u32,
+}
+
+impl Wait {
+    /// Whether what wakes `by` wakes this.
+    fn woken_by(self, by: Self) -> bool {
+        match (self, by) {
+            (Self::AnyFutex(at, n), Self::Futex(word)) => {
+                // SAFETY: the waiter's array, whose thread has not run since it began to wait.
+                let words = unsafe { std::slice::from_raw_parts(at as *const Waitv, n) };
+                words.iter().any(|w| w.uaddr == word as u64)
+            }
+            _ => self == by,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -502,7 +528,7 @@ impl Ctx {
         let s = sim();
         let mut woken = 0;
         while woken < n {
-            let first = s.live.iter().copied().filter(|&i| s.threads[i].wait == wait).min_by_key(|&i| s.threads[i].arrived);
+            let first = s.live.iter().copied().filter(|&i| s.threads[i].wait.woken_by(wait)).min_by_key(|&i| s.threads[i].arrived);
             let Some(i) = first else { break };
             let t = &mut s.threads[i];
             (t.wait, t.woke, t.deadline) = (Wait::Ready, Woke::Signaled, None);
@@ -804,7 +830,7 @@ pub fn stall(proc: Proc) {
         // it. Here it returns as from a spurious wake, which every futex caller allows for.
         for &i in &s.live {
             let t = &mut s.threads[i];
-            if t.proc == proc && matches!(t.wait, Wait::Futex(_)) {
+            if t.proc == proc && matches!(t.wait, Wait::Futex(_) | Wait::AnyFutex(..)) {
                 (t.wait, t.woke, t.deadline) = (Wait::Ready, Woke::Signaled, None);
             }
         }
