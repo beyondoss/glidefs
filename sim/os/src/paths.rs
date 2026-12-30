@@ -448,7 +448,19 @@ unsafe extern "C" fn readlink(path: *const c_char, out: *mut c_char, len: size_t
     if !simulated() {
         return errno_result(at(path)) as ssize_t;
     }
-    let Some(root) = root() else { unsimulated(format_args!("readlink")) };
+    // SAFETY: the caller's C string, as libc's contract.
+    if let Some(to) = crate::proc::link(unsafe { CStr::from_ptr(path) }.to_bytes()) {
+        // SAFETY: the caller's buffer of `len` bytes.
+        return unsafe { hand_back(to.as_bytes(), out, len) } as ssize_t;
+    }
+    let Some(root) = root() else {
+        // A descriptor's path is the run's own, and the program's to use.
+        // SAFETY: the caller's C string.
+        if self_fd(unsafe { CStr::from_ptr(path) }.to_bytes()).is_some() {
+            return errno_result(at(path)) as ssize_t;
+        }
+        unsimulated(format_args!("readlink"))
+    };
     // SAFETY: the caller's C string, as libc's contract.
     if let Some((fd, b"")) = self_fd(unsafe { CStr::from_ptr(path) }.to_bytes()) {
         let Some(to) = root.path_of(fd) else {
@@ -483,7 +495,25 @@ unsafe extern "C" fn realpath(path: *const c_char, out: *mut c_char) -> *mut c_c
         // SAFETY: libc's function of this name, with the caller's arguments.
         return unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char>(real)(path, out) };
     }
-    let Some(root) = root() else { unsimulated(format_args!("realpath")) };
+    let Some(root) = root() else {
+        // As `getcwd` answers `.`: a relative path that exists stays as it was given (no link or `..` in it is followed here).
+        // SAFETY: the caller's C string.
+        let given = unsafe { CStr::from_ptr(path) }.to_bytes();
+        if given.first() == Some(&b'/') || given.split(|c| *c == b'/').any(|part| part == b"..") {
+            unsimulated(format_args!("realpath"));
+        }
+        let at = sys(libc::SYS_faccessat, [i64::from(libc::AT_FDCWD), path as i64, 0, 0, 0, 0]);
+        if at != 0 {
+            return errno_result(at) as usize as *mut c_char;
+        }
+        // SAFETY: as `realpath(3)`: the caller's `PATH_MAX` bytes, or ours for the caller to free.
+        unsafe {
+            let out = if out.is_null() { libc::malloc(PATH).cast::<c_char>() } else { out };
+            let n = hand_back(given, out, PATH - 1);
+            *out.add(n) = 0;
+            return out;
+        }
+    };
     let seen = seen_or!(libc::AT_FDCWD, path, How::read(true), null);
     // SAFETY: a C string.
     if unsafe { of_the_machine(seen.ptr()) } {

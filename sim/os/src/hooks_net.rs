@@ -4,8 +4,9 @@
 //! A Unix socket's name is a real socket node in the file system, so `stat`, `unlink` and `rename` are the kernel's and a path is resolved by it. The
 //! listener is found by the node's device and inode, on the caller's machine alone: a socket is its kernel's, whoever else sees the file.
 //!
-//! A socket's descriptor is an eventfd, so the kernel's epoll does the registering, and forgets a closed one. Writing its counter raises the edge: it
-//! always reads as readable (a spurious wake, which a poller allows for), and as writable while the counter is small.
+//! A socket's descriptor is an eventfd, so the kernel's epoll does the registering, and forgets a closed one. Writing its counter raises the edge,
+//! and what the counter holds is the level: readable while there is something to take, writable while the peer has room. (The one state an eventfd
+//! cannot show, neither, reads as readable.) A blocking call that has to wait sleeps in the scheduler, as a poller does.
 //!
 //! What is on the way arrives when somebody looks: every call here and every `epoll_wait` first delivers what is due, and a poller sleeps no
 //! longer than until the next arrival.
@@ -48,6 +49,9 @@ struct Sock {
     sent: u64,
     /// `SO_LINGER` of no time: its close resets the connection.
     abort: bool,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in virtual ns; 0 is none.
+    rcv_timeout: u64,
+    snd_timeout: u64,
     role: Role,
 }
 
@@ -125,13 +129,8 @@ fn machine(proc: Proc) -> u32 {
     proc.0 / 1000
 }
 
-/// The call has to wait. A blocking socket's wait is one the scheduler does not see.
-fn would_block(blocking: bool) -> i64 {
-    if blocking {
-        unsimulated(format_args!("a socket call that must wait on a blocking socket"));
-    }
-    i64::from(-libc::EAGAIN)
-}
+/// The call has to wait: [`waiting`] sleeps and tries again for a blocking socket.
+const AGAIN: i64 = -(libc::EAGAIN as i64);
 
 /// Nanoseconds from one end to the other: mostly microseconds, now and then long enough for timers to fire meanwhile.
 fn delay(c: &mut Ctx) -> u64 {
@@ -152,7 +151,7 @@ impl Net {
     }
 
     fn add(&mut self, proc: Proc, local: Addr, role: Role) -> usize {
-        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, abort: false, role });
+        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, abort: false, rcv_timeout: 0, snd_timeout: 0, role });
         self.socks.len() - 1
     }
 
@@ -191,9 +190,21 @@ impl Net {
         !s.connecting && (s.reset || s.write_shut || !full)
     }
 
-    /// Raise an edge on `id`'s descriptor.
-    fn signal(&mut self, c: &mut Ctx, id: usize) {
-        let value: u64 = if self.writable(id) { 1 } else { u64::MAX - 1 };
+    fn readable(&self, id: usize) -> bool {
+        match &self.socks[id].role {
+            Role::Stream(s) => s.readable(),
+            Role::Listener { queue, .. } => !queue.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Set what `id`'s eventfd holds to what the socket is now.
+    fn level(&mut self, id: usize) {
+        let value: u64 = match (self.readable(id), self.writable(id) || matches!(self.socks[id].role, Role::Listener { .. })) {
+            (true, true) => 1,
+            (false, true) => 0,
+            (_, false) => u64::MAX - 1,
+        };
         let sock = &mut self.socks[id];
         let Some(fd) = sock.fd else { return };
         let mut drained = 0u64;
@@ -202,7 +213,12 @@ impl Net {
         }
         let wrote = sys(libc::SYS_write, [i64::from(fd), &raw const value as i64, 8, 0, 0, 0]);
         assert_eq!(wrote, 8, "an empty eventfd takes a count");
-        sock.raised = true;
+        sock.raised = value != 0;
+    }
+
+    /// Raise an edge on `id`'s descriptor.
+    fn signal(&mut self, c: &mut Ctx, id: usize) {
+        self.level(id);
         c.wake(Wait::Epoll, usize::MAX);
     }
 
@@ -290,9 +306,8 @@ impl Net {
 
     /// What the kernel does when the last descriptor of `id` goes: the peer reads an end of file, or a reset if something here was never read.
     fn close(&mut self, c: &mut Ctx, id: usize, reset: bool) {
-        if let Some(fd) = self.socks[id].fd.take() {
-            let i = self.fds.binary_search_by_key(&fd, |e| e.0).expect("an open socket is listed");
-            self.fds.remove(i);
+        if self.socks[id].fd.take().is_some() {
+            self.fds.retain(|e| e.1 != id);
         }
         let (unix, reset) = (self.is_unix(id), reset || self.socks[id].abort);
         match std::mem::replace(&mut self.socks[id].role, Role::Closed) {
@@ -382,9 +397,6 @@ impl Net {
         if !matches!(self.socks[id].role, Role::Idle) {
             unsimulated(format_args!("connect on a socket already in use"));
         }
-        if !self.socks[id].fd.is_some_and(nonblocking) {
-            unsimulated(format_args!("a blocking connect"));
-        }
         if self.socks[id].local == Addr::Inet(UNBOUND) {
             let port = self.ephemeral();
             self.socks[id].local = Addr::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
@@ -420,7 +432,7 @@ impl Net {
             return i64::from(-libc::ECONNREFUSED);
         };
         if self.backlog_full(listener) {
-            return would_block(!self.socks[id].fd.is_some_and(nonblocking));
+            return AGAIN;
         }
         let server = self.queue(listener, id);
         self.socks[id].role = Role::Stream(Stream::new(Some(server), self.socks[listener].local.clone()));
@@ -430,22 +442,21 @@ impl Net {
     }
 
     fn accept(&mut self, c: &mut Ctx, id: usize, flags: c_int) -> Result<(i64, Addr), i64> {
-        let blocking = !self.socks[id].fd.is_some_and(nonblocking);
         let Role::Listener { queue, .. } = &mut self.socks[id].role else { return Err(i64::from(-libc::EINVAL)) };
-        let Some(&next) = queue.front() else { return Err(would_block(blocking)) };
+        let Some(&next) = queue.front() else { return Err(AGAIN) };
         let fd = self.open(next, flags);
         if fd < 0 {
             return Err(fd);
         }
         let Role::Listener { queue, .. } = &mut self.socks[id].role else { unreachable!("just matched") };
         queue.pop_front();
+        self.level(id);
         self.signal(c, next);
         let remote = self.stream(next).expect("a queued connection").remote.clone();
         Ok((fd, remote))
     }
 
     fn send(&mut self, c: &mut Ctx, id: usize, parts: &[&[u8]]) -> i64 {
-        let blocking = !self.socks[id].fd.is_some_and(nonblocking);
         // A closed Unix peer is known at once; a TCP one only by the reset it answers with.
         if self.is_unix(id) && self.stream(id).and_then(|s| s.peer).is_some_and(|p| matches!(self.socks[p].role, Role::Closed)) {
             return i64::from(-libc::EPIPE);
@@ -455,7 +466,7 @@ impl Net {
             return i64::from(-e);
         }
         if s.connecting {
-            return would_block(blocking);
+            return AGAIN;
         }
         if s.reset || s.write_shut {
             return i64::from(-libc::EPIPE);
@@ -465,7 +476,10 @@ impl Net {
         let held = self.stream(peer).map_or(0, |p| p.rx.len());
         let room = len.min(BUFFER - held);
         if room == 0 {
-            return if len == 0 { 0 } else { would_block(blocking) };
+            if len != 0 {
+                self.level(id);
+            }
+            return if len == 0 { 0 } else { AGAIN };
         }
         let n = part(c, room);
         // A closed peer keeps nothing, and answers with a reset.
@@ -486,7 +500,6 @@ impl Net {
     }
 
     fn recv(&mut self, c: &mut Ctx, id: usize, out: &mut [&mut [u8]]) -> i64 {
-        let blocking = !self.socks[id].fd.is_some_and(nonblocking);
         let Some(s) = self.stream(id) else { return i64::from(-libc::ENOTCONN) };
         let room: usize = out.iter().map(|p| p.len()).sum();
         if room == 0 {
@@ -500,7 +513,7 @@ impl Net {
             return match s.error.take() {
                 Some(e) => i64::from(-e),
                 None if s.readable() => 0,
-                None => would_block(blocking),
+                None => AGAIN,
             };
         }
         let n = part(c, room.min(s.arrived));
@@ -511,6 +524,8 @@ impl Net {
         // A short read tells a poller there is no more; while there is, say so again.
         if more {
             self.signal(c, id);
+        } else {
+            self.level(id);
         }
         if let Some(peer) = peer.filter(|_| was_full) {
             self.signal(c, peer);
@@ -518,10 +533,13 @@ impl Net {
         n as i64
     }
 
-    /// `shutdown(SHUT_WR)`: the peer reads an end of file behind what is on the way.
-    fn shutdown(&mut self, c: &mut Ctx, id: usize) -> i64 {
+    /// `shutdown`: writing no more, the peer reads an end of file behind what is on the way; reading no more, this end reads one.
+    fn shutdown(&mut self, c: &mut Ctx, id: usize, how: c_int) -> i64 {
         let Some(s) = self.stream(id).filter(|s| !s.connecting && !s.reset) else { return i64::from(-libc::ENOTCONN) };
-        let first = !std::mem::replace(&mut s.write_shut, true);
+        if how != libc::SHUT_WR {
+            s.eof = true;
+        }
+        let first = how != libc::SHUT_RD && !std::mem::replace(&mut s.write_shut, true);
         if let Some(peer) = s.peer.filter(|_| first) {
             self.post(c, id, Packet::Fin { to: peer });
         }
@@ -544,6 +562,71 @@ fn on_socket(fd: c_int, f: impl FnOnce(&mut Net, &mut Ctx, usize) -> i64) -> Opt
     .flatten()
 }
 
+/// Which of a socket's two waits a call makes.
+#[derive(Clone, Copy)]
+enum Waits {
+    Read,
+    Write,
+}
+
+/// As [`on_socket`], for a call that sleeps until it can be made if `fd` blocks and `dontwait` is not asked, for no longer than the socket's timeout.
+fn waiting(fd: c_int, waits: Waits, dontwait: bool, mut f: impl FnMut(&mut Net, &mut Ctx, usize) -> i64) -> Option<i64> {
+    enter(|c| {
+        let mut deadline = None;
+        let started = c.now();
+        loop {
+            let mut net = net();
+            let id = net.id(fd)?;
+            let arrives = net.deliver(c);
+            let r = f(&mut net, c, id);
+            let timeout = match waits {
+                Waits::Read => net.socks[id].rcv_timeout,
+                Waits::Write => net.socks[id].snd_timeout,
+            };
+            drop(net);
+            deadline = deadline.or((timeout != 0).then(|| started + timeout));
+            if r != AGAIN || dontwait || nonblocking(fd) || deadline.is_some_and(|d| d <= c.now()) {
+                c.preempt(Event::Net, r as u64);
+                return Some(r);
+            }
+            c.block(Wait::Epoll, [deadline, arrives].into_iter().flatten().min());
+        }
+    })
+    .flatten()
+}
+
+/// `new` is a second descriptor of `old`, which holds nothing for this run unless `old` is a socket of its.
+pub(crate) fn duplicate(old: c_int, new: c_int) -> bool {
+    enter(|_| {
+        let mut net = net();
+        let Some(id) = net.id(old) else {
+            // `dup2` closed whatever `new` was.
+            if net.id(new).is_some() {
+                unsimulated(format_args!("dup2 over a socket"));
+            }
+            return false;
+        };
+        let at = net.fds.partition_point(|e| e.0 < new);
+        match net.fds.get(at) {
+            Some(e) if e.0 == new => unsimulated(format_args!("dup2 onto a socket")),
+            _ => net.fds.insert(at, (new, id)),
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Bytes that have arrived and are not yet read, for `FIONREAD`.
+pub(crate) fn arrived(fd: c_int) -> Option<usize> {
+    enter(|c| {
+        let mut net = net();
+        let id = net.id(fd)?;
+        net.deliver(c);
+        Some(net.stream(id).map_or(0, |s| s.arrived))
+    })
+    .flatten()
+}
+
 pub(crate) fn is_socket(fd: c_int) -> bool {
     enter(|_| net().id(fd).is_some()).unwrap_or(false)
 }
@@ -558,6 +641,15 @@ pub(crate) fn close(fd: c_int) {
     enter(|c| {
         let mut net = net();
         if let Some(id) = net.id(fd) {
+            // The socket lives while another descriptor names it.
+            let i = net.fds.binary_search_by_key(&fd, |e| e.0).expect("just found");
+            if let Some(other) = net.fds.iter().find(|e| e.1 == id && e.0 != fd).map(|e| e.0) {
+                net.fds.remove(i);
+                if net.socks[id].fd == Some(fd) {
+                    net.socks[id].fd = Some(other);
+                }
+                return;
+            }
             net.deliver(c);
             net.close(c, id, false);
         }
@@ -571,9 +663,9 @@ pub(crate) fn release(proc: Proc) {
         net.deliver(c);
         for id in 0..net.socks.len() {
             if net.socks[id].proc == proc {
-                let fd = net.socks[id].fd;
+                let fds: Vec<c_int> = net.fds.iter().filter(|e| e.1 == id).map(|e| e.0).collect();
                 net.close(c, id, false);
-                if let Some(fd) = fd {
+                for fd in fds {
                     sys(libc::SYS_close, [i64::from(fd), 0, 0, 0, 0, 0]);
                 }
             }
@@ -582,16 +674,16 @@ pub(crate) fn release(proc: Proc) {
     .expect("inside a simulation");
 }
 
-/// The only flag taken is `MSG_NOSIGNAL`: a send here raises no signal.
+/// The flags taken are `MSG_NOSIGNAL`, a send here raising no signal, and `MSG_DONTWAIT`.
 fn check_flags(call: &str, flags: c_int) {
-    if flags & !libc::MSG_NOSIGNAL != 0 {
+    if flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) != 0 {
         unsimulated(format_args!("{call} with flags {flags:#x}"));
     }
 }
 
 /// `send` on a socket of the run's of `parts`, for `send` and `writev`.
 pub(crate) fn send_parts(fd: c_int, parts: &[&[u8]], flags: c_int) -> Option<i64> {
-    on_socket(fd, |net, c, id| {
+    waiting(fd, Waits::Write, flags & libc::MSG_DONTWAIT != 0, |net, c, id| {
         check_flags("send", flags);
         let n = net.send(c, id, parts);
         let sum = parts.iter().fold(0, |h: u64, p| h.rotate_left(1) ^ digest(p));
@@ -602,7 +694,7 @@ pub(crate) fn send_parts(fd: c_int, parts: &[&[u8]], flags: c_int) -> Option<i64
 
 /// `recv` on a socket of the run's into `out`, for `recv`, `read` and `readv`.
 pub(crate) fn recv_parts(fd: c_int, out: &mut [&mut [u8]], flags: c_int) -> Option<i64> {
-    on_socket(fd, |net, c, id| {
+    waiting(fd, Waits::Read, flags & libc::MSG_DONTWAIT != 0, |net, c, id| {
         check_flags("recv", flags);
         let n = net.recv(c, id, out);
         door_of(c, format_args!("socket recv {fd} = {n}"));
@@ -745,12 +837,22 @@ unsafe extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
+    let mut sent = false;
     // SAFETY: the caller's address, as libc's contract.
-    let r = on_socket(fd, |net, c, id| unsafe {
+    let r = waiting(fd, Waits::Write, false, |net, c, id| unsafe {
         if net.is_unix(id) {
-            unix_path("connect", addr, len).map_or_else(|e| e, |path| net.connect_unix(c, id, &path))
-        } else {
-            loopback("connect", addr, len).map_or_else(|e| e, |to| net.connect(c, id, to))
+            return unix_path("connect", addr, len).map_or_else(|e| e, |path| net.connect_unix(c, id, &path));
+        }
+        if !sent {
+            let r = loopback("connect", addr, len).map_or_else(|e| e, |to| net.connect(c, id, to));
+            sent = r == i64::from(-libc::EINPROGRESS);
+            // A blocking caller waits for the answer.
+            return if sent && !nonblocking(fd) { AGAIN } else { r };
+        }
+        match net.stream(id) {
+            Some(s) if s.connecting => AGAIN,
+            Some(s) => s.error.take().map_or(0, |e| i64::from(-e)),
+            None => i64::from(-libc::ECONNABORTED),
         }
     });
     or_kernel("connect", r, libc::SYS_connect, [i64::from(fd), addr as i64, i64::from(len), 0, 0, 0]) as c_int
@@ -758,7 +860,7 @@ unsafe extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t, flags: c_int) -> c_int {
-    let r = on_socket(fd, |net, c, id| {
+    let r = waiting(fd, Waits::Read, false, |net, c, id| {
         net.accept(c, id, flags).map_or_else(
             |e| e,
             |(new, remote)| {
@@ -800,6 +902,15 @@ unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mu
         // SAFETY: the caller's room for the option, as libc's contract.
         let room = unsafe { *len } as usize;
         match (level, name) {
+            (libc::SOL_SOCKET, libc::SO_RCVTIMEO | libc::SO_SNDTIMEO) if room >= size_of::<libc::timeval>() => {
+                let ns = if name == libc::SO_RCVTIMEO { net.socks[id].rcv_timeout } else { net.socks[id].snd_timeout };
+                let t = libc::timeval { tv_sec: (ns / 1_000_000_000) as libc::time_t, tv_usec: (ns % 1_000_000_000 / 1_000) as libc::suseconds_t };
+                // SAFETY: room for a `timeval`, as checked.
+                unsafe {
+                    std::ptr::write_unaligned(value.cast::<libc::timeval>(), t);
+                    *len = size_of::<libc::timeval>() as socklen_t;
+                }
+            }
             (libc::SOL_SOCKET, libc::SO_ERROR) if room >= size_of::<c_int>() => {
                 let error = net.stream(id).and_then(|s| s.error.take()).unwrap_or(0);
                 // SAFETY: room for an int, as checked.
@@ -836,6 +947,16 @@ unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *co
     let r = on_socket(fd, |net, _, id| {
         match (level, name) {
             (libc::SOL_SOCKET, libc::SO_REUSEADDR | libc::SO_KEEPALIVE) => {}
+            (libc::SOL_SOCKET, libc::SO_RCVTIMEO | libc::SO_SNDTIMEO) if len as usize >= size_of::<libc::timeval>() => {
+                // SAFETY: the caller's `timeval`, as libc's contract.
+                let t = unsafe { std::ptr::read_unaligned(value.cast::<libc::timeval>()) };
+                let ns = t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1_000;
+                if name == libc::SO_RCVTIMEO {
+                    net.socks[id].rcv_timeout = ns;
+                } else {
+                    net.socks[id].snd_timeout = ns;
+                }
+            }
             (libc::SOL_SOCKET, libc::SO_LINGER) if len as usize >= size_of::<libc::linger>() => {
                 // SAFETY: the caller's `linger`, as libc's contract.
                 let linger = unsafe { std::ptr::read_unaligned(value.cast::<libc::linger>()) };
@@ -905,18 +1026,52 @@ unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int
     unsafe { recvfrom(fd, buf, len, flags, std::ptr::null_mut(), std::ptr::null_mut()) }
 }
 
-/// A send with ancillary data, as the handoff's socket makes it: a `write` with an envelope.
+/// A send with ancillary data, as the handoff's socket makes it: a `write` with an envelope. On a socket of the run's, the parts alone.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sendmsg(fd: c_int, msg: *const libc::msghdr, flags: c_int) -> ssize_t {
-    refuse_socket(fd, "sendmsg");
+    if is_socket(fd) {
+        // SAFETY: the caller's header and its vectors, each a live buffer, as libc's contract.
+        let parts: Vec<&[u8]> = unsafe {
+            if (*msg).msg_controllen != 0 {
+                unsimulated(format_args!("ancillary data on a socket"));
+            }
+            iovecs((*msg).msg_iov, (*msg).msg_iovlen as usize)
+                .iter()
+                .map(|v| if v.iov_len == 0 { &[][..] } else { std::slice::from_raw_parts(v.iov_base.cast::<u8>(), v.iov_len) })
+                .collect()
+        };
+        if let Some(r) = send_parts(fd, &parts, flags) {
+            return errno_result(r) as ssize_t;
+        }
+    }
     let r = sys(libc::SYS_sendmsg, [i64::from(fd), msg as i64, i64::from(flags), 0, 0, 0]);
     pair_sent(0);
     errno_result(r) as ssize_t
 }
 
+/// # Safety
+/// `at` is null or holds `n` vectors.
+unsafe fn iovecs<'a>(at: *const libc::iovec, n: usize) -> &'a [libc::iovec] {
+    // SAFETY: the caller's.
+    if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(at, n) } }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut libc::msghdr, flags: c_int) -> ssize_t {
-    refuse_socket(fd, "recvmsg");
+    if is_socket(fd) {
+        // SAFETY: the caller's header and its vectors, each a buffer of its own, as libc's contract.
+        let mut parts: Vec<&mut [u8]> = unsafe {
+            (*msg).msg_controllen = 0;
+            (*msg).msg_flags = 0;
+            iovecs((*msg).msg_iov, (*msg).msg_iovlen as usize)
+                .iter()
+                .map(|v| if v.iov_len == 0 { &mut [][..] } else { std::slice::from_raw_parts_mut(v.iov_base.cast::<u8>(), v.iov_len) })
+                .collect()
+        };
+        if let Some(r) = recv_parts(fd, &mut parts, flags & !libc::MSG_CMSG_CLOEXEC) {
+            return errno_result(r) as ssize_t;
+        }
+    }
     errno_result(sys(libc::SYS_recvmsg, [i64::from(fd), msg as i64, i64::from(flags), 0, 0, 0])) as ssize_t
 }
 
@@ -924,10 +1079,7 @@ unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut libc::msghdr, flags: c_int) ->
 #[unsafe(no_mangle)]
 unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     let ours = on_socket(fd, |net, c, id| {
-        if how != libc::SHUT_WR {
-            unsimulated(format_args!("shutdown {how} of a socket"));
-        }
-        net.shutdown(c, id)
+        net.shutdown(c, id, how)
     });
     if let Some(r) = ours {
         return errno_result(r) as c_int;

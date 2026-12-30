@@ -24,9 +24,27 @@ pub(crate) fn died(proc: Proc) {
     parents().retain(|_, parent| *parent != proc);
 }
 
+/// What the world said the machine's files hold, and where its links point.
+static FILES: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
+static LINKS: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
+
+/// The simulated machine has a file of `/proc` or `/sys` at `path`, holding `content`.
+pub fn machine_file(path: &str, content: String) {
+    FILES.lock().expect("whole").insert(path.into(), content);
+}
+
+/// The simulated machine has a link at `path`, pointing at `to`.
+pub fn machine_link(path: &str, to: String) {
+    LINKS.lock().expect("whole").insert(path.into(), to);
+}
+
+pub(crate) fn link(path: &[u8]) -> Option<String> {
+    LINKS.lock().expect("whole").get(path).cloned()
+}
+
 /// Whether [`read`] answers for `path`: the two files of the machine's that a simulated machine has.
 pub(crate) fn answers(path: &[u8]) -> bool {
-    matches!(path, b"/proc/self/status" | b"/proc/locks")
+    matches!(path, b"/proc/self/status" | b"/proc/locks") || FILES.lock().expect("whole").contains_key(path)
 }
 
 /// The content of the file at `path` as `me` reads it, if it is one of those answered here.
@@ -46,6 +64,6 @@ pub(crate) fn read(path: &[u8], me: Proc) -> Option<String> {
             }
             Some(out)
         }
-        _ => None,
+        _ => FILES.lock().expect("whole").get(path).cloned(),
     }
 }

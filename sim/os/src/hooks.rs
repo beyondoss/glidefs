@@ -380,7 +380,11 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
         return c_long::from(unsafe { crate::paths::utimensat(a as c_int, b as *const c_char, c as *const timespec, d as c_int) });
     }
     // The file calls std and rustix make this way, all [`hooks_fs::by_number`]'s.
-    let files = [libc::SYS_fcntl, libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
+    let files = [
+        libc::SYS_fcntl, libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice,
+        libc::SYS_openat2, libc::SYS_name_to_handle_at, libc::SYS_open_by_handle_at, libc::SYS_preadv2, libc::SYS_pwritev2, libc::SYS_syncfs, libc::SYS_eventfd2, libc::SYS_capget, libc::SYS_fchmod, libc::SYS_fchmodat,
+        libc::SYS_fchown, libc::SYS_memfd_create, libc::SYS_openat, libc::SYS_getdents64,
+    ];
     if let Some(r) = pids::by_number(n, [a, b, c, d]) {
         return r;
     }
@@ -457,6 +461,34 @@ unsafe extern "C" fn epoll_wait(ep: c_int, events: *mut epoll_event, max: c_int,
     });
     door(|say| say(format_args!("epoll_wait {ep} {timeout_ms} = {r:?}")));
     errno_result(r.unwrap_or_else(|| poll(timeout_ms))) as c_int
+}
+
+/// As `epoll_wait`, for the `ppoll` that waits for one of a few descriptors.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ppoll(fds: *mut libc::pollfd, n: libc::nfds_t, timeout: *const timespec, sigs: *const libc::sigset_t) -> c_int {
+    let poll = |t: *const timespec| {
+        // SAFETY: the caller's arguments, with a given timeout. The last argument is the size of the kernel's signal set.
+        unsafe { raw::syscall(libc::SYS_ppoll, [fds as i64, n as i64, t as i64, sigs as i64, 8, 0]) }
+    };
+    // The kernel writes the time left into its timeout.
+    let zero = || {
+        let t = timespec { tv_sec: 0, tv_nsec: 0 };
+        poll(&raw const t)
+    };
+    let r = enter(|c| {
+        // SAFETY: null or the caller's timespec.
+        let deadline = unsafe { timeout.as_ref() }.map(|t| c.now().saturating_add(ns(t)));
+        loop {
+            let arrives = hooks_net::deliver(c);
+            let r = zero();
+            if r != 0 || deadline.is_some_and(|d| d <= c.now()) {
+                c.preempt(Event::Net, r as u64);
+                return r;
+            }
+            c.block(Wait::Epoll, [deadline, arrives].into_iter().flatten().min());
+        }
+    });
+    errno_result(r.unwrap_or_else(|| poll(timeout))) as c_int
 }
 
 /// Any write may be what a poller waits for (tokio wakes its driver through an eventfd), so every poller looks again.
@@ -574,7 +606,7 @@ pub fn assert_linked() {
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the simulation would not be one");
     }
-    std::hint::black_box([sched_getaffinity as *const (), sched_getcpu as *const (), get_nprocs as *const (), random_device_getval as *const ()]);
+    std::hint::black_box([ppoll as *const (), sched_getaffinity as *const (), sched_getcpu as *const (), get_nprocs as *const (), random_device_getval as *const ()]);
     link_refused();
     pids::assert_linked();
     node::assert_linked();

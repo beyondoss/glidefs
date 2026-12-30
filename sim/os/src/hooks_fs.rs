@@ -16,6 +16,7 @@ use crate::sched::{Proc, Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Mutex;
 
 fn sys(n: i64, a: [i64; 6]) -> i64 {
     // SAFETY: every caller passes on the arguments of the libc call it stands for, or its own live buffers.
@@ -500,9 +501,7 @@ unsafe extern "C" fn fclose(stream: *mut libc::FILE) -> c_int {
 }
 
 fn duplicated(old: c_int, new: i64) -> i64 {
-    hooks_net::refuse_socket(old, "dup");
-    hooks_net::refuse_socket(new as c_int, "dup");
-    if new >= 0 {
+    if new >= 0 && !hooks_net::duplicate(old, new as c_int) {
         enter(|c| {
             opened().insert(new as c_int, c.proc());
             state().duplicate(old, new as c_int, c.proc())
@@ -603,6 +602,14 @@ unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ioctl(fd: c_int, request: libc::c_ulong, arg: i64) -> c_int {
+    // A socket of the run's holds its bytes here, not in its eventfd.
+    if request == libc::FIONREAD
+        && let Some(n) = hooks_net::arrived(fd)
+    {
+        // SAFETY: the caller's int, as the request's contract.
+        unsafe { *(arg as *mut c_int) = n as c_int };
+        return 0;
+    }
     // A file's generation number is the machine's: a simulated filesystem has none, as tmpfs.
     if request == FS_IOC_GETVERSION && simulated() {
         set_errno(libc::ENOTTY);
@@ -1079,6 +1086,158 @@ unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) ->
     mkdir_at(dirfd, path, mode)
 }
 
+/// A data call a simulated disk would not see: a preemption point, and the kernel's answer.
+fn through(n: i64, a: [i64; 6]) -> c_int {
+    if n != libc::SYS_syncfs && enter(|_| tracked(a[0] as c_int)).flatten().is_some() {
+        refuse("preadv2 or pwritev2");
+    }
+    enter(|c| c.preempt(Event::Data, n as u64));
+    errno_result(sys(n, a)) as c_int
+}
+
+/// `getdents64` outside a simulated disk, its inode numbers the run's.
+fn getdents(a: [i64; 6]) -> c_int {
+    if enter(|_| tracked(a[0] as c_int)).flatten().is_some() {
+        refuse("getdents64");
+    }
+    let n = sys(libc::SYS_getdents64, a);
+    enter(|c| {
+        if n > 0 {
+            let dev = real_fstat(a[0] as c_int).st_dev;
+            let mut at = 0;
+            while at < n as usize {
+                // SAFETY: the records the call filled: each starts with its inode number and, 16 bytes in, its length.
+                unsafe {
+                    let record = (a[1] as *mut u8).add(at);
+                    let ino = record.cast::<u64>().read_unaligned();
+                    record.cast::<u64>().write_unaligned(number(dev, ino));
+                    at += usize::from(record.add(16).cast::<u16>().read_unaligned());
+                }
+            }
+        }
+        c.preempt(Event::Name, n as u64);
+    });
+    errno_result(n) as c_int
+}
+
+/// `openat2` outside a simulated disk. A file it makes is a new one, as for `openat`.
+fn openat2(dirfd: c_int, path: *const c_char, how: *const libc::open_how, size: usize) -> c_int {
+    // SAFETY: the caller's C string and `open_how`, as the call's contract.
+    let (name, flags) = unsafe { (CStr::from_ptr(path), (*how).flags as c_int) };
+    let creates = enter(|c| {
+        // SAFETY: as above.
+        if unsafe { of_the_machine(path) } || parent(dirfd, name).is_some() {
+            refuse("openat2 of the machine's or a simulated disk's");
+        }
+        c.preempt(Event::Open, flags as u64);
+        flags & libc::O_TMPFILE == libc::O_TMPFILE || flags & libc::O_CREAT != 0 && real_stat(dirfd, name, 0).is_none()
+    });
+    let fd = sys(libc::SYS_openat2, [i64::from(dirfd), path as i64, how as i64, size as i64, 0, 0]);
+    if fd >= 0 && creates == Some(true) {
+        enter(|_| made(fd as c_int, c"", libc::AT_EMPTY_PATH));
+    }
+    errno_result(fd) as c_int
+}
+
+/// The kernel's handles seen, each with its type. A handle's place here is what the program is told: an inode number and its generation are the
+/// machine's, and differ between two plays. Locked only around code that makes no hooked call.
+static HANDLES: Mutex<Vec<(i32, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// `struct file_handle` with room for the largest.
+#[repr(C)]
+struct Handle {
+    bytes: u32,
+    kind: i32,
+    handle: [u8; 128],
+}
+
+/// The handle told for the `n`th one seen, `len` bytes long.
+fn told(n: usize, len: usize) -> [u8; 128] {
+    let mut out = [0x5a; 128];
+    let number = (n as u64 + 1).to_le_bytes();
+    let take = len.min(8);
+    out[..take].copy_from_slice(&number[..take]);
+    out
+}
+
+fn name_to_handle(a: [i64; 6]) -> c_int {
+    let r = sys(libc::SYS_name_to_handle_at, a);
+    if r == 0 {
+        enter(|c| {
+            // SAFETY: the caller's handle, which the call filled: a header and `bytes` of handle.
+            unsafe {
+                let h = a[2] as *mut Handle;
+                let (len, kind) = ((*h).bytes as usize, (*h).kind);
+                assert!(len <= 128, "the kernel's handles are at most 128 bytes");
+                let at = (&raw mut (*h).handle).cast::<u8>();
+                let real = std::slice::from_raw_parts(at, len).to_vec();
+                let mut seen = HANDLES.lock().expect("no panic");
+                let n = seen.iter().position(|(k, b)| (*k, b) == (kind, &real)).unwrap_or_else(|| {
+                    seen.push((kind, real));
+                    seen.len() - 1
+                });
+                std::ptr::copy_nonoverlapping(told(n, len).as_ptr(), at, len);
+            }
+            c.preempt(Event::Open, 0);
+        });
+    }
+    errno_result(r) as c_int
+}
+
+fn open_by_handle(a: [i64; 6]) -> c_int {
+    if !simulated() {
+        return errno_result(sys(libc::SYS_open_by_handle_at, a)) as c_int;
+    }
+    // SAFETY: the caller's handle: a header and `bytes` of handle.
+    let (len, kind, asked) = unsafe {
+        let h = a[1] as *const Handle;
+        let len = ((*h).bytes as usize).min(128);
+        (len, (*h).kind, std::slice::from_raw_parts((&raw const (*h).handle).cast::<u8>(), len).to_vec())
+    };
+    let n = u64::from_le_bytes(asked.iter().copied().chain(std::iter::repeat(0)).take(8).collect::<Vec<_>>().try_into().expect("eight"));
+    let n = (n as usize).wrapping_sub(1);
+    let real = HANDLES.lock().expect("no panic").get(n).filter(|(k, b)| *k == kind && b.len() == len && told(n, len)[..len] == asked[..]).cloned();
+    enter(|c| c.preempt(Event::Open, n as u64));
+    let Some((_, real)) = real else {
+        set_errno(libc::ESTALE);
+        return -1;
+    };
+    let mut h = Handle { bytes: len as u32, kind, handle: [0; 128] };
+    h.handle[..len].copy_from_slice(&real);
+    errno_result(sys(libc::SYS_open_by_handle_at, [a[0], &raw const h as i64, a[2], 0, 0, 0])) as c_int
+}
+
+/// The space of a filesystem is the machine's, and changes under a run: a simulated thread is told a constant.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fstatfs64(fd: c_int, out: *mut libc::statfs64) -> c_int {
+    let r = sys(libc::SYS_fstatfs, [i64::from(fd), out as i64, 0, 0, 0, 0]);
+    if r == 0 && simulated() {
+        // SAFETY: the pointer the successful call filled.
+        let out = unsafe { &mut *out };
+        (out.f_bsize, out.f_frsize, out.f_blocks, out.f_bfree, out.f_bavail) = (4096, 4096, BLOCKS, BLOCKS, BLOCKS);
+        (out.f_files, out.f_ffree) = (BLOCKS, BLOCKS);
+    }
+    errno_result(r) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fstatvfs64(fd: c_int, out: *mut libc::statvfs) -> c_int {
+    static REAL: std::sync::OnceLock<unsafe extern "C" fn(c_int, *mut libc::statvfs) -> c_int> = std::sync::OnceLock::new();
+    let real = REAL.get_or_init(|| {
+        // SAFETY: libc exports the name with this signature.
+        unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, *mut libc::statvfs) -> c_int>(next(c"fstatvfs64")) }
+    });
+    // SAFETY: the caller's arguments, unchanged.
+    let r = unsafe { real(fd, out) };
+    if r == 0 && simulated() {
+        // SAFETY: the pointer the successful call filled.
+        let out = unsafe { &mut *out };
+        (out.f_bsize, out.f_frsize, out.f_blocks, out.f_bfree, out.f_bavail) = (4096, 4096, BLOCKS, BLOCKS, BLOCKS);
+        (out.f_files, out.f_ffree, out.f_favail) = (BLOCKS, BLOCKS, BLOCKS);
+    }
+    r
+}
+
 /// What `std` and `rustix` reach through `syscall(2)`; `None` leaves the call to [`crate::hooks`].
 pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
     let written = match n {
@@ -1089,6 +1248,16 @@ pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
         libc::SYS_renameat2 => return Some(rename_at(a[0] as c_int, a[1] as *const c_char, a[2] as c_int, a[3] as *const c_char, a[4] as c_uint)),
         libc::SYS_copy_file_range | libc::SYS_splice => a[2],
         libc::SYS_sendfile => a[0],
+        libc::SYS_openat2 => return Some(openat2(a[0] as c_int, a[1] as *const c_char, a[2] as *const libc::open_how, a[3] as usize)),
+        libc::SYS_name_to_handle_at => return Some(name_to_handle(a)),
+        libc::SYS_open_by_handle_at => return Some(open_by_handle(a)),
+        libc::SYS_preadv2 | libc::SYS_pwritev2 | libc::SYS_syncfs => return Some(through(n, a)),
+        // A counter in the kernel: what wakes its pollers is the `write` to it.
+        libc::SYS_eventfd2 => return Some(errno_result(sys(n, a)) as c_int),
+        // What changes no byte and no name, and answers the same on every play.
+        libc::SYS_capget | libc::SYS_fchmod | libc::SYS_fchmodat | libc::SYS_fchown | libc::SYS_memfd_create => return Some(errno_result(sys(n, a)) as c_int),
+        libc::SYS_openat => return Some(open_at(a[0] as c_int, a[1] as *const c_char, a[2] as c_int, a[3] as mode_t)),
+        libc::SYS_getdents64 => return Some(getdents(a)),
         _ => return None,
     };
     if enter(|_| tracked(written as c_int)).flatten().is_some() {
@@ -1121,7 +1290,7 @@ pub(crate) fn assert_linked() {
         (stat64 as *const () as usize, libc::stat64 as *const () as usize, "stat64"),
         (readdir64 as *const () as usize, libc::readdir64 as *const () as usize, "readdir64"),
     ];
-    std::hint::black_box([stat as *const (), pread as *const (), lstat as *const (), fstatat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const (), fclose as *const ()]);
+    std::hint::black_box([fstatfs64 as *const (), fstatvfs64 as *const (), stat as *const (), pread as *const (), lstat as *const (), fstatat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const (), fclose as *const ()]);
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the disk would not see it");
     }
