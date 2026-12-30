@@ -49,6 +49,8 @@ struct Sock {
     sent: u64,
     /// `SO_LINGER` of no time: its close resets the connection.
     abort: bool,
+    /// `SOCK_SEQPACKET`: one send is one message, which one receive takes.
+    packet: bool,
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in virtual ns; 0 is none.
     rcv_timeout: u64,
     snd_timeout: u64,
@@ -71,6 +73,8 @@ struct Stream {
     /// Sent to this end and not yet read; the first `arrived` are here, the rest on the way.
     rx: VecDeque<u8>,
     arrived: usize,
+    /// The length of each message in `rx`, of a `SOCK_SEQPACKET` socket.
+    messages: VecDeque<usize>,
     /// The peer's end of file is here.
     eof: bool,
     /// Not yet reported.
@@ -81,7 +85,7 @@ struct Stream {
 
 impl Stream {
     fn new(peer: Option<usize>, remote: Addr) -> Self {
-        Self { peer, remote, connecting: peer.is_none(), rx: VecDeque::new(), arrived: 0, eof: false, error: None, reset: false, write_shut: false }
+        Self { peer, remote, connecting: peer.is_none(), rx: VecDeque::new(), arrived: 0, messages: VecDeque::new(), eof: false, error: None, reset: false, write_shut: false }
     }
 
     fn readable(&self) -> bool {
@@ -151,7 +155,7 @@ impl Net {
     }
 
     fn add(&mut self, proc: Proc, local: Addr, role: Role) -> usize {
-        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, abort: false, rcv_timeout: 0, snd_timeout: 0, role });
+        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, abort: false, packet: false, rcv_timeout: 0, snd_timeout: 0, role });
         self.socks.len() - 1
     }
 
@@ -299,6 +303,7 @@ impl Net {
     fn queue(&mut self, listener: usize, from: usize) -> usize {
         let (proc, local, remote) = (self.socks[listener].proc, self.socks[listener].local.clone(), self.socks[from].local.clone());
         let server = self.add(proc, local, Role::Stream(Stream::new(Some(from), remote)));
+        self.socks[server].packet = self.socks[listener].packet;
         let Role::Listener { queue, .. } = &mut self.socks[listener].role else { unreachable!("the caller found a listener") };
         queue.push_back(server);
         server
@@ -431,6 +436,9 @@ impl Net {
         let Some(listener) = self.socks.iter().position(found).filter(|_| st.st_mode & libc::S_IFMT == libc::S_IFSOCK) else {
             return i64::from(-libc::ECONNREFUSED);
         };
+        if self.socks[listener].packet != self.socks[id].packet {
+            return i64::from(-libc::EPROTOTYPE);
+        }
         if self.backlog_full(listener) {
             return AGAIN;
         }
@@ -474,16 +482,24 @@ impl Net {
         let peer = s.peer.expect("a connected stream has a peer");
         let len: usize = parts.iter().map(|p| p.len()).sum();
         let held = self.stream(peer).map_or(0, |p| p.rx.len());
-        let room = len.min(BUFFER - held);
+        let packet = self.socks[id].packet;
+        if packet && (len == 0 || len > BUFFER) {
+            unsimulated(format_args!("a message of {len} bytes"));
+        }
+        // A message goes whole or not at all.
+        let room = if packet && len > BUFFER - held { 0 } else { len.min(BUFFER - held) };
         if room == 0 {
             if len != 0 {
                 self.level(id);
             }
             return if len == 0 { 0 } else { AGAIN };
         }
-        let n = part(c, room);
+        let n = if packet { len } else { part(c, room) };
         // A closed peer keeps nothing, and answers with a reset.
         if let Some(p) = self.stream(peer) {
+            if packet {
+                p.messages.push_back(n);
+            }
             let mut left = n;
             for bytes in parts {
                 let take = left.min(bytes.len());
@@ -497,6 +513,17 @@ impl Net {
             self.signal(c, id);
         }
         n as i64
+    }
+
+    /// What has arrived, left where it is; `None` when nothing has, which a receive answers.
+    fn peek(&mut self, id: usize, out: &mut [&mut [u8]]) -> Option<i64> {
+        let s = self.stream(id).filter(|s| s.arrived > 0)?;
+        let mut n = 0;
+        for (to, from) in out.iter_mut().flat_map(|p| p.iter_mut()).zip(s.rx.iter().take(s.arrived)) {
+            *to = *from;
+            n += 1;
+        }
+        Some(n)
     }
 
     fn recv(&mut self, c: &mut Ctx, id: usize, out: &mut [&mut [u8]]) -> i64 {
@@ -516,7 +543,11 @@ impl Net {
                 None => AGAIN,
             };
         }
-        let n = part(c, room.min(s.arrived));
+        let n = match s.messages.pop_front() {
+            Some(n) if n > room => unsimulated(format_args!("a message cut short")),
+            Some(n) => n,
+            None => part(c, room.min(s.arrived)),
+        };
         let was_full = s.rx.len() >= BUFFER;
         out.iter_mut().flat_map(|p| p.iter_mut()).zip(s.rx.drain(..n)).for_each(|(to, from)| *to = from);
         s.arrived -= n;
@@ -674,7 +705,7 @@ pub(crate) fn release(proc: Proc) {
     .expect("inside a simulation");
 }
 
-/// The flags taken are `MSG_NOSIGNAL`, a send here raising no signal, and `MSG_DONTWAIT`.
+/// The flags taken are `MSG_NOSIGNAL`, a send here raising no signal, `MSG_DONTWAIT`, and for a receive `MSG_PEEK`.
 fn check_flags(call: &str, flags: c_int) {
     if flags & !(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) != 0 {
         unsimulated(format_args!("{call} with flags {flags:#x}"));
@@ -695,8 +726,8 @@ pub(crate) fn send_parts(fd: c_int, parts: &[&[u8]], flags: c_int) -> Option<i64
 /// `recv` on a socket of the run's into `out`, for `recv`, `read` and `readv`.
 pub(crate) fn recv_parts(fd: c_int, out: &mut [&mut [u8]], flags: c_int) -> Option<i64> {
     waiting(fd, Waits::Read, flags & libc::MSG_DONTWAIT != 0, |net, c, id| {
-        check_flags("recv", flags);
-        let n = net.recv(c, id, out);
+        check_flags("recv", flags & !libc::MSG_PEEK);
+        let n = if flags & libc::MSG_PEEK != 0 { net.peek(id, out).unwrap_or_else(|| net.recv(c, id, out)) } else { net.recv(c, id, out) };
         door_of(c, format_args!("socket recv {fd} = {n}"));
         n
     })
@@ -803,11 +834,12 @@ unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_in
             (libc::AF_UNIX, 0) => Some(Addr::Unix(Vec::new())),
             _ => None,
         };
-        let Some(local) = local.filter(|_| kind & !flags == libc::SOCK_STREAM) else {
+        let Some(local) = local.filter(|_| kind & !flags == libc::SOCK_STREAM || domain == libc::AF_UNIX && kind & !flags == libc::SOCK_SEQPACKET) else {
             unsimulated(format_args!("socket of domain {domain} type {kind:#x} protocol {protocol}"))
         };
         let mut net = net();
         let id = net.add(c.proc(), local, Role::Idle);
+        net.socks[id].packet = kind & !flags == libc::SOCK_SEQPACKET;
         let fd = net.open(id, kind);
         drop(net);
         c.preempt(Event::Net, fd as u64);

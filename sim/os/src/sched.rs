@@ -57,6 +57,13 @@ pub struct Config {
     pub limit: Duration,
 }
 
+static AWAY_ONE_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// From now on one in `one_in` calls takes its thread off the processor for up to a millisecond of virtual time; 0: none does.
+pub fn set_descheduled(one_in: usize) {
+    AWAY_ONE_IN.store(one_in, Ordering::Relaxed);
+}
+
 /// Who runs next.
 #[derive(Clone, Copy, Debug)]
 pub enum Schedule {
@@ -401,6 +408,16 @@ impl Ctx {
         }
     }
 
+    /// Now and then, where the world asked for it, the machine runs something else for a while in the middle of whatever the thread was doing.
+    fn deschedule(&mut self) {
+        let one_in = AWAY_ONE_IN.load(Ordering::Relaxed);
+        if one_in != 0 && sim().rng.below(one_in) == 0 {
+            let s = sim();
+            let until = s.now + 1 + s.rng.next() % 1_000_000;
+            self.block(Wait::Sleep, Some(until));
+        }
+    }
+
     /// A call that took real time and at which the kernel could have run someone else.
     pub fn preempt(&mut self, event: Event, detail: u64) {
         let s = sim();
@@ -408,6 +425,8 @@ impl Ctx {
         s.note(event as u64, detail);
         s.trace(self.me, format_args!("{event:?} {detail}"));
         s.check_limit();
+        self.deschedule();
+        let s = sim();
         match &mut s.policy {
             Policy::Random { one_in } => {
                 if s.rng.below(*one_in) != 0 {

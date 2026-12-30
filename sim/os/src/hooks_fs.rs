@@ -74,6 +74,11 @@ fn on_fd(fd: c_int, f: impl FnOnce(&mut Ctx, At) -> i64) -> Option<i64> {
     enter(|c| Some(f(c, tracked(fd)?))).flatten()
 }
 
+/// A call on a file of no simulated disk: the kernel's own file system answers it, and it takes time as any other, in which others run.
+fn elsewhere(event: Event, detail: i64) {
+    enter(|c| c.preempt(event, detail as u64));
+}
+
 /// A descriptor that reads `said`, or the kernel's error.
 pub(crate) fn in_memory(said: &str) -> i64 {
     let fd = sys(libc::SYS_memfd_create, [c"proc".as_ptr() as i64, i64::from(libc::MFD_CLOEXEC), 0, 0, 0, 0]);
@@ -348,7 +353,7 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
             c.preempt(Event::Open, flags as u64);
             return in_memory(&said);
         }
-        if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 && parent(dirfd, name).is_some() {
+        if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 || parent(dirfd, name).is_none() {
             c.preempt(Event::Open, flags as u64);
         }
         // An `O_TMPFILE` file has no name to survive with, and naming it later is refused: nothing to record.
@@ -700,7 +705,10 @@ fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce()
 /// A read of a file of a disk, which the disk may fail. Not a preemption point: it changes nothing a kill could land between.
 fn read_call(fd: c_int, buf: *const c_void, call: impl Fn() -> i64) -> ssize_t {
     let r = on_fd(fd, |_, at| if state().read_fails(at.disk) { i64::from(-libc::EIO) } else { call() });
-    let r = r.unwrap_or_else(call);
+    let r = r.unwrap_or_else(|| {
+        elsewhere(Event::Data, i64::from(fd));
+        call()
+    });
     door(|say| {
         // SAFETY: the `r` bytes the call read.
         let got = (!buf.is_null() && r > 0).then(|| crate::hooks::digest(unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), r as usize) }));
@@ -753,7 +761,10 @@ unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, len: size_t, off: o
     let call = || sys(libc::SYS_pwrite64, [i64::from(fd), buf as i64, len as i64, off, 0, 0]);
     // SAFETY: the caller's buffer, as libc's contract.
     let part = unsafe { bytes(buf, len) };
-    errno_result(write_parts(fd, &[part], Some(off as u64), call).unwrap_or_else(call)) as ssize_t
+    errno_result(write_parts(fd, &[part], Some(off as u64), call).unwrap_or_else(|| {
+        elsewhere(Event::Data, off);
+        call()
+    })) as ssize_t
 }
 
 /// The same call by its other name, which C++ uses.
@@ -775,7 +786,10 @@ unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
     let call = || sys(libc::SYS_writev, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]);
     // SAFETY: the caller's `n` vectors, each a live buffer, as libc's contract.
     let parts: Vec<&[u8]> = unsafe { std::slice::from_raw_parts(iov, n as usize).iter().map(|v| bytes(v.iov_base, v.iov_len)).collect() };
-    errno_result(hooks_net::send_parts(fd, &parts, 0).or_else(|| write_parts(fd, &parts, None, call)).unwrap_or_else(call)) as ssize_t
+    errno_result(hooks_net::send_parts(fd, &parts, 0).or_else(|| write_parts(fd, &parts, None, call)).unwrap_or_else(|| {
+        elsewhere(Event::Data, i64::from(n));
+        call()
+    })) as ssize_t
 }
 
 fn truncate_fd(fd: c_int, len: off_t) -> c_int {
@@ -788,7 +802,10 @@ fn truncate_fd(fd: c_int, len: off_t) -> c_int {
         }
         r
     });
-    errno_result(r.unwrap_or_else(call)) as c_int
+    errno_result(r.unwrap_or_else(|| {
+        elsewhere(Event::Data, len);
+        call()
+    })) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -826,7 +843,10 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
         }
         r
     });
-    errno_result(r.unwrap_or_else(call)) as c_int
+    errno_result(r.unwrap_or_else(|| {
+        elsewhere(Event::Data, len);
+        call()
+    })) as c_int
 }
 
 // --- syncs ---
@@ -843,7 +863,16 @@ fn sync(n: i64, fd: c_int) -> c_int {
         c.block(Wait::Sleep, Some(until));
         if state().sync_ends(o, covers, fails) { i64::from(-libc::EIO) } else { 0 }
     });
-    errno_result(r.unwrap_or_else(call)) as c_int
+    errno_result(r.unwrap_or_else(|| {
+        elsewhere(Event::Sync, n);
+        let r = call();
+        // As long as a sync of a simulated disk takes.
+        enter(|c| {
+            let until = c.now() + 50_000 + c.random() % 2_000_000;
+            c.block(Wait::Sleep, Some(until));
+        });
+        r
+    })) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -942,7 +971,10 @@ fn rename_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_c
         Some(r)
     })
     .flatten();
-    errno_result(r.unwrap_or_else(call)) as c_int
+    errno_result(r.unwrap_or_else(|| {
+        elsewhere(Event::Name, i64::from(flags));
+        call()
+    })) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -987,7 +1019,10 @@ fn link_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_cha
         Some(r)
     })
     .flatten();
-    errno_result(r.unwrap_or_else(call)) as c_int
+    errno_result(r.unwrap_or_else(|| {
+        elsewhere(Event::Name, i64::from(flags));
+        call()
+    })) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -1010,9 +1045,7 @@ fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's C string, as libc's contract.
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
-        if parent(dirfd, name).is_some() {
-            c.preempt(Event::Name, flags as u64);
-        }
+        c.preempt(Event::Name, flags as u64);
         let entry = parent(dirfd, name);
         let dir = (flags & libc::AT_REMOVEDIR != 0).then(|| real_stat(dirfd, name, libc::AT_SYMLINK_NOFOLLOW)).flatten();
         let r = call();
@@ -1054,6 +1087,7 @@ fn mkdir_at(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
         if parent(dirfd, name).is_none() {
+            c.preempt(Event::Name, u64::from(mode));
             let r = call();
             if r == 0 {
                 made(dirfd, name, 0);
@@ -1152,6 +1186,14 @@ fn openat2(dirfd: c_int, path: *const c_char, how: *const libc::open_how, size: 
 /// differ between plays. A reused inode is a new number. Locked only around code that makes no hooked call.
 static HANDLES: Mutex<Vec<(i32, Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
 
+/// A file whose inode the disk cannot read, by the run's number of it: opening it by handle says `ESTALE`, as ext4 does.
+static UNREADABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// From now on `file`, an inode number as `stat` tells it, cannot be opened by handle; `None`: every file can.
+pub fn unreadable(file: Option<u64>) {
+    UNREADABLE.store(file.unwrap_or(0) as u32, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// `struct file_handle` with room for the largest.
 #[repr(C)]
 struct Handle {
@@ -1200,7 +1242,8 @@ fn open_by_handle(a: [i64; 6]) -> c_int {
     };
     let real = HANDLES.lock().expect("no panic").iter().find(|(k, _, told)| *k == kind && *told == asked).map(|(_, real, _)| real.clone());
     enter(|c| c.preempt(Event::Open, u64::from(real.is_some())));
-    let Some(real) = real else {
+    let bad = UNREADABLE.load(std::sync::atomic::Ordering::SeqCst);
+    let Some(real) = real.filter(|_| bad == 0 || !asked.starts_with(&bad.to_le_bytes())) else {
         set_errno(libc::ESTALE);
         return -1;
     };

@@ -26,10 +26,11 @@ mod rng;
 mod sched;
 
 pub use disk::Disk;
+pub use hooks_fs::unreadable;
 pub use pids::exec;
 pub use proc::{adopt, machine_file, machine_link};
 pub use rng::Rng;
-pub use sched::{Config, EXIT_FULL, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
+pub use sched::{Config, EXIT_FULL, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run, set_descheduled};
 
 /// Run `f` as the simulation's first thread, in [`Proc::WORLD`]. Call once per OS process, from its main thread.
 ///

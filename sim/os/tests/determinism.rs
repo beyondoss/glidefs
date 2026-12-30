@@ -268,7 +268,7 @@ fn fixes_its_layout() -> Result<String, String> {
 }
 
 fn refused_realpath() -> String {
-    format!("{:?}", std::fs::canonicalize("."))
+    format!("{:?}", std::fs::canonicalize(".."))
 }
 
 fn refused_readlink() -> String {
