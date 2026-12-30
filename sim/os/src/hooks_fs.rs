@@ -169,13 +169,16 @@ not_there! {
 // time, and numbers inodes in the order it first sees them, so that two names of one file still agree.
 
 /// The real inode numbers seen, what each is called, and the last number given. Never locked across a hooked call.
-static INODES: std::sync::Mutex<(Numbered<u64>, u64)> = std::sync::Mutex::new((Numbered::new(), 0));
+static INODES: std::sync::Mutex<(Numbered<u64>, u64)> = std::sync::Mutex::new((Numbered::new(), FIRST_INODE));
 
 /// More files than a run sees. A filesystem that hands a freed number out again (ext4; tmpfs does not) holds fewer entries than one that does not,
 /// so the table takes its room at once and never grows.
 const ROOM: usize = 1 << 16;
 
 /// Each filesystem counts its own, and two of them meet at a number only by the machine's chance: the pair is the file.
+/// Above the inodes a filesystem keeps for itself, which a program may refuse.
+const FIRST_INODE: u64 = 1000;
+
 fn number(dev: u64, ino: u64) -> u64 {
     let mut seen = INODES.lock().expect("no panic");
     let known = seen.0.get((dev, ino));
@@ -1133,15 +1136,21 @@ fn openat2(dirfd: c_int, path: *const c_char, how: *const libc::open_how, size: 
         flags & libc::O_TMPFILE == libc::O_TMPFILE || flags & libc::O_CREAT != 0 && real_stat(dirfd, name, 0).is_none()
     });
     let fd = sys(libc::SYS_openat2, [i64::from(dirfd), path as i64, how as i64, size as i64, 0, 0]);
-    if fd >= 0 && creates == Some(true) {
-        enter(|_| made(fd as c_int, c"", libc::AT_EMPTY_PATH));
+    if fd >= 0 {
+        enter(|c| {
+            opened().insert(fd as c_int, c.proc());
+            if creates == Some(true) {
+                made(fd as c_int, c"", libc::AT_EMPTY_PATH);
+            }
+        });
     }
     errno_result(fd) as c_int
 }
 
-/// The kernel's handles seen, each with its type. A handle's place here is what the program is told: an inode number and its generation are the
-/// machine's, and differ between two plays. Locked only around code that makes no hooked call.
-static HANDLES: Mutex<Vec<(i32, Vec<u8>)>> = Mutex::new(Vec::new());
+/// Each kernel handle seen (its type and bytes) and the one the program is told in its place. An ext4 handle is an inode number and its
+/// generation: the program is told the run's number of that inode, as `stat` tells it, and a constant generation, for the machine's two
+/// differ between plays. A reused inode is a new number. Locked only around code that makes no hooked call.
+static HANDLES: Mutex<Vec<(i32, Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
 
 /// `struct file_handle` with room for the largest.
 #[repr(C)]
@@ -1151,32 +1160,27 @@ struct Handle {
     handle: [u8; 128],
 }
 
-/// The handle told for the `n`th one seen, `len` bytes long.
-fn told(n: usize, len: usize) -> [u8; 128] {
-    let mut out = [0x5a; 128];
-    let number = (n as u64 + 1).to_le_bytes();
-    let take = len.min(8);
-    out[..take].copy_from_slice(&number[..take]);
-    out
-}
-
 fn name_to_handle(a: [i64; 6]) -> c_int {
     let r = sys(libc::SYS_name_to_handle_at, a);
     if r == 0 {
         enter(|c| {
+            // SAFETY: the caller's C string.
+            let path = unsafe { CStr::from_ptr(a[1] as *const c_char) };
+            let st = real_stat(a[0] as c_int, path, a[4] as c_int & libc::AT_EMPTY_PATH).expect("the file just named");
             // SAFETY: the caller's handle, which the call filled: a header and `bytes` of handle.
             unsafe {
                 let h = a[2] as *mut Handle;
                 let (len, kind) = ((*h).bytes as usize, (*h).kind);
-                assert!(len <= 128, "the kernel's handles are at most 128 bytes");
+                assert!((8..=128).contains(&len), "an inode and generation at least");
                 let at = (&raw mut (*h).handle).cast::<u8>();
                 let real = std::slice::from_raw_parts(at, len).to_vec();
+                let mut told = vec![0x5a; len];
+                told[..4].copy_from_slice(&(number(st.st_dev, st.st_ino) as u32).to_le_bytes());
                 let mut seen = HANDLES.lock().expect("no panic");
-                let n = seen.iter().position(|(k, b)| (*k, b) == (kind, &real)).unwrap_or_else(|| {
-                    seen.push((kind, real));
-                    seen.len() - 1
-                });
-                std::ptr::copy_nonoverlapping(told(n, len).as_ptr(), at, len);
+                if !seen.iter().any(|(k, b, _)| (*k, b) == (kind, &real)) {
+                    seen.push((kind, real, told.clone()));
+                }
+                std::ptr::copy_nonoverlapping(told.as_ptr(), at, len);
             }
             c.preempt(Event::Open, 0);
         });
@@ -1189,22 +1193,24 @@ fn open_by_handle(a: [i64; 6]) -> c_int {
         return errno_result(sys(libc::SYS_open_by_handle_at, a)) as c_int;
     }
     // SAFETY: the caller's handle: a header and `bytes` of handle.
-    let (len, kind, asked) = unsafe {
+    let (kind, asked) = unsafe {
         let h = a[1] as *const Handle;
         let len = ((*h).bytes as usize).min(128);
-        (len, (*h).kind, std::slice::from_raw_parts((&raw const (*h).handle).cast::<u8>(), len).to_vec())
+        ((*h).kind, std::slice::from_raw_parts((&raw const (*h).handle).cast::<u8>(), len).to_vec())
     };
-    let n = u64::from_le_bytes(asked.iter().copied().chain(std::iter::repeat(0)).take(8).collect::<Vec<_>>().try_into().expect("eight"));
-    let n = (n as usize).wrapping_sub(1);
-    let real = HANDLES.lock().expect("no panic").get(n).filter(|(k, b)| *k == kind && b.len() == len && told(n, len)[..len] == asked[..]).cloned();
-    enter(|c| c.preempt(Event::Open, n as u64));
-    let Some((_, real)) = real else {
+    let real = HANDLES.lock().expect("no panic").iter().find(|(k, _, told)| *k == kind && *told == asked).map(|(_, real, _)| real.clone());
+    enter(|c| c.preempt(Event::Open, u64::from(real.is_some())));
+    let Some(real) = real else {
         set_errno(libc::ESTALE);
         return -1;
     };
-    let mut h = Handle { bytes: len as u32, kind, handle: [0; 128] };
-    h.handle[..len].copy_from_slice(&real);
-    errno_result(sys(libc::SYS_open_by_handle_at, [a[0], &raw const h as i64, a[2], 0, 0, 0])) as c_int
+    let mut h = Handle { bytes: real.len() as u32, kind, handle: [0; 128] };
+    h.handle[..real.len()].copy_from_slice(&real);
+    let fd = sys(libc::SYS_open_by_handle_at, [a[0], &raw const h as i64, a[2], 0, 0, 0]);
+    if fd >= 0 {
+        enter(|c| opened().insert(fd as c_int, c.proc()));
+    }
+    errno_result(fd) as c_int
 }
 
 /// The space of a filesystem is the machine's, and changes under a run: a simulated thread is told a constant.
