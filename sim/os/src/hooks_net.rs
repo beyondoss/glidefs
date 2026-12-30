@@ -528,6 +528,16 @@ impl Net {
         self.signal(c, id);
         0
     }
+
+    /// `shutdown(SHUT_RD)` of a Unix socket: as Linux, the peer can send no more, and this end reads what was sent before and then an end of
+    /// file. So it is the peer's `SHUT_WR`; one that has closed has sent its end of file.
+    fn shutdown_read(&mut self, c: &mut Ctx, id: usize) -> i64 {
+        let Some(peer) = self.stream(id).filter(|s| !s.connecting).and_then(|s| s.peer) else { return i64::from(-libc::ENOTCONN) };
+        if self.stream(peer).is_some() {
+            self.shutdown(c, peer);
+        }
+        0
+    }
 }
 
 /// Run `f` if this thread is simulated and `fd` is a socket of the run's: a preemption point, as any call into the kernel.
@@ -924,10 +934,11 @@ unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut libc::msghdr, flags: c_int) ->
 #[unsafe(no_mangle)]
 unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     let ours = on_socket(fd, |net, c, id| {
-        if how != libc::SHUT_WR {
-            unsimulated(format_args!("shutdown {how} of a socket"));
+        match how {
+            libc::SHUT_WR => net.shutdown(c, id),
+            libc::SHUT_RD if net.is_unix(id) => net.shutdown_read(c, id),
+            _ => unsimulated(format_args!("shutdown {how} of a socket")),
         }
-        net.shutdown(c, id)
     });
     if let Some(r) = ours {
         return errno_result(r) as c_int;
