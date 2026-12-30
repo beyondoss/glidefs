@@ -44,7 +44,12 @@ pub(crate) fn link(path: &[u8]) -> Option<String> {
 
 /// Whether [`read`] answers for `path`: the two files of the machine's that a simulated machine has.
 pub(crate) fn answers(path: &[u8]) -> bool {
-    matches!(path, b"/proc/self/status" | b"/proc/locks") || FILES.lock().expect("whole").contains_key(path)
+    matches!(path, b"/proc/self/status" | b"/proc/locks") || told(path)
+}
+
+/// Whether the world said what is at `path`: that goes before any other answer.
+pub(crate) fn told(path: &[u8]) -> bool {
+    FILES.lock().expect("whole").contains_key(path)
 }
 
 /// The content of the file at `path` as `me` reads it, if it is one of those answered here.

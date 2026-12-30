@@ -651,5 +651,6 @@ pub fn assert_linked() {
     link_refused();
     pids::assert_linked();
     node::assert_linked();
+    crate::hooks_timer::assert_linked();
     real();
 }

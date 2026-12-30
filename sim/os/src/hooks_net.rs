@@ -694,9 +694,10 @@ pub(crate) fn is_socket(fd: c_int) -> bool {
     enter(|_| net().id(fd).is_some()).unwrap_or(false)
 }
 
-/// Deliver what has arrived; when the next thing does.
+/// Deliver what has arrived, and fire what is due; when the next thing does.
 pub(crate) fn deliver(c: &mut Ctx) -> Option<u64> {
-    net().deliver(c)
+    let arrives = net().deliver(c);
+    [arrives, crate::hooks_timer::deliver(c)].into_iter().flatten().min()
 }
 
 /// `close(2)` is about to close `fd`.

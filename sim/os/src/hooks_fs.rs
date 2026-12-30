@@ -336,7 +336,10 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
     let seen = seen_or!(dirfd, path, How::read(flags & libc::O_NOFOLLOW == 0 && !exclusive), -1);
     let path = seen.ptr();
     // SAFETY: the caller's C string, as libc's contract.
-    if let Some(fd) = unsafe { pids::open(path, flags) } {
+    if !crate::proc::told(unsafe { CStr::from_ptr(path) }.to_bytes())
+        // SAFETY: the caller's C string, as libc's contract.
+        && let Some(fd) = unsafe { pids::open(path, flags) }
+    {
         return fd;
     }
     // SAFETY: the caller's C string, as libc's contract.
@@ -454,6 +457,7 @@ fn opened() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<c_int, 
 
 fn forget(fd: c_int) {
     hooks_net::close(fd);
+    crate::hooks_timer::close(fd);
     enter(|c| {
         opened().remove(&fd);
         state().close(fd, c.proc())
@@ -462,6 +466,7 @@ fn forget(fd: c_int) {
 
 /// `proc` died: the kernel closes its files, and their `flock`s go with them.
 pub(crate) fn release(proc: Proc) {
+    crate::hooks_timer::release(proc);
     enter(|_| {
         opened().retain(|&fd, owner| {
             if *owner != proc {

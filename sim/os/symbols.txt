@@ -245,6 +245,8 @@ pow : harmless arithmetic
 epoll_create1 : harmless does not wait
 epoll_ctl : hooked
 eventfd : harmless does not wait
+timerfd_create : hooked
+timerfd_settime : hooked
 socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command
 read : hooked

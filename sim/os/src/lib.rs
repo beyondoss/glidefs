@@ -17,6 +17,7 @@ mod hooks;
 mod hooks_fs;
 mod hooks_net;
 mod hooks_sync;
+mod hooks_timer;
 mod node;
 mod paths;
 mod pids;
