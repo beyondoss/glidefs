@@ -31,6 +31,9 @@ pub struct Cleanup {
     /// `false`: the unwind of a create that never saved its definition (the manifest carrying `nonce` goes). `true`: a purge that began and
     /// could not finish (the export's store state goes; the token is the one the purge was admitted with).
     pub purge: bool,
+    /// A resumed retirement must also replace the head by its marker, including after a process restart.
+    #[serde(default)]
+    pub retire: bool,
     pub pool: String,
     pub generation: u64,
     pub lease_revision: u64,
@@ -49,7 +52,7 @@ impl Cleanup {
         #[cfg(feature = "mut_owed_keyed_by_name")]
         return self.name.clone();
         #[cfg(not(feature = "mut_owed_keyed_by_name"))]
-        format!("{}~{}~{}~{}~{}", self.name, if self.purge { "purge" } else { "unwind" }, self.generation, self.lease_revision, self.nonce)
+        format!("{}~{}~{}~{}~{}", self.name, if self.retire { "retire" } else if self.purge { "purge" } else { "unwind" }, self.generation, self.lease_revision, self.nonce)
     }
 }
 
@@ -166,7 +169,7 @@ mod tests {
     use glidefs_kernels::object_owner::OwedFate;
 
     fn cleanup(name: &str, purge: bool, generation: u64) -> Cleanup {
-        Cleanup { name: name.into(), purge, pool: "bases".into(), generation, lease_revision: 7, nonce: if purge { 0 } else { u128::MAX } }
+        Cleanup { name: name.into(), purge, retire: false, pool: "bases".into(), generation, lease_revision: 7, nonce: if purge { 0 } else { u128::MAX } }
     }
 
     /// Entries survive a reopen exactly (the nonce is a full u128); one name can owe a purge and an unwind at once; retiring is idempotent.

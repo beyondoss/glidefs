@@ -30,7 +30,17 @@ fn conflict(message: String) -> Answer {
 
 /// The answer for `e`, an error of a request on the volume `name`.
 pub(super) fn refusal(name: &str, e: RouterError) -> Response<BoxBody> {
-    // Three answers carry more than a status and a message.
+    let signal = match &e {
+        RouterError::StaleFlush => Some("x-glidefs-flush-stale"),
+        RouterError::BirthFenced => Some("x-glidefs-birth-fenced"),
+        RouterError::RetireRaced => Some("x-glidefs-retire-raced"),
+        _ => None,
+    };
+    if let Some(header) = signal {
+        let mut response = error_response(StatusCode::CONFLICT, &e.to_string());
+        response.headers_mut().insert(header, hyper::header::HeaderValue::from_static("1"));
+        return response;
+    }
     match e {
         RouterError::Cache(CacheError::CacheLost { attach_id, since_version, holder, inc }) => return cache_lost_response(&e, attach_id, since_version, holder, inc),
         RouterError::StaleRecord { now: Some((inc, holder)), .. } => return stale_record_response(name, inc, holder),
@@ -70,7 +80,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::BaseNotByImage(_) | R::InvalidFromRef(_) => With(StatusCode::BAD_REQUEST, e.to_string()),
         R::StaleRecord { .. } => conflict(stale_record_text(name)),
         R::ExpectMismatch(_) => conflict(format!("expect_mismatch: the head of '{name}' is not what the purge expected")),
-        R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::BaseHeld(_) | R::Fenced { .. }
+        R::StaleFlush | R::BirthFenced | R::RetireRaced | R::NameExists(_) | R::HeadAbsent(_) | R::NodeOwes { .. } | R::RestoreInPlace(_) | R::StillAttached(_) | R::MarkMoved(_) | R::BaseConflict(_) | R::BaseHeld(_) | R::Fenced { .. }
         | R::CannotShrink { .. } => {
             conflict(e.to_string())
         }

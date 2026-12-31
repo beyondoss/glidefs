@@ -200,7 +200,7 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         mark_since: 0,
         rollbacks: 0,
     };
-    let body = Body { def: b("d"), manifest: b("m"), spill: Bytes::new() };
+    let body = Body { def: b("d"), manifest: b("m"), ..Default::default() };
     assert!(decode("k", &encode(&h, &body)).is_ok(), "this release's fmt decodes");
     let before = head_fmt_refused_count(hk::FMT - 1);
     for legacy in [hk::FMT - 1, hk::FMT + 1] {
@@ -249,6 +249,40 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
     x[20] ^= 1;
     assert!(decode("k", &Bytes::from(x)).is_err(), "a flipped scalar fails the CRC");
     assert!(decode("k", &bytes.slice(..WIRE_LEN)).is_err(), "no body");
+}
+
+/// Exercise delayed store calls themselves. A held put hitting a different version must be refused,
+/// and a resent request (which sees the new ETag) must be judged again on the new predecessor.
+#[tokio::test]
+async fn ordered_writes_survive_ambiguous_replies_restarts_and_rollback() {
+    use crate::config::FlushMode::{Auto, Manual};
+    let (r, m) = reg();
+    *m.apply_then_lose.lock().unwrap() = true;
+    assert!(r.retire_absent("vol", Retire(0)).await.unwrap());
+    let new = |tok| r.create_unheld("vol", tok, Life::Live, b(r#"{"name":"vol","size_gb":1.0}"#), b("m0"));
+    assert!(matches!(new(0).await.unwrap(), Created::Retired));
+    *m.delay.lock().unwrap() = true;
+    assert!(matches!(new(1).await.unwrap(), Created::DeletedConcurrently));
+    assert!(r.retire_absent("vol", Retire(1)).await.unwrap());
+    assert!(!m.land(0), "an old marker CAS cannot beat a newer purge");
+    let Created::Created(h, _) = new(2).await.unwrap() else { panic!("new incarnation") };
+    *m.delay.lock().unwrap() = true;
+    *m.hang.lock().unwrap() = true;
+    {
+        let pending = h.set_mode(2, Manual, Some(4));
+        tokio::pin!(pending);
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+    }
+    *m.apply_then_lose.lock().unwrap() = true;
+    assert!(h.set_mode(2, Auto, Some(5)).await.unwrap().is_some());
+    assert!(!m.land(1), "the old definition cannot land late");
+    drop(h);
+    let h = r.attach("vol", 2).await.unwrap();
+    assert!(h.set_mode(2, Manual, Some(4)).await.unwrap().is_none());
+    let (head, _) = h.current().await;
+    assert!(h.delete_held(head.inc, head.ver).await.unwrap(), "unwind the newer birth");
+    assert!(matches!(new(1).await.unwrap(), Created::Retired));
+    assert!(matches!(new(2).await.unwrap(), Created::Created(..)), "the unwound attempt may retry");
 }
 
 #[tokio::test]

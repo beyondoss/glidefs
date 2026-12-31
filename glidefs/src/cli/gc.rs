@@ -1895,9 +1895,12 @@ async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, kn
     // refusal (no verdict), never a fall-through to the phases.
     let read: Result<(usize, usize, usize), String> = async {
         let heads = content_store.heads().map_err(|e| format!("the head register is unavailable: {e}"))?;
-        let head_count = names_of(&heads, known).await.map_err(|e| format!("the head register could not be listed: {e}"))?.len();
-        if head_count > 0 {
-            return Ok((head_count, 0, 0));
+        // A retirement occupies its old key. Only a head can release the total-wipe guard.
+        let names = names_of(&heads, known).await.map_err(|e| format!("the head register could not be listed: {e}"))?;
+        for name in names.iter() {
+            if heads.read_raw(name).await.map_err(|e| format!("the head register could not be read: {e}"))?.is_some() {
+                return Ok((1, 0, 0));
+            }
         }
         let chunks = format!("{base}/chunks/");
         let mut listing = content_store.object_store().list(Some(&ObjectPath::from(chunks.clone())));
@@ -1915,7 +1918,7 @@ async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, kn
             Some(Ok(_)) => 1,
             Some(Err(e)) => return Err(format!("the pool's snapshots could not be listed: {e}")),
         };
-        Ok((head_count, packs, snapshots))
+        Ok((0, packs, snapshots))
     }
     .await;
     let mut stats = GcStats::default();
@@ -3059,9 +3062,7 @@ async fn scan_heads(
             return false;
         }
     };
-    if names.is_empty() {
-        stats.empty_head_listings += 1;
-    }
+    let before = stats.manifests_scanned;
     for name in names.iter() {
         let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
             let Some(read) = heads.read(&name).await.map_err(|e| anyhow::anyhow!("failed to read head {name}: {e}"))? else { return Ok(None) };
@@ -3085,6 +3086,9 @@ async fn scan_heads(
                 return false;
             }
         }
+    }
+    if stats.manifests_scanned == before {
+        stats.empty_head_listings += 1;
     }
     true
 }

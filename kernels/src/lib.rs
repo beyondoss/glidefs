@@ -55,6 +55,7 @@ pub mod object_owner;
 pub mod handoff_list_kernel;
 pub mod handoff_phase;
 pub mod head_kernel;
+pub mod head_order;
 pub mod cache_loss;
 pub mod flushing_file;
 pub mod pack_liveness;

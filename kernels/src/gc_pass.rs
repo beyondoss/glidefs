@@ -1677,8 +1677,8 @@ impl Gc {
         requires old(self).wf(), !(old(self).ph is Gc), old(self).rec_checked,
         ensures final(self).wf(), final(self).licensed(&n),
     {
-        // Total-wipe guard (D24): no head listed, yet packs or snapshots.
-        if total_wipe(self.head_keys.len(), self.cands.len(), self.s_listed, self.pool_drained) {
+        // Total-wipe guard (D24): no actual head, yet packs or snapshots. A retired key is listed but reads absent.
+        if total_wipe(self.report.heads, self.cands.len(), self.s_listed, self.pool_drained) {
             return self.no_verdict(Reason::TotalWipe);
         }
         self.decide_packs();
