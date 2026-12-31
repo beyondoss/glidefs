@@ -1891,6 +1891,7 @@ pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, ke
 /// by itself at the pool's first head.
 async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, known: Option<&[String]>) -> Option<GcStats> {
     let base = content_store.base_path();
+    let mut stats = GcStats::default();
     // What the guard reads: the register's listing, then (only if it is empty) whether a pack or a snapshot is listed. Any read that fails is a
     // refusal (no verdict), never a fall-through to the phases.
     let read: Result<(usize, usize, usize), String> = async {
@@ -1898,8 +1899,13 @@ async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, kn
         // A retirement occupies its old key. Only a head can release the total-wipe guard.
         let names = names_of(&heads, known).await.map_err(|e| format!("the head register could not be listed: {e}"))?;
         for name in names.iter() {
-            if heads.read_raw(name).await.map_err(|e| format!("the head register could not be read: {e}"))?.is_some() {
-                return Ok((1, 0, 0));
+            match heads.read_raw(name).await {
+                Ok(Some(_)) => return Ok((1, 0, 0)),
+                Ok(None) => {}
+                Err(e) => {
+                    stats.manifest_errors += 1;
+                    return Err(format!("the head register could not be read: {e}"));
+                }
             }
         }
         let chunks = format!("{base}/chunks/");
@@ -1921,7 +1927,6 @@ async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool, kn
         Ok((0, packs, snapshots))
     }
     .await;
-    let mut stats = GcStats::default();
     match read {
         Err(why) => {
             error!(prefix = %base, "REFUSED: {why}: no phase of this pool runs");
@@ -3651,6 +3656,10 @@ mod tests {
         let report = reconcile_prefix_bare_for_test(&blind, &mut state, Duration::from_secs(3600), 100, false, false).await.unwrap();
         assert_eq!(report.total_wipe_refused(), 1, "the pool is refused");
         assert_eq!(report.packs_deleted(), 0, "nothing is deleted");
+        assert!(blind.heads().unwrap().retire_absent("retired", crate::head::Retire(7)).await.unwrap());
+        let report = reconcile_prefix_bare_for_test(&blind, &mut state, Duration::from_secs(3600), 100, false, false).await.unwrap();
+        assert_eq!(report.total_wipe_refused(), 1, "a marker cannot release the guard");
+        assert_eq!(report.packs_deleted(), 0);
         for pid in [live, dead] {
             let key = ObjectPath::from(format!("test/exports/vm1/chunks/{:04}/{:016x}.pack", 0, pid));
             assert!(s3.head(&key).await.is_ok(), "pack {pid:x} is still stored");

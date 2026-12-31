@@ -287,11 +287,21 @@ async fn ordered_writes_survive_ambiguous_replies_restarts_and_rollback() {
     // The slow path dies immediately after the claim. Even an ordinary, unnumbered recovery must retain its floor.
     let live = r.read("vol").await.unwrap().unwrap();
     let inc = live.head().inc;
-    drop(r.claim_for("vol", live, Some(Retire(3))).await.unwrap());
+    let claim = r.claim_for("vol", live, Some(Retire(3))).await.unwrap();
+    *m.delay.lock().unwrap() = true;
+    *m.hang.lock().unwrap() = true;
+    {
+        let pending = r.remove_claimed(&claim, inc, 0, Some(Retire(3)));
+        tokio::pin!(pending);
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+    }
+    drop(claim);
     let resumed = r.resume_claim("vol", inc, None).await.unwrap().unwrap();
     *m.apply_then_lose.lock().unwrap() = true;
     assert!(r.delete_claimed(&resumed, inc, 0).await.unwrap());
     assert!(matches!(new(3).await.unwrap(), Created::Retired));
+    assert!(matches!(new(4).await.unwrap(), Created::Created(..)));
+    assert!(!m.land(2), "the original retirement cannot overwrite its successor");
 }
 
 #[tokio::test]

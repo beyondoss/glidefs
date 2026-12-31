@@ -11,15 +11,22 @@ const RETIRED: &[u8; 4] = b"GFR1";
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct Order {
     pub(super) through: Option<u128>,
-    pub(super) flush: Option<u64>,
+    flush: Option<u64>,
 }
 
 impl Order {
-    pub(super) fn encode(&self, def: &Bytes) -> Bytes {
-        if self == &Self::default() {
-            return def.clone();
+    pub(super) fn retired(through: u128) -> Self {
+        Self {
+            through: Some(through),
+            flush: None,
         }
-        let mut out = BytesMut::with_capacity(29 + def.len());
+    }
+
+    /// Write into the head's existing allocation on a commit or seize, including when the mode is numbered.
+    pub(super) fn write(&self, out: &mut BytesMut) {
+        if self == &Self::default() {
+            return;
+        }
         out.extend_from_slice(ORDERED);
         out.put_u8(u8::from(self.through.is_some()) | (u8::from(self.flush.is_some()) << 1));
         if let Some(floor) = self.through {
@@ -28,8 +35,24 @@ impl Order {
         if let Some(generation) = self.flush {
             out.put_u64(generation);
         }
+    }
+
+    pub(super) fn prefix_len(&self) -> usize {
+        if self == &Self::default() {
+            return 0;
+        }
+        5 + 16 * usize::from(self.through.is_some()) + 8 * usize::from(self.flush.is_some())
+    }
+
+    /// A new digest only on a definition change. A normal create and attach use the original definition unchanged.
+    pub(super) fn digest(&self, def: &[u8]) -> u128 {
+        if self == &Self::default() {
+            return content_id(def);
+        }
+        let mut out = BytesMut::with_capacity(self.prefix_len() + def.len());
+        self.write(&mut out);
         out.extend_from_slice(def);
-        out.freeze()
+        content_id(&out)
     }
 
     pub(super) fn decode(key: &str, def: Bytes) -> Result<(Self, Bytes)> {

@@ -295,11 +295,12 @@ fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
 pub fn encode(h: &Head, body: &Body) -> Bytes {
     // A head that names a spill carries the key of its `m/` where an inline head carries the manifest: the manifest is the `m/` object's.
     let manifest: &[u8] = if matches!(h.manifest, Manifest::Spill(_)) { &body.spill } else { &body.manifest };
-    let def = body.order.encode(&body.def);
-    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + def.len() + manifest.len());
+    let def_len = body.order.prefix_len() + body.def.len();
+    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + def_len + manifest.len());
     b.extend_from_slice(&put_wire(h));
-    b.put_u32(def.len() as u32);
-    b.extend_from_slice(&def);
+    b.put_u32(def_len as u32);
+    body.order.write(&mut b);
+    b.extend_from_slice(&body.def);
     b.extend_from_slice(manifest);
     b.freeze()
 }
@@ -412,7 +413,7 @@ impl HeadStore for Io<'_> {
         let Some(v) = self.store.get(self.key).await? else { return Ok(None) };
         if let Some(Retire(through)) = Retire::decode(self.key, &v.value)? {
             // A marker is no head. Only a birth may use its ETag (zero is not a live head version).
-            let order = Order { through: Some(through), flush: None };
+            let order = Order::retired(through);
             self.seen.lock().expect("seen").push((0, v.etag, Body { order, ..Body::default() }));
             return Ok(None);
         }
@@ -795,7 +796,7 @@ impl HeadRegister {
             let through = marker.order.through.expect("retired key");
             let Some(grant) = glidefs_kernels::head_order::successor(through, tok) else { return Ok(Created::Retired) };
             body.order.through = Some(grant.through());
-            let def = content_id(&body.order.encode(&body.def));
+            let def = body.order.digest(&body.def);
             let c = hk::create(vol_id(name), draw, 0, tok, life, def, named, who.id, who.class, mark).map_err(Error::Refused)?;
             io = Io::new(&*self.store, &key, vec![(0, etag)], body.clone());
             written = hk::write(&io, &c).await?;
@@ -967,7 +968,7 @@ impl HeadRegister {
         let (o, etag, body) = self.fresh_write(name, Some(on), |h, body| {
             let retired_def = retire.map(|r| {
                 body.order.through = glidefs_kernels::head_order::after_delete(body.order.through, Some(r.0));
-                content_id(&body.order.encode(&body.def))
+                body.order.digest(&body.def)
             });
             FreshEvent::Claim { inc: h.inc, retired_def }
         }).await?;
@@ -1345,7 +1346,7 @@ impl HeadHandle {
             self.observe(&mut st, &f, r.clone(), held).await?;
             let inc = st.v_own.head().inc;
             let Some(body) = change.apply(&self.key, &r.body)? else { return Ok(None) };
-            let def = content_id(&body.order.encode(&body.def));
+            let def = body.order.digest(&body.def);
             let c = hk::step_fresh(&f, &FreshEvent::Resize { inc, held, def }).map_err(Error::Refused)?;
             let applied = body.def.clone();
             if matches!(change, Change::Flush(..)) && body.order == r.body.order && body.def == r.body.def {
