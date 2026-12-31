@@ -5,6 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
+use crate::block::owed::CleanupKind;
 use crate::block::local_sync::LocalSync;
 use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, SourceHead, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
@@ -2656,7 +2657,7 @@ impl ExportRouter {
                 Obs::Head(read.as_ref().map(|r| to_read(r.head())))
             }
             P::Claim { inc, ver } => match &*read {
-                Some(r) if r.head().ver == ver && r.head().inc == inc => match heads.claim_at(name, read.take().expect("matched Some")).await {
+                Some(r) if r.head().ver == ver && r.head().inc == inc => match heads.claim_for(name, read.take().expect("matched Some"), *retire).await {
                     Ok(c) => {
                         let v = c.head().ver;
                         *claim = Some(c);
@@ -6629,12 +6630,13 @@ impl ExportRouter {
         generation: u64,
         lease_revision: u64,
     ) -> Result<(), RouterError> {
-        self.admit_mutation_in(op, name, generation, lease_revision, None, None, None).await.map(|_| ())
+        self.admit_mutation_in(op, name, generation, lease_revision, None, None, None, None).await.map(|_| ())
     }
 
     /// [`Self::admit_mutation`] against an explicit store, and, with `only`, only for the head it names (else `Fenced`): an unsaved create's own
     /// manifest, so a purge never takes a manifest it did not write, or the one an owed purge was to delete, so a replay never takes a volume
     /// attached since. The nonce is checked on the manifest the claim's If-Match PUT replaces. Returns that nonce (`None`: no manifest was read).
+    #[allow(clippy::too_many_arguments)]
     async fn admit_mutation_in(
         &self,
         op: glidefs_kernels::export_lifecycle::Mutation,
@@ -6644,6 +6646,7 @@ impl ExportRouter {
         store: Option<Arc<ContentStore>>,
         only: Option<Only>,
         expect: Option<(u64, u128)>,
+        retire: Option<crate::head::Retire>,
     ) -> Result<Option<u128>, RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
@@ -6720,7 +6723,7 @@ impl ExportRouter {
                         self.purge_clean_reads.lock().insert(name.to_string(), (read, expect.is_some()));
                         return Ok(found);
                     }
-                    match heads.claim_at(name, read).await {
+                    match heads.claim_for(name, read, retire).await {
                         Ok(claim) => {
                             self.purge_claims.lock().insert(name.to_string(), claim);
                             return Ok(found);
@@ -7272,7 +7275,7 @@ impl ExportRouter {
     }
 
     fn unwind_cleanup(i: &UnsavedIntent) -> crate::block::owed::Cleanup {
-        crate::block::owed::Cleanup { name: i.name.clone(), purge: false, retire: false, pool: i.pool.clone(), generation: i.generation, lease_revision: i.lease_revision, nonce: i.nonce }
+        crate::block::owed::Cleanup { name: i.name.clone(), kind: CleanupKind::Unwind, pool: i.pool.clone(), generation: i.generation, lease_revision: i.lease_revision, nonce: i.nonce }
     }
 
     fn new_entry(cleanup: crate::block::owed::Cleanup) -> crate::block::owed::Entry {
@@ -7293,7 +7296,7 @@ impl ExportRouter {
             self.owed_journal_failures.fetch_add(1, Ordering::Relaxed);
             error!(export = %c.name, error = %e, "could not journal an owed cleanup: it is owed in memory only, a restart would lose it");
         }
-        warn!(export = %c.name, purge = c.purge, "a cleanup the store would not take is owed: the sweep retries it until it lands");
+        warn!(export = %c.name, kind = ?c.kind, "a cleanup the store would not take is owed: the sweep retries it until it lands");
         self.owed.lock().insert(c.key(), Self::new_entry(c));
     }
 
@@ -7329,11 +7332,14 @@ impl ExportRouter {
                 Owed::Live
             } else {
                 self.owed_attempts.fetch_add(1, Ordering::Relaxed);
-                let done = if c.purge {
-                    self.purge_as(&c.name, &c.pool, c.generation, c.lease_revision, None, None, Some(c.nonce), c.retire).await.map(|_| ())
-                } else {
-                    // Only the unwind of a create that wrote its head is ever booked.
-                    self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }, true).await
+                let done = match c.kind {
+                    CleanupKind::Unwind => self.decide_unsaved(&UnsavedIntent {
+                        name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce
+                    }, true).await,
+                    CleanupKind::Purge | CleanupKind::Retire => {
+                        let through = (c.kind == CleanupKind::Retire).then(|| crate::head::Retire(crate::block::fence::compose_token(c.generation, c.lease_revision)));
+                        self.purge_as(&c.name, &c.pool, c.generation, c.lease_revision, None, None, Some(c.nonce), through).await.map(|_| ())
+                    }
                 };
                 match done {
                     Ok(()) => Owed::Settled,
@@ -7454,7 +7460,7 @@ impl ExportRouter {
         let cs = self.unsaved_store(&i.pool);
         // The head is the volume's only record (T4.1): there is no definition outside it that a concurrent save could have made, so the claim is
         // taken on the attempt's identity (the manifest's writer nonce) alone.
-        let admitted = match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(Only::Writer(i.nonce)), None).await {
+        let admitted = match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(Only::Writer(i.nonce)), None, None).await {
             Ok(_) => Know::Yes,
             Err(RouterError::Fenced { .. }) => Know::No,
             Err(_) => Know::Unknown,
@@ -7871,14 +7877,15 @@ impl ExportRouter {
 
     /// [`Self::purge_export_at`], returning the unpublished blocks its local files held, which went with them.
     pub(crate) async fn purge_releasing(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<u64, RouterError> {
-        self.purge_as(name, pool, generation, lease_revision, expect, inc, None, false).await
+        self.purge_as(name, pool, generation, lease_revision, expect, inc, None, None).await
     }
 
     /// Without an incarnation this command can only seal absence. It never purges a volume found by name.
     pub(crate) async fn retire_export(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<u64, RouterError> {
         validate_export_name(name)?;
+        let retire = crate::head::Retire(crate::block::fence::compose_token(generation, lease_revision));
         let dropped = if inc.is_some() {
-            self.purge_as(name, pool, generation, lease_revision, expect, inc, None, true).await?
+            self.purge_as(name, pool, generation, lease_revision, expect, inc, None, Some(retire)).await?
         } else {
             if self.exports.contains_key(name) {
                 return Err(RouterError::RetireRaced);
@@ -7888,7 +7895,6 @@ impl ExportRouter {
         // A repeated purge might have found no head, or a different incarnation. Never report success on
         // absence alone. A concurrent live head wins and the caller must reconcile its actual record.
         let cs = self.content_store_for_prefix(pool);
-        let retire = crate::head::Retire(crate::block::fence::compose_token(generation, lease_revision));
         if !cs.heads()?.retire_absent(name, retire).await.map_err(|e| RouterError::ContentStore(e.into()))? {
             return Err(RouterError::RetireRaced);
         }
@@ -7897,7 +7903,7 @@ impl ExportRouter {
 
     /// [`Self::purge_releasing`], or with `owed` the replay of a purge that failed on the head carrying that nonce ([`Only::Owed`]).
     #[allow(clippy::too_many_arguments)]
-    async fn purge_as(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>, owed: Option<u128>, retire: bool) -> Result<u64, RouterError> {
+    async fn purge_as(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>, owed: Option<u128>, through: Option<crate::head::Retire>) -> Result<u64, RouterError> {
         validate_export_name(name)?;
         // Every refusal comes before anything is asked of the head or changed here.
         self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Purge)?;
@@ -7927,7 +7933,7 @@ impl ExportRouter {
                 Some(writer)
             }
             None => {
-                self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), owed.map(Only::Owed), expect).await?
+                self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), owed.map(Only::Owed), expect, through).await?
             }
         };
         use glidefs_kernels::object_owner::Owed;
@@ -7938,7 +7944,6 @@ impl ExportRouter {
         };
         // The head accepts before anything local is discarded: until it has, the export is served and its files stand.
         let mut accepted = false;
-        let through = retire.then(|| crate::head::Retire(crate::block::fence::compose_token(generation, lease_revision)));
         let answer = self.accept_purge(name, &pool_of_files, &cs, local, through).await;
         // The plan has taken what it takes; dropped here, while the name is still held.
         drop(inputs);
@@ -7955,12 +7960,13 @@ impl ExportRouter {
             Ok(None) => Ok(0),
             Err(e) => Err(e),
         };
-        let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, retire, pool: pool.to_string(), generation, lease_revision, nonce: writer.unwrap_or(0) };
+        let kind = if through.is_some() { CleanupKind::Retire } else { CleanupKind::Purge };
+        let c = crate::block::owed::Cleanup { name: name.to_string(), kind, pool: pool.to_string(), generation, lease_revision, nonce: writer.unwrap_or(0) };
         match &purged {
             // Nothing of the name is left to delete, whatever head an earlier try of this purge stood on.
             Ok(_) => {
                 for e in self.owed_for(name) {
-                    if e.purge && (!e.retire || retire) && e.pool == c.pool && (e.generation, e.lease_revision) == (generation, lease_revision) {
+                    if (e.kind == CleanupKind::Purge || e.kind == kind) && e.pool == c.pool && (e.generation, e.lease_revision) == (generation, lease_revision) {
                         self.retire_owed(&e, glidefs_kernels::object_owner::owed_fate(Owed::Settled));
                     }
                 }
@@ -14303,7 +14309,7 @@ mod tests {
         let router = create_test_router_on(&temp, Arc::new(object_store::memory::InMemory::new())).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         router.create_export(test_export_config("vol1").clone(), false, None, None).await.unwrap();
-        router.book(crate::block::owed::Cleanup { name: "vol1".to_string(), purge: true, retire: false, pool: "vol1".to_string(), generation: 0, lease_revision: 0, nonce: 0 }, glidefs_kernels::object_owner::Owed::Failed);
+        router.book(crate::block::owed::Cleanup { name: "vol1".to_string(), kind: CleanupKind::Purge, pool: "vol1".to_string(), generation: 0, lease_revision: 0, nonce: 0 }, glidefs_kernels::object_owner::Owed::Failed);
         assert_eq!(router.owed_cleanups(), 1);
 
         router.settle_owed().await;
@@ -14349,8 +14355,8 @@ mod tests {
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         router.create_export(test_export_config("vol1").clone(), false, None, None).await.unwrap();
         router.detach_export("vol1").await.unwrap();
-        let purge = crate::block::owed::Cleanup { name: "vol1".into(), purge: true, retire: false, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 0 };
-        let unwind = crate::block::owed::Cleanup { name: "vol1".into(), purge: false, retire: false, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 42 };
+        let purge = crate::block::owed::Cleanup { name: "vol1".into(), kind: CleanupKind::Purge, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 0 };
+        let unwind = crate::block::owed::Cleanup { name: "vol1".into(), kind: CleanupKind::Unwind, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 42 };
         router.book(purge, glidefs_kernels::object_owner::Owed::Failed);
         router.book(unwind, glidefs_kernels::object_owner::Owed::Failed);
         assert_eq!(router.owed_cleanups(), 2, "the later obligation replaced the earlier one");

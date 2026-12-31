@@ -910,7 +910,7 @@ impl HeadRegister {
     /// is a refused CAS (a 412 on the read's etag), so the decision is only ever applied to the version it was made on: [`Error::Raced`] for the
     /// caller to decide again, or [`Error::NotFound`] when the key is gone. With no `on`, a refused CAS is read again and the step re-run,
     /// bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
-    async fn fresh_write(&self, name: &str, on: Option<Read>, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
+    async fn fresh_write(&self, name: &str, on: Option<Read>, event: impl Fn(&Head, &mut Body) -> FreshEvent) -> Result<(Owned, String, Body)> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
@@ -926,12 +926,13 @@ impl HeadRegister {
                     (f, r)
                 }
             };
-            let c = hk::step_fresh(&f, &event(f.head())).map_err(Error::Refused)?;
-            let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            let mut body = r.body;
+            let c = hk::step_fresh(&f, &event(f.head(), &mut body)).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag)], body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key, why: "an applied write left no etag" })?;
-                    return Ok((o, etag, r.body));
+                    return Ok((o, etag, body));
                 }
                 Written::Refused(stored) => {
                     if decided {
@@ -950,7 +951,7 @@ impl HeadRegister {
     /// It names the incarnation the purge was issued for: a head of another incarnation (a redelivered purge of i1 meeting a re-created i2) is
     /// refused `Error::Refused(WrongIncarnation)`, loudly, and nothing is written.
     pub async fn claim(&self, name: &str, expected_inc: u128) -> Result<Claim> {
-        let (o, etag, body) = self.fresh_write(name, None, |_| FreshEvent::Claim { inc: expected_inc }).await?;
+        let (o, etag, body) = self.fresh_write(name, None, |_, _| FreshEvent::Claim { inc: expected_inc, retired_def: None }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag, through: body.order.through })
     }
 
@@ -958,7 +959,18 @@ impl HeadRegister {
     /// means the decision is stale: the CAS on the read's etag is refused and nothing is written. One attempt, never re-read: the caller reads
     /// the holder again.
     pub async fn claim_at(&self, name: &str, on: Read) -> Result<Claim> {
-        let (o, etag, body) = self.fresh_write(name, Some(on), |h| FreshEvent::Claim { inc: h.inc }).await?;
+        self.claim_for(name, on, None).await
+    }
+
+    /// On the slow path the claim can outlive this process. Seal any retirement into it at the same time as the claim.
+    pub(crate) async fn claim_for(&self, name: &str, on: Read, retire: Option<Retire>) -> Result<Claim> {
+        let (o, etag, body) = self.fresh_write(name, Some(on), |h, body| {
+            let retired_def = retire.map(|r| {
+                body.order.through = glidefs_kernels::head_order::after_delete(body.order.through, Some(r.0));
+                content_id(&body.order.encode(&body.def))
+            });
+            FreshEvent::Claim { inc: h.inc, retired_def }
+        }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag, through: body.order.through })
     }
 
@@ -967,7 +979,7 @@ impl HeadRegister {
     /// [`hk::Refusal::NoMark`] (as `Error::Refused`) when the head holds no mark: nothing to accept, nothing written. [`hk::Refusal::MarkMoved`]
     /// when another attach's mark stands: nothing written. Decided on every read, a lost CAS's re-read included.
     pub async fn rollback(&self, name: &str, mark: u128, since: u64) -> Result<u64> {
-        let (o, _, _) = self.fresh_write(name, None, |h| FreshEvent::Rollback { inc: h.inc, mark, since }).await?;
+        let (o, _, _) = self.fresh_write(name, None, |h, _| FreshEvent::Rollback { inc: h.inc, mark, since }).await?;
         Ok(o.head().rollbacks)
     }
 

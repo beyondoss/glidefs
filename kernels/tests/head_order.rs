@@ -9,6 +9,7 @@ use std::collections::{HashSet, VecDeque};
 struct Key {
     floor: Option<u128>,
     live: Option<u128>,
+    claimed: bool,
     mode: (Option<u64>, bool),
 }
 
@@ -16,6 +17,7 @@ struct Key {
 enum Op {
     Birth(u128),
     Retire(u128),
+    Claim(u128),
     Unwind,
     Mode(Option<u64>, bool),
     Resize,
@@ -56,16 +58,22 @@ impl Key {
                     ..Key::default()
                 }
             }
+            Claim(t) if !self.claimed && self.live.is_some_and(|l| t >= l) => Key {
+                floor: after_delete(self.floor, Some(t)),
+                claimed: true,
+                ..self
+            },
             Retire(t) if self.live.is_none_or(|l| t >= l) => Key {
                 floor: after_delete(self.floor, Some(t)),
                 ..Key::default()
             },
+            // Also a different process finishing an existing claim after a crash.
             Unwind if self.live.is_some() => Key {
                 floor: after_delete(self.floor, None),
                 ..Key::default()
             },
-            Mode(g, m) if self.live.is_some() && set_mode(self.mode.0, g, self.mode.1 == m) => Key { mode: (g, m), ..self },
-            Resize if self.live.is_some() => self,
+            Mode(g, m) if self.live.is_some() && !self.claimed && set_mode(self.mode.0, g, self.mode.1 == m) => Key { mode: (g, m), ..self },
+            Resize if self.live.is_some() && !self.claimed => self,
             _ => return None,
         };
         Some(Put { op, condition, value })
@@ -88,9 +96,12 @@ impl Key {
         }
         match put.op {
             Birth(t) => self.live.is_none() && self.floor.is_none_or(|f| t > f),
+            Claim(t) => !self.claimed && self.live.is_some_and(|l| t >= l) && next.floor >= Some(t),
             Retire(t) => self.live.is_none_or(|l| t >= l) && next.floor >= Some(t),
             Unwind => self.live.is_some(),
-            Mode(g, m) => self.live == next.live && self.live.is_some() && (self.mode.0.is_none() || g > self.mode.0 || (g, m) == self.mode),
+            Mode(g, m) => {
+                !self.claimed && self.live == next.live && self.live.is_some() && (self.mode.0.is_none() || g > self.mode.0 || (g, m) == self.mode)
+            }
             Resize => self == next,
         }
     }
@@ -126,6 +137,9 @@ fn all_orders_of_retire_create_unwind_and_mode_with_a_delayed_call() {
             Retire(0),
             Retire(1),
             Retire(2),
+            Claim(0),
+            Claim(1),
+            Claim(2),
             Unwind,
             Resize,
             Mode(None, false),

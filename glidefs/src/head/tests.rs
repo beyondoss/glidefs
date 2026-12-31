@@ -283,6 +283,15 @@ async fn ordered_writes_survive_ambiguous_replies_restarts_and_rollback() {
     assert!(h.delete_held(head.inc, head.ver).await.unwrap(), "unwind the newer birth");
     assert!(matches!(new(1).await.unwrap(), Created::Retired));
     assert!(matches!(new(2).await.unwrap(), Created::Created(..)), "the unwound attempt may retry");
+
+    // The slow path dies immediately after the claim. Even an ordinary, unnumbered recovery must retain its floor.
+    let live = r.read("vol").await.unwrap().unwrap();
+    let inc = live.head().inc;
+    drop(r.claim_for("vol", live, Some(Retire(3))).await.unwrap());
+    let resumed = r.resume_claim("vol", inc, None).await.unwrap().unwrap();
+    *m.apply_then_lose.lock().unwrap() = true;
+    assert!(r.delete_claimed(&resumed, inc, 0).await.unwrap());
+    assert!(matches!(new(3).await.unwrap(), Created::Retired));
 }
 
 #[tokio::test]
