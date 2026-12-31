@@ -23,14 +23,34 @@ mod dec {
     }
 }
 
+/// A replay performs the operation that was admitted, including the retirement floor if it failed before its first CAS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupKind {
+    Unwind,
+    Purge,
+    Retire,
+}
+
+fn read_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<CleanupKind, D::Error> {
+    // Preserve the existing journal's two boolean values across an upgrade.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored { Kind(CleanupKind), Old(bool) }
+    Ok(match Stored::deserialize(d)? {
+        Stored::Old(false) => CleanupKind::Unwind,
+        Stored::Old(true) => CleanupKind::Purge,
+        Stored::Kind(k) => k,
+    })
+}
+
 /// One owed cleanup of export `name`. Many may be owed for one name (a purge of an earlier generation, then an unwind of a later attempt):
 /// each is its own obligation, keyed by [`Cleanup::key`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cleanup {
     pub name: String,
-    /// `false`: the unwind of a create that never saved its definition (the manifest carrying `nonce` goes). `true`: a purge that began and
-    /// could not finish (the export's store state goes; the token is the one the purge was admitted with).
-    pub purge: bool,
+    #[serde(rename = "purge", deserialize_with = "read_kind")]
+    pub kind: CleanupKind,
     pub pool: String,
     pub generation: u64,
     pub lease_revision: u64,
@@ -49,7 +69,10 @@ impl Cleanup {
         #[cfg(feature = "mut_owed_keyed_by_name")]
         return self.name.clone();
         #[cfg(not(feature = "mut_owed_keyed_by_name"))]
-        format!("{}~{}~{}~{}~{}", self.name, if self.purge { "purge" } else { "unwind" }, self.generation, self.lease_revision, self.nonce)
+        {
+            let kind = match self.kind { CleanupKind::Unwind => "unwind", CleanupKind::Purge => "purge", CleanupKind::Retire => "retire" };
+            format!("{}~{kind}~{}~{}~{}", self.name, self.generation, self.lease_revision, self.nonce)
+        }
     }
 }
 
@@ -166,7 +189,7 @@ mod tests {
     use glidefs_kernels::object_owner::OwedFate;
 
     fn cleanup(name: &str, purge: bool, generation: u64) -> Cleanup {
-        Cleanup { name: name.into(), purge, pool: "bases".into(), generation, lease_revision: 7, nonce: if purge { 0 } else { u128::MAX } }
+        Cleanup { name: name.into(), kind: if purge { CleanupKind::Purge } else { CleanupKind::Unwind }, pool: "bases".into(), generation, lease_revision: 7, nonce: if purge { 0 } else { u128::MAX } }
     }
 
     /// Entries survive a reopen exactly (the nonce is a full u128); one name can owe a purge and an unwind at once; retiring is idempotent.

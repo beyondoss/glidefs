@@ -111,6 +111,8 @@ enum Intent {
 #[serde(deny_unknown_fields)]
 pub struct FlushModeRequest {
     pub mode: FlushMode,
+    /// Monotonic within this incarnation, independent of the attachment token.
+    pub generation: Option<u64>,
 }
 
 /// Optional request body for POST /api/exports/{name}/snapshot.
@@ -408,6 +410,24 @@ fn request_token<B>(req: &Request<B>) -> Option<(u64, u64)> {
         }
     }
     token
+}
+
+/// Unlike a legacy detach, a retirement must name every component, even a zero token.
+fn retirement(uri: &hyper::Uri) -> Result<Option<(u64, u64)>, Response<BoxBody>> {
+    let query = uri.query().unwrap_or_default().as_bytes();
+    if !form_urlencoded::parse(query).any(|(k, _)| k == "retire") {
+        return Ok(None);
+    }
+    let bad = || error_response(StatusCode::BAD_REQUEST, "retire=true requires purge=true, pool, generation and lease_revision exactly once");
+    let mut fields = std::collections::HashMap::new();
+    for (k, v) in form_urlencoded::parse(query) {
+        if fields.insert(k, v).is_some() { return Err(bad()); }
+    }
+    if !["retire", "purge"].iter().all(|k| fields.get(*k).is_some_and(|v| v == "true")) {
+        return Err(bad());
+    }
+    let number = |k: &str| fields.get(k).and_then(|v| v.parse::<u64>().ok()).ok_or_else(bad);
+    Ok(Some((number("generation")?, number("lease_revision")?)))
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response<BoxBody> {
@@ -1245,8 +1265,30 @@ where
     // Every name-addressed route takes the caller's `{pool, inc}` (T4.12) and refuses a stale one (T4.13): one gate, before any handler. The
     // PUT is the exception: its intent decides what the record must be (`create_or_attach_volume`). A purge also runs for a head that is
     // absent (an earlier purge finished) or `Purging` (it resumes): only a stale record is refused there.
+    // A retirement with no inc is a conditional write on a missing key only, never permission to delete.
+    let mut missing_pool = None;
+    let retire = if method == Method::DELETE && matches!(path_parts.as_slice(), ["api", "exports", _]) {
+        match retirement(&uri) {
+            Ok(Some(token)) => {
+                let q = record_query(&uri);
+                if q.inc.is_none() {
+                    if q.expect_inc.is_some() || q.expect_ver.is_some() {
+                        return Ok(error_response(StatusCode::BAD_REQUEST, "a conditional purge requires an incarnation"));
+                    }
+                    missing_pool = match q.pool() {
+                        Ok(pool) => Some(pool),
+                        Err(resp) => return Ok(resp),
+                    };
+                }
+                Some(token)
+            }
+            Ok(None) => None,
+            Err(resp) => return Ok(resp),
+        }
+    } else { None };
     let mut record: Option<(String, u128)> = None;
     if let ["api", "exports", name, rest @ ..] = path_parts.as_slice()
+        && missing_pool.is_none()
         && !(method == Method::PUT && rest.is_empty())
         && !cfg!(feature = "mut_gate_skips_pool")
     {
@@ -1542,15 +1584,21 @@ where
                 Ok(b) => b.to_bytes(),
                 Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string())),
             };
-            let mode = match serde_json::from_slice::<FlushModeRequest>(&body) {
-                Ok(r) => r.mode,
+            let FlushModeRequest { mode, generation } = match serde_json::from_slice::<FlushModeRequest>(&body) {
+                Ok(r) => r,
                 Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {e}"))),
             };
             let router = Arc::clone(&router);
             let name = name.to_string();
             // Run to completion if the client goes away, so the live mode does not stay behind a head already written.
-            match tokio::spawn(async move { router.set_flush_mode(&name, mode).await.map_err(|e| (name, e)) }).await {
-                Ok(Ok(())) => json_response(StatusCode::OK, &ApiResponse::success(format!("flush mode is {}", mode.as_str()))),
+            match tokio::spawn(async move { router.set_flush_mode_at(&name, mode, generation, record).await.map_err(|e| (name, e)) }).await {
+                Ok(Ok(())) => {
+                    let mut response = json_response(StatusCode::OK, &ApiResponse::success(format!("flush mode is {}", mode.as_str())));
+                    if let Some(n) = generation {
+                        response.headers_mut().insert("x-glidefs-flush-generation", n.to_string().parse().expect("decimal header"));
+                    }
+                    response
+                }
                 Ok(Err((_, e @ RouterError::Resizing(_)))) => resize_retry_response(&e),
                 Ok(Err((name, e))) => refusal(&name, e),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("flush-mode task failed: {e}")),
@@ -1816,7 +1864,7 @@ where
                 return Ok(held_response(name));
             };
             let token = request_token(&req);
-            let pool = record.as_ref().map(|r| r.0.as_str()).unwrap_or(name);
+            let pool = record.as_ref().map(|r| r.0.as_str()).or(missing_pool.as_deref()).unwrap_or(name);
             // `expect_ver`: a purge on the caller's earlier read of the head (instd's staging eviction). 409 `expect_mismatch:` leaves the head alone.
             let rq = record_query(&uri);
             let expect = match (rq.expect_ver.as_deref(), rq.expect_inc.as_deref()) {
@@ -1827,13 +1875,15 @@ where
                 },
                 _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
             };
-            let removed = if purge {
+            let removed = if let Some((generation, lease_revision)) = retire {
+                router.retire_export(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
+            } else if purge {
                 let (generation, lease_revision) = token.unwrap_or_default();
                 router.purge_releasing(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
             } else {
                 router.release_export(name, record.as_ref().map(|r| r.0.as_str()), record.as_ref().map(|r| r.1), token).await
             };
-            match removed {
+            let mut response = match removed {
                 Ok(0) => json_response(
                     StatusCode::OK,
                     &ApiResponse::success(format!("Export '{}' removed", name)),
@@ -1845,7 +1895,11 @@ where
                     json_response(StatusCode::OK, &body)
                 }
                 Err(e) => refusal(name, e),
+            };
+            if retire.is_some() && response.status().is_success() {
+                response.headers_mut().insert("x-glidefs-retired", hyper::header::HeaderValue::from_static("1"));
             }
+            response
         }
 
         // HEAD /api/manifests/{s3_prefix}/{name} - Check manifest existence
@@ -2857,6 +2911,61 @@ mod tests {
         router.drain_export("vol1").await.unwrap();
         assert_eq!(dirty(&router).await, 0);
         assert_eq!(request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_flush_mode_generation_survives_resize_and_rejects_delayed_switches() {
+        let (temp, store) = (TempDir::new().unwrap(), memory());
+        let router = flush_mode_volume(&temp, store.clone(), AUTO_5).await;
+        let uri = "/api/exports/vol1/flush-mode";
+        let mode = r#"{"mode":"manual","generation":7}"#;
+        let reply = request(&router, Method::POST, uri, Some(mode)).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["x-glidefs-flush-generation"], "7");
+        assert_eq!(resize(&router, BIG).await.0, StatusCode::OK);
+        let after = head_def(&store).await;
+        assert_eq!(after.0.as_deref(), Some("manual"));
+        assert_eq!(switch(&router, mode).await.0, StatusCode::OK);
+        for late in [r#"{"mode":"auto","generation":6}"#, r#"{"mode":"auto","generation":7}"#, TO_AUTO] {
+            let reply = request(&router, Method::POST, uri, Some(late)).await;
+            assert_eq!(reply.status(), StatusCode::CONFLICT);
+            assert_eq!(reply.headers()["x-glidefs-flush-stale"], "1");
+        }
+        assert_eq!(head_def(&store).await, after, "replays and refusals do not write");
+        assert_eq!(switch(&router, r#"{"mode":"auto","generation":8}"#).await.0, StatusCode::OK);
+        assert_eq!(head_def(&store).await.0.as_deref(), Some("auto"));
+    }
+
+    #[tokio::test]
+    async fn a_retired_name_requires_a_new_birth_after_missing_and_present_purges() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let name = "/api/exports/vol1";
+        let retire = format!("{name}?pool=vol1&purge=true&retire=true&generation=1&lease_revision=1");
+        for _ in 0..2 {
+            let reply = request_raw(&router, Method::DELETE, &retire, None).await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["x-glidefs-retired"], "1");
+        }
+        let late = request(&router, Method::PUT, name, Some(SMALL)).await;
+        assert_eq!(late.status(), StatusCode::CONFLICT);
+        assert_eq!(late.headers()["x-glidefs-birth-fenced"], "1");
+        let successor = r#"{"size_gb":0.01,"generation":1,"lease_revision":2}"#;
+        let created = request(&router, Method::PUT, name, Some(successor)).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let inc = body_json(created).await["inc"].as_str().unwrap().to_owned();
+        let next = retire.replace("revision=1", "revision=2");
+        let race = request_raw(&router, Method::DELETE, &next, None).await;
+        assert_eq!(race.status(), StatusCode::CONFLICT);
+        assert_eq!(race.headers()["x-glidefs-retire-raced"], "1");
+        for _ in 0..2 {
+            let reply = request_raw(&router, Method::DELETE, &format!("{next}&inc={inc}"), None).await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["x-glidefs-retired"], "1");
+        }
+        let late = request(&router, Method::PUT, name, Some(successor)).await;
+        assert_eq!(late.status(), StatusCode::CONFLICT);
+        assert_eq!(late.headers()["x-glidefs-birth-fenced"], "1");
     }
 
     #[tokio::test]

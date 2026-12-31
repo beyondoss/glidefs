@@ -199,8 +199,9 @@ pub enum FreshEvent {
     /// it (an attach renamed it, a clear or a rollback dropped it, an earlier restamp landed unanswered) has nothing left to restamp, and neither has
     /// a writer the fence refuses. Every refusal therefore means "not owed" ([`lemma_an_owed_restamp_is_admitted`]).
     Restamp { inc: u128, held: u128, mark: u128, since: u64 },
-    /// The purge claim: `Purging`, token `MAX`.
-    Claim { inc: u128 },
+    /// The purge claim: `Purging`, token `MAX`. A retirement binds its floor into the definition id in this same CAS,
+    /// so even an unnumbered recovery of the claim must preserve it.
+    Claim { inc: u128, retired_def: Option<u128> },
     /// Owns `def`; the held token only has to pass the fence.
     Resize { inc: u128, held: u128, def: u128 },
 }
@@ -255,7 +256,7 @@ pub open spec fn ev_inc_o(ev: OwnedEvent) -> u128 {
 pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
     match ev {
         FreshEvent::Seize { inc, .. } => inc,
-        FreshEvent::Claim { inc } => inc,
+        FreshEvent::Claim { inc, .. } => inc,
         FreshEvent::Resize { inc, .. } => inc,
         FreshEvent::Clear { inc, .. } => inc,
         FreshEvent::Rollback { inc, .. } => inc,
@@ -297,7 +298,7 @@ pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
 pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
     match ev {
         FreshEvent::Seize { tok, holder, class, mark, .. } => FreshEvent::Seize { inc, tok, holder, class, mark },
-        FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
+        FreshEvent::Claim { retired_def, .. } => FreshEvent::Claim { inc, retired_def },
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
         FreshEvent::Clear { held, .. } => FreshEvent::Clear { inc, held },
         FreshEvent::Rollback { mark, since, .. } => FreshEvent::Rollback { inc, mark, since },
@@ -511,10 +512,11 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         ..pred
                     }, pred.ver))
             },
-            FreshEvent::Claim { .. } => if pred.life != Life::Live && !cfg!(feature = "mut_claim_admitted_on_creating") {
+            FreshEvent::Claim { retired_def, .. } => if pred.life != Life::Live && !cfg!(feature = "mut_claim_admitted_on_creating") {
                 Err(Refusal::BadLife)
             } else {
-                Ok(mk_checked(Head { ver: (pred.ver + 1) as u64, tok: TOK_MAX, life: Life::Purging, ..pred }, pred.ver))
+                let def = match retired_def { None => pred.def, Some(d) => d };
+                Ok(mk_checked(Head { ver: (pred.ver + 1) as u64, tok: TOK_MAX, life: Life::Purging, def, ..pred }, pred.ver))
             },
             FreshEvent::Resize { held, def, .. } => match fence_spec(pred, held) {
                 Some(r) => Err(r),
@@ -1110,7 +1112,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 })
             },
         },
-        FreshEvent::Claim { inc } => match gate(pred, if cfg!(feature = "mut_claim_ignores_inc") { pred.inc } else { *inc }) {
+        FreshEvent::Claim { inc, retired_def } => match gate(pred, if cfg!(feature = "mut_claim_ignores_inc") { pred.inc } else { *inc }) {
             Some(x) => Err(x),
             None => if !life_eq(pred.life, Life::Live) && !cfg!(feature = "mut_claim_admitted_on_creating") {
                 Err(Refusal::BadLife)
@@ -1125,7 +1127,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         ver: pred.ver + 1,
                         tok: TOK_MAX,
                         life: Life::Purging,
-                        def: pred.def,
+                        def: match retired_def { None => pred.def, Some(d) => if cfg!(feature = "mut_claim_drops_retirement") { pred.def } else { *d } },
                         published: pred.published,
                         cut_hw: pred.cut_hw,
                         indexed: pred.indexed,
@@ -1590,7 +1592,8 @@ pub proof fn thm_step_keeps_unowned_fields_fresh(pred: Head, ev: FreshEvent)
         !(ev is Claim) ==> made_f(pred, ev).life == pred.life,
         !(ev is Seize || ev is Claim || ev is Rollback) ==> made_f(pred, ev).tok == pred.tok,
         ev is Rollback ==> made_f(pred, ev).tok == pred.tok + 1,
-        !(ev is Resize) ==> made_f(pred, ev).def == pred.def,
+        !(ev is Resize || (ev is Claim && ev->Claim_retired_def is Some)) ==> made_f(pred, ev).def == pred.def,
+        ev is Claim && ev->Claim_retired_def is Some ==> made_f(pred, ev).def == ev->Claim_retired_def->Some_0,
         made_f(pred, ev).indexed == pred.indexed,
         ev is Seize ==> made_f(pred, ev).tok == ev_held_f(ev),
         ev is Claim ==> made_f(pred, ev).tok == TOK_MAX && made_f(pred, ev).life == Life::Purging,
@@ -2290,8 +2293,8 @@ pub proof fn lemma_a_claim_then_delete_removes_the_head(pred: Head, held: u128)
         pred.ver < u64::MAX,
         pred.life == Life::Live,
     ensures
-        step_fresh_spec(pred, FreshEvent::Claim { inc: pred.inc }) is Ok,
-        delete_spec(made_f(pred, FreshEvent::Claim { inc: pred.inc }), pred.inc, held, false) is Ok,
+        step_fresh_spec(pred, FreshEvent::Claim { inc: pred.inc, retired_def: None }) is Ok,
+        delete_spec(made_f(pred, FreshEvent::Claim { inc: pred.inc, retired_def: None }), pred.inc, held, false) is Ok,
         (pred.cut_hw == 0 && !pred.indexed && held >= pred.tok) ==> delete_spec(pred, pred.inc, held, true) is Ok,
 {
 }

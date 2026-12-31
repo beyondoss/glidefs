@@ -9,6 +9,11 @@ description = "GlideFS's pure decision kernels: no I/O, no clock, proven with Ve
 name = "glidefs_kernels"
 
 [features]
+# Negative controls for the order at the head store CAS.
+mut_flush_order_ignored = []
+mut_reopen_retired_head = []
+mut_retired_floor_lost = []
+mut_claim_drops_retirement = []
 # `Gc::new_one_pass`: a pass collector without the s5.2 two-pass margin. For models and kernel tests; production never enables it.
 gc_one_pass = []
 # `mut_gc_new_without_margin`: `Gc::new` has the margin off, so production gets the one-pass rule (red: `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`).

@@ -178,7 +178,7 @@ fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost
     }
     let f = [
         FreshEvent::Seize { inc: 8, tok: 11, holder: 0, class: Class::Instance, mark: 0 },
-        FreshEvent::Claim { inc: 8 },
+        FreshEvent::Claim { inc: 8, retired_def: None },
         FreshEvent::Resize { inc: 8, held: 10, def: 1 },
     ];
     for e in f {
@@ -192,7 +192,7 @@ fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost
 #[test]
 fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating() {
     let h = head();
-    let claim = ok(step_fresh(&fresh(&h), &FreshEvent::Claim { inc: INC }));
+    let claim = ok(step_fresh(&fresh(&h), &FreshEvent::Claim { inc: INC, retired_def: None }));
     let p = *claim.head();
     assert_eq!((p.life, p.tok, p.ver), (Life::Purging, TOK_MAX, 6));
     assert_eq!(claim.cond(), 5);
@@ -202,14 +202,14 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
     }
     for e in [
         FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 },
-        FreshEvent::Claim { inc: INC },
+        FreshEvent::Claim { inc: INC, retired_def: None },
         FreshEvent::Resize { inc: INC, held: 10, def: 1 },
     ] {
         assert_eq!(step_fresh(&fresh(&p), &e), Err(Refusal::Purging), "{e:?}");
     }
     assert_eq!(step_owned(&attach(&h), &OwnedEvent::Live { inc: INC }), Err(Refusal::BadLife));
     let c = Head { life: Life::Creating, ..h };
-    assert_eq!(step_fresh(&fresh(&c), &FreshEvent::Claim { inc: INC }), Err(Refusal::BadLife), "a Creating head is not claimed");
+    assert_eq!(step_fresh(&fresh(&c), &FreshEvent::Claim { inc: INC, retired_def: None }), Err(Refusal::BadLife), "a Creating head is not claimed");
     assert_eq!(ok(step_owned(&attach(&c), &OwnedEvent::Live { inc: INC })).head().life, Life::Live);
 }
 
@@ -227,7 +227,7 @@ fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
     let h = Head { cut_hw: 2, indexed: false, ..head() };
     for e in [
         FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 },
-        FreshEvent::Claim { inc: INC },
+        FreshEvent::Claim { inc: INC, retired_def: None },
         FreshEvent::Resize { inc: INC, held: 10, def: 5 },
     ] {
         let g = *ok(step_fresh(&fresh(&h), &e)).head();
@@ -437,7 +437,8 @@ fn every_admitted_write_keeps_the_invariants() {
                             ];
                             let fresh_evs = [
                                 FreshEvent::Seize { inc: INC, tok: held, holder: 0, class: Class::Instance, mark: 0 },
-                                FreshEvent::Claim { inc: INC },
+                                FreshEvent::Claim { inc: INC, retired_def: None },
+                                FreshEvent::Claim { inc: INC, retired_def: Some(99) },
                                 FreshEvent::Resize { inc: INC, held, def: 1 },
                             ];
                             let mut results: Vec<(Option<&OwnedEvent>, Option<&FreshEvent>, Checked)> = vec![];
@@ -464,7 +465,9 @@ fn every_admitted_write_keeps_the_invariants() {
                                     if !matches!(e, FreshEvent::Seize { .. } | FreshEvent::Claim { .. }) {
                                         assert_eq!(g.tok, h.tok, "{e:?} never raises the fence");
                                     }
-                                    if !matches!(e, FreshEvent::Resize { .. }) {
+                                    if let FreshEvent::Claim { retired_def: Some(id), .. } = e {
+                                        assert_eq!(g.def, *id);
+                                    } else if !matches!(e, FreshEvent::Resize { .. }) {
                                         assert_eq!(g.def, h.def);
                                     }
                                     assert_eq!(g.indexed, h.indexed);

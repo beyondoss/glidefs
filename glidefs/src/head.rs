@@ -28,6 +28,9 @@
 //! that `gc_pass` collects like a pack. A read of a spilled head ([`HeadRegister::read`]) GETs the `m/` and checks it against the id; a 404
 //! is `ddb_meta::after_404` (s9.6): the head is read again, and the spill is [`Error::LineageLost`] only if the current head still names it.
 //! [`HeadRegister::read_raw`] leaves the spill unread: the collector reads it as a `gc_pass` step of its own.
+mod order;
+use order::{Change, Order};
+pub(crate) use order::Retire;
 use crate::metastore::{self, Failure, MetaStore};
 use bytes::{BufMut, Bytes, BytesMut};
 use glidefs_kernels::ddb_meta::{Form, HeadNow, Spill, after_404, manifest_form};
@@ -117,6 +120,7 @@ impl Decided<std::convert::Infallible> {
 /// What a head carries besides the kernel's scalars: the definition (`ExportConfig` bytes) and the GLVM manifest (inline, or named by `spill`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Body {
+    pub(crate) order: Order,
     pub def: Bytes,
     pub manifest: Bytes,
     /// The key of the `m/` object a spilled head names (UTF-8); empty for an inline head. A head object of a spill holds this where an inline head
@@ -291,9 +295,11 @@ fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
 pub fn encode(h: &Head, body: &Body) -> Bytes {
     // A head that names a spill carries the key of its `m/` where an inline head carries the manifest: the manifest is the `m/` object's.
     let manifest: &[u8] = if matches!(h.manifest, Manifest::Spill(_)) { &body.spill } else { &body.manifest };
-    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + body.def.len() + manifest.len());
+    let def_len = body.order.prefix_len() + body.def.len();
+    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + def_len + manifest.len());
     b.extend_from_slice(&put_wire(h));
-    b.put_u32(body.def.len() as u32);
+    b.put_u32(def_len as u32);
+    body.order.write(&mut b);
     b.extend_from_slice(&body.def);
     b.extend_from_slice(manifest);
     b.freeze()
@@ -353,8 +359,9 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
     if content_id(&def) != fresh.head().def {
         return Err(bad("definition is not the one the head names"));
     }
+    let (order, def) = Order::decode(key, def)?;
     let body = match fresh.head().manifest {
-        Manifest::Inline(id) if id == content_id(&tail) => Body { def, manifest: tail, spill: Bytes::new() },
+        Manifest::Inline(id) if id == content_id(&tail) => Body { order, def, manifest: tail, spill: Bytes::new() },
         Manifest::Inline(_) => return Err(bad("manifest is not the one the head names")),
         // The tail of a spilled head is the key of its `m/`, which must end in the id it names (`.{cid}`, the id's high 64 bits).
         Manifest::Spill(id) => {
@@ -362,7 +369,7 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
             if !named {
                 return Err(bad("a spilled head's key is not the m/ its id names"));
             }
-            Body { def, manifest: Bytes::new(), spill: tail }
+            Body { order, def, manifest: Bytes::new(), spill: tail }
         }
     };
     Ok((fresh, body))
@@ -404,6 +411,12 @@ impl HeadStore for Io<'_> {
 
     async fn read(&self) -> Result<Option<Fresh>> {
         let Some(v) = self.store.get(self.key).await? else { return Ok(None) };
+        if let Some(Retire(through)) = Retire::decode(self.key, &v.value)? {
+            // A marker is no head. Only a birth may use its ETag (zero is not a live head version).
+            let order = Order::retired(through);
+            self.seen.lock().expect("seen").push((0, v.etag, Body { order, ..Body::default() }));
+            return Ok(None);
+        }
         let (fresh, body) = decode(self.key, &v.value)?;
         self.seen.lock().expect("seen").push((fresh.head().ver, v.etag, body));
         Ok(Some(fresh))
@@ -416,7 +429,8 @@ impl HeadStore for Io<'_> {
             self.seen.lock().expect("seen").push((ver, etag, self.send.clone()));
             Cas::Applied
         };
-        let r = if c.cond() == 0 {
+        // A create normally uses If-None-Match. Only replacing a retirement uses the ETag of the marker.
+        let r = if c.cond() == 0 && self.send.order.through.is_none() {
             match self.store.create(self.key, bytes).await {
                 Ok(metastore::Created::Created(e)) => Ok(applied(e)),
                 Ok(metastore::Created::AlreadyExists | metastore::Created::DeletedConcurrently) => Ok(Cas::Refused),
@@ -617,6 +631,8 @@ pub enum Created {
     /// The create did not apply and the name is absent now: it was removed while the create was in flight (S3's create-only 409), or the
     /// write got no answer and did not land.
     DeletedConcurrently,
+    /// The name was retired at this or a newer token. This create cannot ever land.
+    Retired,
 }
 
 /// A writer's hold on a head: `V_own` and `V_a` (s2.3) and the etag and body of `V_own`. Commits through one handle are serialized.
@@ -690,7 +706,7 @@ impl HeadRegister {
         self
     }
 
-    /// The name of every volume that has a head here, in no order (`list` is complete, C8: a failed listing is an error, never a short answer).
+    /// Candidate names, including retirements. Only a successful read counts as a head (`list` is complete, C8: a failed listing is an error, never a short answer).
     pub async fn names(&self) -> Result<Vec<String>> {
         let keys = self.store.list("h").await?;
         Ok(keys.iter().filter_map(|k| k.rsplit_once('/').map(|(_, name)| name.to_string())).collect())
@@ -773,9 +789,19 @@ impl HeadRegister {
             self.spills.write_m(&at, &manifest).await?;
             spill = Bytes::from(at.into_bytes());
         }
-        let body = Body { def, manifest, spill };
-        let io = Io::new(&*self.store, &key, vec![], body.clone());
-        match hk::write(&io, &c).await? {
+        let mut body = Body { def, manifest, spill, ..Body::default() };
+        let mut io = Io::new(&*self.store, &key, vec![], body.clone());
+        let mut written = hk::write(&io, &c).await?;
+        if matches!(written, Written::Refused(None)) && let Some((etag, marker)) = io.version(0) {
+            let through = marker.order.through.expect("retired key");
+            let Some(grant) = glidefs_kernels::head_order::successor(through, tok) else { return Ok(Created::Retired) };
+            body.order.through = Some(grant.through());
+            let def = body.order.digest(&body.def);
+            let c = hk::create(vol_id(name), draw, 0, tok, life, def, named, who.id, who.class, mark).map_err(Error::Refused)?;
+            io = Io::new(&*self.store, &key, vec![(0, etag)], body.clone());
+            written = hk::write(&io, &c).await?;
+        }
+        match written {
             Written::Landed(o) => {
                 let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied create left no etag" })?;
                 let v_a = adopt(&fresh_of(o.head())).await;
@@ -885,7 +911,7 @@ impl HeadRegister {
     /// is a refused CAS (a 412 on the read's etag), so the decision is only ever applied to the version it was made on: [`Error::Raced`] for the
     /// caller to decide again, or [`Error::NotFound`] when the key is gone. With no `on`, a refused CAS is read again and the step re-run,
     /// bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
-    async fn fresh_write(&self, name: &str, on: Option<Read>, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
+    async fn fresh_write(&self, name: &str, on: Option<Read>, event: impl Fn(&Head, &mut Body) -> FreshEvent) -> Result<(Owned, String, Body)> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
@@ -901,12 +927,13 @@ impl HeadRegister {
                     (f, r)
                 }
             };
-            let c = hk::step_fresh(&f, &event(f.head())).map_err(Error::Refused)?;
-            let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            let mut body = r.body;
+            let c = hk::step_fresh(&f, &event(f.head(), &mut body)).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag)], body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key, why: "an applied write left no etag" })?;
-                    return Ok((o, etag, r.body));
+                    return Ok((o, etag, body));
                 }
                 Written::Refused(stored) => {
                     if decided {
@@ -925,16 +952,27 @@ impl HeadRegister {
     /// It names the incarnation the purge was issued for: a head of another incarnation (a redelivered purge of i1 meeting a re-created i2) is
     /// refused `Error::Refused(WrongIncarnation)`, loudly, and nothing is written.
     pub async fn claim(&self, name: &str, expected_inc: u128) -> Result<Claim> {
-        let (o, etag, _) = self.fresh_write(name, None, |_| FreshEvent::Claim { inc: expected_inc }).await?;
-        Ok(Claim { key: key_of(name), owned: o, etag })
+        let (o, etag, body) = self.fresh_write(name, None, |_, _| FreshEvent::Claim { inc: expected_inc, retired_def: None }).await?;
+        Ok(Claim { key: key_of(name), owned: o, etag, through: body.order.through })
     }
 
     /// [`Self::claim`] on the read the caller decided on (`on`, from [`Self::read`]): no second GET. The head has moved since ([`Error::Raced`])
     /// means the decision is stale: the CAS on the read's etag is refused and nothing is written. One attempt, never re-read: the caller reads
     /// the holder again.
     pub async fn claim_at(&self, name: &str, on: Read) -> Result<Claim> {
-        let (o, etag, _) = self.fresh_write(name, Some(on), |h| FreshEvent::Claim { inc: h.inc }).await?;
-        Ok(Claim { key: key_of(name), owned: o, etag })
+        self.claim_for(name, on, None).await
+    }
+
+    /// On the slow path the claim can outlive this process. Seal any retirement into it at the same time as the claim.
+    pub(crate) async fn claim_for(&self, name: &str, on: Read, retire: Option<Retire>) -> Result<Claim> {
+        let (o, etag, body) = self.fresh_write(name, Some(on), |h, body| {
+            let retired_def = retire.map(|r| {
+                body.order.through = glidefs_kernels::head_order::after_delete(body.order.through, Some(r.0));
+                body.order.digest(&body.def)
+            });
+            FreshEvent::Claim { inc: h.inc, retired_def }
+        }).await?;
+        Ok(Claim { key: key_of(name), owned: o, etag, through: body.order.through })
     }
 
     /// `W-rollback` (bug 22): the operator accepts that the acknowledged writes of the attach `(mark, since)` names (the refusal's) are gone. Clears the mark and counts the
@@ -942,7 +980,7 @@ impl HeadRegister {
     /// [`hk::Refusal::NoMark`] (as `Error::Refused`) when the head holds no mark: nothing to accept, nothing written. [`hk::Refusal::MarkMoved`]
     /// when another attach's mark stands: nothing written. Decided on every read, a lost CAS's re-read included.
     pub async fn rollback(&self, name: &str, mark: u128, since: u64) -> Result<u64> {
-        let (o, _, _) = self.fresh_write(name, None, |h| FreshEvent::Rollback { inc: h.inc, mark, since }).await?;
+        let (o, _, _) = self.fresh_write(name, None, |h, _| FreshEvent::Rollback { inc: h.inc, mark, since }).await?;
         Ok(o.head().rollbacks)
     }
 
@@ -969,13 +1007,17 @@ impl HeadRegister {
         if r.head().inc != expected_inc && !cfg!(feature = "mut_resume_claim_ignores_inc") {
             return Err(Error::Refused(hk::Refusal::WrongIncarnation));
         }
-        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag.clone() }))
+        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag.clone(), through: r.body.order.through }))
     }
 
     /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).
     pub async fn delete_claimed(&self, claim: &Claim, expected_inc: u128, held: u128) -> Result<bool> {
+        self.remove_claimed(claim, expected_inc, held, None).await
+    }
+
+    pub(crate) async fn remove_claimed(&self, claim: &Claim, expected_inc: u128, held: u128, retire: Option<Retire>) -> Result<bool> {
         hk::delete_owned(&claim.owned, expected_inc, held).map_err(Error::Refused)?;
-        self.delete_at(&claim.key, &claim.etag, expected_inc).await
+        delete_at_on(&*self.store, &claim.key, &claim.etag, expected_inc, claim.through, retire).await
     }
 
     /// `W-delete` of a head with nothing to clean (`cut_hw == 0`, not indexed), on the read's version. `Ok(false)`: the head moved (left).
@@ -983,15 +1025,19 @@ impl HeadRegister {
         check_name(name)?;
         let r = self.read(name).await?.ok_or(Error::NotFound)?;
         hk::delete_fresh(&r.fresh, expected_inc, held).map_err(Error::Refused)?;
-        self.delete_at(&key_of(name), &r.etag, expected_inc).await
+        delete_at_on(&*self.store, &key_of(name), &r.etag, expected_inc, r.body.order.through, None).await
     }
 
     /// [`Self::delete_clean`] on the read the caller decided on (`on`): no GET. `hk::delete_fresh` on `on.fresh`, then the delete on `on.etag`, so a head that
     /// moved since is `Ok(false)` with nothing written (a conditional purge, `expect`).
     pub async fn delete_clean_at(&self, name: &str, on: &Read, expected_inc: u128, held: u128) -> Result<bool> {
         check_name(name)?;
+        self.remove_clean_at(name, on, expected_inc, held, None).await
+    }
+
+    pub(crate) async fn remove_clean_at(&self, name: &str, on: &Read, expected_inc: u128, held: u128, retire: Option<Retire>) -> Result<bool> {
         hk::delete_fresh(&on.fresh, expected_inc, held).map_err(Error::Refused)?;
-        self.delete_at(&key_of(name), &on.etag, expected_inc).await
+        delete_at_on(&*self.store, &key_of(name), &on.etag, expected_inc, on.body.order.through, retire).await
     }
 
     /// The collector's delete of a stale `Creating` head: the head at `name` must still be the one the collector judged (the same incarnation and
@@ -1005,21 +1051,17 @@ impl HeadRegister {
             return Ok(false);
         }
         hk::delete_fresh(&r.fresh, inc, h.tok).map_err(Error::Refused)?;
-        self.delete_at(&key_of(name), &r.etag, inc).await
+        delete_at_on(&*self.store, &key_of(name), &r.etag, inc, r.body.order.through, None).await
     }
 
-    /// `delete_if` at `etag`. An ambiguous answer is read again and decided by `head_kernel::reread`: absent is deleted; another incarnation stands
-    /// (`false`, left); the same incarnation at the same etag means the delete did not apply, so it is tried again (bounded); at another etag, left.
-    async fn delete_at(&self, key: &str, etag: &str, inc: u128) -> Result<bool> {
-        delete_at_on(&*self.store, key, etag, inc).await
-    }
 }
 
-/// [`HeadRegister::delete_at`] on any store: the one delete of a head, whoever holds the version.
-async fn delete_at_on(store: &dyn MetaStore, key: &str, etag: &str, inc: u128) -> Result<bool> {
+/// Every head removal is conditional on the exact tag previously admitted. An explicit retirement
+/// replaces the head directly. After an ambiguous reply only the original tag can be tried again.
+async fn delete_at_on(store: &dyn MetaStore, key: &str, etag: &str, inc: u128, floor: Option<u128>, retire: Option<Retire>) -> Result<bool> {
     let mut tries = 0u32;
     loop {
-        match store.delete_if(key, etag).await {
+        match order::remove(store, key, etag, floor, retire).await {
             Ok(done) => return Ok(done),
             Err(Failure::Ambiguous(_)) => {}
             Err(e) => return Err(e.into()),
@@ -1045,6 +1087,7 @@ async fn delete_at_on(store: &dyn MetaStore, key: &str, etag: &str, inc: u128) -
 
 /// The purge's own claim version.
 pub struct Claim {
+    through: Option<u128>,
     key: String,
     owned: Owned,
     etag: String,
@@ -1062,13 +1105,17 @@ impl HeadHandle {
     /// DELETE is conditional on `V_own`'s etag, so a head that moved since (a seize, a commit, another node's purge) is `Ok(false)` with nothing deleted: the caller
     /// reads the head and decides again. The handle's lock is held across the delete, so no commit of this writer interleaves.
     pub async fn delete_held(&self, expected_inc: u128, ver: u64) -> Result<bool> {
+        self.remove_held(expected_inc, ver, None).await
+    }
+
+    pub(crate) async fn remove_held(&self, expected_inc: u128, ver: u64, retire: Option<Retire>) -> Result<bool> {
         let st = self.st.lock().await;
         let h = st.v_own.head();
         if h.ver != ver || !st.sent.is_empty() {
             return Ok(false);
         }
         hk::delete_owned(&st.v_own, expected_inc, h.tok).map_err(Error::Refused)?;
-        delete_at_on(&*self.store, &self.key, &st.etag, expected_inc).await
+        delete_at_on(&*self.store, &self.key, &st.etag, expected_inc, st.body.order.through, retire).await
     }
 
     /// The head this writer holds now (`V_own`) and its body.
@@ -1215,7 +1262,7 @@ impl HeadHandle {
                 Err(hk::Refusal::OutsideSlot) => return Err(Error::SlotLost(Box::new(self.held_read(&st).await?))),
                 Err(r) => return Err(Error::Refused(r)),
             };
-            let mut man = Body { def: st.body.def.clone(), manifest: req.manifest.clone(), spill: Bytes::new() };
+            let mut man = Body { order: st.body.order, def: st.body.def.clone(), manifest: req.manifest.clone(), spill: Bytes::new() };
             if form == Form::Spill {
                 // The `m/` first, then the head that names it: a head never names a missing `m/`. A failed PUT is an error and nothing is named; a CAS
                 // that then loses leaves an orphan `m/` the collector deletes like a pack.
@@ -1281,6 +1328,15 @@ impl HeadHandle {
     /// `W-resize`: the new definition. Conditioned on a fresh read (a resize owns only `def`); when that read is this writer's own version, the
     /// written head is adopted, otherwise the next commit rebases over it.
     pub async fn resize(&self, held: u128, def: Bytes) -> Result<()> {
+        self.edit(held, Change::Resize(def)).await.map(|_| ())
+    }
+
+    /// A rejected command changes neither the live mode nor the head. A repeat repairs the live mode after a lost answer.
+    pub(crate) async fn set_mode(&self, held: u128, mode: crate::config::FlushMode, generation: Option<u64>) -> Result<Option<Bytes>> {
+        self.edit(held, Change::Flush(mode, generation)).await
+    }
+
+    async fn edit(&self, held: u128, change: Change) -> Result<Option<Bytes>> {
         let mut st = self.st.lock().await;
         let mut tries = 0u32;
         loop {
@@ -1289,8 +1345,13 @@ impl HeadHandle {
             let r = io.last_read(&f)?;
             self.observe(&mut st, &f, r.clone(), held).await?;
             let inc = st.v_own.head().inc;
-            let c = hk::step_fresh(&f, &FreshEvent::Resize { inc, held, def: content_id(&def) }).map_err(Error::Refused)?;
-            let body = Body { def: def.clone(), ..r.body.clone() };
+            let Some(body) = change.apply(&self.key, &r.body)? else { return Ok(None) };
+            let def = body.order.digest(&body.def);
+            let c = hk::step_fresh(&f, &FreshEvent::Resize { inc, held, def }).map_err(Error::Refused)?;
+            let applied = body.def.clone();
+            if matches!(change, Change::Flush(..)) && body.order == r.body.order && body.def == r.body.def {
+                return Ok(Some(applied));
+            }
             let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
@@ -1298,7 +1359,7 @@ impl HeadHandle {
                         let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied resize left no etag" })?;
                         st.own(o, etag, body);
                     }
-                    return Ok(());
+                    return Ok(Some(applied));
                 }
                 Written::Refused(_) => {
                     tries += 1;
