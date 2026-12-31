@@ -125,6 +125,7 @@ mut_child_live_before_recheck	y	kernels	-
 mut_cid_no_domain	y	glidefs:a_content_id_is_domain_separated_by_the_pack_format_version	-
 mut_claim_admitted_on_creating	y	kernels	head_kernel
 mut_claim_collision_taken_back	y	kernels	-
+mut_claim_drops_retirement	y	kernels	head_kernel
 mut_claim_ignores_inc	y	kernels	head_kernel
 mut_claim_own_landed_refused	y	kernels	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
@@ -286,6 +287,7 @@ mut_fast_path_with_cut_hw	y	kernels	-
 mut_marker_before_any_cut	y	kernels+glidefs:test_a_purge_leaves_no_closed_marker_of_a_volume_never_cut	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_fence_decides_on_stale_read	y	kernels+glidefs:a_reattach_at_a_higher_lease_is_not_refused_its_own_mark+models:h6_a_wake_attaches_twice_and_is_never_refused	-
+mut_flush_order_ignored	y	kernels	head_order
 mut_flush_unwritten	-	kernels+glidefs:a_flush_waits_for_the_file_write	-
 mut_fork_copies_creating_snapshot_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
 mut_fork_copies_creating_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
@@ -555,6 +557,7 @@ mut_reissue_delete_on_retry	y	kernels+glidefs:a_retry_after_an_unreleased_delete
 mut_release_before_late_register_returns	y	kernels+glidefs:ublk_reserve_a_late_register_holds_its_name_until_it_returns	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_remove_tree_stat_error_is_gone_today	-	glidefs:an_unstattable_tree_is_an_error_not_gone	-
+mut_reopen_retired_head	y	kernels	head_order
 mut_repair_over_s3_heads	y	kernels	-
 mut_report_refuses_an_indexed_cut	claimed	kernels	GATES-1
 mut_report_without_index	claimed	kernels	GATES-1
@@ -572,6 +575,7 @@ mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation
 mut_retired_dir_never_removed	y	kernels	-
 mut_retired_dir_unseen	y	kernels	-
 mut_retired_dirs_include_live	y	kernels	-
+mut_retired_floor_lost	y	kernels	head_order
 mut_retry_answers_bare_marker	y	kernels	-
 mut_retry_answers_lowest	y	kernels	-
 mut_rollback_deletes_other	-	kernels+glidefs:an_unanswered_fork_never_deletes_the_child_another_create_wrote	-

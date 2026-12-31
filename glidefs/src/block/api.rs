@@ -426,7 +426,10 @@ fn retirement(uri: &hyper::Uri) -> Result<Option<(u64, u64)>, Response<BoxBody>>
     if !["retire", "purge"].iter().all(|k| fields.get(*k).is_some_and(|v| v == "true")) {
         return Err(bad());
     }
-    let number = |k: &str| fields.get(k).and_then(|v| v.parse::<u64>().ok()).ok_or_else(bad);
+    let number = |k: &str| match fields.get(k).map(|v| v.parse::<u64>()) {
+        Some(Ok(n)) => Ok(n),
+        Some(Err(_)) | None => Err(bad()),
+    };
     Ok(Some((number("generation")?, number("lease_revision")?)))
 }
 
