@@ -787,6 +787,11 @@ mut_unknown_version_is_same = ["glidefs-kernels/mut_unknown_version_is_same"]
 # `head_kernel` mutants (kernels/Cargo.toml).
 mut_claim_admitted_on_creating = ["glidefs-kernels/mut_claim_admitted_on_creating"]
 mut_claim_ignores_inc = ["glidefs-kernels/mut_claim_ignores_inc"]
+mut_claim_drops_retirement = ["glidefs-kernels/mut_claim_drops_retirement"]
+# `head_order` mutants (kernels/Cargo.toml).
+mut_flush_order_ignored = ["glidefs-kernels/mut_flush_order_ignored"]
+mut_reopen_retired_head = ["glidefs-kernels/mut_reopen_retired_head"]
+mut_retired_floor_lost = ["glidefs-kernels/mut_retired_floor_lost"]
 mut_commit_accepts_fresh = ["glidefs-kernels/mut_commit_accepts_fresh"]
 mut_commit_conditions_on_fresh_read = ["glidefs-kernels/mut_commit_conditions_on_fresh_read"]
 mut_commit_elided_when_manifest_moved = ["glidefs-kernels/mut_commit_elided_when_manifest_moved"]
