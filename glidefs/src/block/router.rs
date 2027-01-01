@@ -4478,32 +4478,17 @@ impl ExportRouter {
         self.snapshot_export_owned(name, tag, None).await
     }
 
-    /// The response for an owned cut that already exists: its sequence, re-registered in the snapshot index.
+    /// The cut already checked or wrote its index under the flush lock.
+    /// An answer must never re-publish the entry after releasing that lock.
     async fn answer_owned_cut(
         &self,
         content_store: &ContentStore,
         name: &str,
-        pool: &str,
         tag: Option<&str>,
-        owner: Option<&str>,
         inc: u128,
         sequence: u64,
     ) -> Result<SnapshotResponse, RouterError> {
-        info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, sequence);
-        let parent = self.recorded_source(name, pool).await?;
-        let entry = SnapshotEntry {
-            id: snapshot_id.clone(),
-            pool: pool.to_string(),
-            volume: name.to_string(),
-            inc,
-            sequence,
-            label: tag.map(|t| t.to_string()),
-            parent,
-        };
-        self.save_snapshot_entry(&entry).await?;
-        // Persisted is what the store holds, not an assumption: the cut's manifest is there (a HEAD now) and its index entry was just saved
-        // (`snapshot_objects::snapshot_reported`, the same verdict a fresh cut reports through).
         let persisted = !matches!(
             content_store.head_snapshot_etag(name, inc, sequence).await.map_err(RouterError::ContentStore)?,
             crate::block::content_store::StoreHead::Absent
@@ -4570,7 +4555,7 @@ impl ExportRouter {
             let s = entry.value();
             (Arc::clone(&s.cache), Arc::clone(&s.content_store), Arc::clone(&s.volume_manifest))
         };
-        cache.close_owner(&content_store, &volume_manifest, owner).await.map_err(RouterError::Cache)
+        cache.close_owner(&content_store, &volume_manifest, &self.db_path, owner).await.map_err(RouterError::Cache)
     }
 
     async fn snapshot_export_owned_inner(
@@ -4617,7 +4602,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), inc, sequence).await;
+            return self.answer_owned_cut(&content_store, name, tag, inc, sequence).await;
         }
 
         if let Some(tag) = tag.filter(|t| *t != name) {
@@ -4645,7 +4630,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, inc, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, tag, inc, result.sequence).await;
         }
 
         info!(
@@ -11409,6 +11394,12 @@ mod tests {
         assert_eq!(again.sequence, cut.sequence);
         // Another tag is unaffected.
         router.snapshot_export_owned("fence-vol", None, Some("cap-other")).await.unwrap();
+        // An earlier cut crashed before publishing its index. Its data is stale now.
+        // The retry must neither serve that sequence nor allocate another one.
+        let id = crate::block::registry::snapshot_id("fence-vol", router.export_inc("fence-vol").unwrap(), cut.sequence);
+        router.object_store.delete(&router.index_snapshot_path(&id).unwrap()).await.unwrap();
+        let retry = router.snapshot_export_owned("fence-vol", None, Some("cap-done")).await;
+        assert!(matches!(retry, Err(RouterError::Cache(CacheError::OwnerClosed(_)))), "{retry:?}");
     }
 
     /// A relocated volume (the same store, a node with no local state file or WAL, so a write counter that restarts) cuts above every slot the
@@ -11496,12 +11487,9 @@ mod tests {
         let cs = Arc::clone(&router.exports.get("gc-vol").unwrap().value().content_store);
         let hold = crate::block::cut_hold::CutLock::new();
         router.close_snapshot_owner("gc-vol", "cap-a").await.unwrap();
-        // Fresh marker: kept at the real bound, removed at a zero bound.
-        assert_eq!(cs.gc_closed_owners(&hold.lock().await.hold(), "gc-vol", router.export_inc("gc-vol").unwrap(), glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await.unwrap(), 0);
+        // A fresh marker survives. The delayed-write fixture advances actual listing ages.
+        assert_eq!(cs.gc_closed_owners(&hold.lock().await.hold(), "test", "gc-vol", router.export_inc("gc-vol").unwrap()).await.unwrap(), 0);
         assert!(cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(cs.gc_closed_owners(&hold.lock().await.hold(), "gc-vol", router.export_inc("gc-vol").unwrap(), 0).await.unwrap(), 1);
-        assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         // The marker goes with its export.
         router.close_snapshot_owner("gc-vol", "cap-b").await.unwrap();
         cs.delete_all_snapshots("test", &cs.owner_markers_prefix("gc-vol", router.export_inc("gc-vol").unwrap())).await.unwrap();

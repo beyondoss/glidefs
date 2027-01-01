@@ -235,7 +235,9 @@ impl Collector {
                 let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("a LIST page answers a LIST") };
                 let mut c = self.feed(Obs::Page {
                     prefix: prefix.clone(),
-                    keys: keys.iter().map(|k| Listed { key: real(k), size: 0 }).collect(),
+                    // Exercise immediate eligibility here, even for the late-write races.
+                    // The kernel matrix checks the production age boundary separately.
+                    keys: keys.iter().map(|k| Listed { key: real(k), size: 0, age_secs: u64::MAX }).collect(),
                     next: next.as_ref().map(|_| vec![1u8]),
                 });
                 c.tok = next.clone();
