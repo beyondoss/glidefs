@@ -6117,11 +6117,42 @@ mod tests {
     /// `POST .../snapshot {"owner"}` is idempotent per owner and `GET .../snapshot-owners/{owner}` lists by it.
     #[tokio::test]
     async fn test_snapshot_owner_is_idempotent_and_listed() {
+        use futures::TryStreamExt;
         let temp = TempDir::new().unwrap();
-        let router = create_test_router(&temp).await;
-        request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = attached(&temp, store.clone()).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let issued = now - 1000 * (glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS as i64 + 1);
+        let held = serde_json::json!({"owner": "cap-old", "issued_at_ms": issued}).to_string();
 
-        let body = Some(r#"{"owner":"cap-1"}"#);
+        // The sender already issued the request, but it has never reached this server.
+        router.close_snapshot_owner("vol1", "cap-old").await.unwrap();
+        let closed: Vec<_> = store.list(None)
+            .try_filter(|m| std::future::ready(m.location.filename() == Some("closed")))
+            .try_collect().await.unwrap();
+        assert_eq!(closed.len(), 1);
+        store.delete(&closed[0].location).await.unwrap(); // the marker has aged out
+        let late = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&held)).await;
+        assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT, "an unread request started a cut after its owner was closed");
+        let no_clock = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(r#"{"owner":"cap-old"}"#)).await;
+        assert_eq!(no_clock.status(), StatusCode::BAD_REQUEST);
+        let future = serde_json::json!({"owner":"cap-old","issued_at_ms":u64::MAX}).to_string();
+        let invalid = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&future)).await;
+        assert_eq!(invalid.status(), StatusCode::REQUEST_TIMEOUT);
+
+        // A transport error must not turn a tagged cut into an anonymous one.
+        let info = router.get_export_info("vol1").await.unwrap();
+        let uri = format!("/api/exports/vol1/snapshot?pool={}&inc={}", info.pool, inc_hex(info.inc));
+        let broken = http_body_util::StreamBody::new(futures::stream::once(Box::pin(async {
+            Err::<hyper::body::Frame<Bytes>, _>(std::io::Error::other("body interrupted"))
+        })));
+        let req = Request::builder().method(Method::POST).uri(uri).body(broken).unwrap();
+        assert_eq!(handle_request(Arc::clone(&router), req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert!(router.list_export_snapshots("vol1").await.unwrap().is_empty());
+        assert!(router.list_export_snapshots_owned("vol1", Some("cap-old")).await.unwrap().is_empty());
+
+        let valid = serde_json::json!({"owner":"cap-1", "issued_at_ms": now}).to_string();
+        let body = Some(valid.as_str());
         let a = body_json(request(&router, Method::POST, "/api/exports/vol1/snapshot", body).await).await;
         let b = body_json(request(&router, Method::POST, "/api/exports/vol1/snapshot", body).await).await;
         assert_eq!(a["sequence"], b["sequence"], "the same owner's retry is one cut");
@@ -6131,7 +6162,7 @@ mod tests {
         let other = body_json(request(&router, Method::GET, "/api/exports/vol1/snapshot-owners/cap-2", None).await).await;
         assert_eq!(other, serde_json::json!([]));
 
-        let bad = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(r#"{"owner":"a/b"}"#)).await;
+        let bad = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&serde_json::json!({"owner":"a/b","issued_at_ms":now}).to_string())).await;
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -7501,7 +7532,7 @@ mod tests {
         };
         // Deep sleep's cut: owned, nothing dirty.
         store.reset();
-        let resp = request(&a, Method::POST, "/api/exports/golden/snapshot", Some(r#"{"owner": "sleep-1"}"#)).await;
+        let resp = request(&a, Method::POST, "/api/exports/golden/snapshot", Some(&serde_json::json!({"owner":"sleep-1","issued_at_ms":chrono::Utc::now().timestamp_millis()}).to_string())).await;
         assert_eq!(resp.status(), StatusCode::OK, "{}", store.table());
         let id = body_json(resp).await["snapshot_id"].as_str().unwrap().to_string();
         op(&mut got, "deep sleep cut (owned), nothing dirty");
