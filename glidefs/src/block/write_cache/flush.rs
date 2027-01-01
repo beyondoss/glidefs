@@ -3064,10 +3064,6 @@ impl WriteCache<Active> {
                     }
                 }
                 Next::PutSnapshot { slot } => {
-                    // A failed PUT is sent again after a doubling wait (100 ms, 200 ms).
-                    if cut.failed > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
-                    }
                     match self.put_cut_manifest(&hold, content_store, slot, manifest_bytes.clone()).await {
                         Ok(put) => {
                             acked_manifest = put.manifest;
@@ -3165,12 +3161,20 @@ impl WriteCache<Active> {
                     }));
                 }
             };
-            let may_write = owner.is_none()
+            let may_write = || owner.is_none()
                 || glidefs_kernels::snapshot_owner::cut_may_write(
                     started.elapsed().as_secs(),
                     glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS,
                 );
-            (cut, next) = step(cut, obs, may_write);
+            let plan = step(cut, obs, may_write());
+            (cut, next) = if matches!(plan.1, Next::PutSnapshot { .. }) && plan.0.failed > 0 {
+                // Charge backoff to the same window. Expiry during this wait
+                // follows the kernel's normal tomb path for an ambiguous PUT.
+                tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (plan.0.failed - 1)))).await;
+                step(cut, obs, may_write())
+            } else {
+                plan
+            };
         }
     }
 

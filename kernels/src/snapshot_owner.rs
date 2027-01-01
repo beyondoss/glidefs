@@ -65,6 +65,8 @@ pub const CLOSED_MARKER_KEEP_SECS: u64 = OWNED_CUT_REQUEST_BOUND_SECS + STORE_WR
 #[cfg(not(feature = "mut_keep_omits_clock_skew"))]
 const _: () = assert!(CLOSED_MARKER_KEEP_SECS == 900 + (300 + 900 + 60 + 300) + 60, "keep_s() in the proof is this value");
 
+const _: () = assert!(2 * CLOCK_SKEW_SECS * 1000 == 120_000 && OWNED_CUT_REQUEST_BOUND_SECS * 1000 == 900_000);
+
 verus! {
 
 /// One owner marker as listed: the owner segment of its key and its sequence.
@@ -1105,6 +1107,43 @@ proof fn inv_from_inv_run(st: Store, trace: Seq<Event>)
         inv_from_inv_run(st, trace.drop_last());
         inv_survives_every_event(run_from(st, trace.drop_last()), trace.last());
     }
+}
+
+/// Transport and body reads spend the same budget as the cut. The clocks at the
+/// two ends can differ by twice the storage clock error. Allow for truncation
+/// of epoch milliseconds. A missing, implausibly future or expired issue time
+/// cannot start an owned cut.
+pub fn ingress_age_ms(issued: u64, read: u64) -> (age: Option<u64>)
+    ensures
+        age is Some <==> issued != 0
+            && 0 <= read - issued + 2000 * clock_skew_s()
+            && read - issued + 2000 * clock_skew_s() + 1 < 1000 * bound_s(),
+        age is Some ==> age->Some_0 as int == read - issued + 2000 * clock_skew_s() + 1,
+{
+    let elapsed = (read as i128) - (issued as i128) + 120_000;
+    if issued == 0 || elapsed < 0 || elapsed + 1 >= 900_000 {
+        None
+    } else {
+        Some((elapsed + 1) as u64)
+    }
+}
+
+/// The time charged at HTTP ingress plus all later monotonic elapsed time
+/// upper-bounds the age since issue at each write. A request delayed beyond
+/// the cut bound therefore cannot acquire a new lifetime when first read.
+pub proof fn ingress_spends_the_senders_budget(
+    issued: int, read: int, charged: int, sent_at: int, read_at: int, later: int,
+)
+    requires
+        issued - sent_at <= 1000 * clock_skew_s(),
+        read_at - read <= 1000 * clock_skew_s() + 1,
+        charged == read - issued + 2000 * clock_skew_s() + 1,
+        later >= 0,
+        charged + later < 1000 * bound_s(),
+    ensures
+        read_at + later - sent_at < 1000 * bound_s(),
+        read_at + later - sent_at < 1000 * keep_s(),
+{
 }
 
 /// A closed tag's marker may be removed once no request that began before the close can still be running: every owned cut is bounded by

@@ -125,6 +125,9 @@ pub struct SnapshotRequest {
     /// idempotent per owner (a retry answers the same sequence).
     #[serde(default)]
     pub owner: Option<String>,
+    /// Original issue time of the owner in Unix milliseconds, unchanged across retries.
+    #[serde(default)]
+    pub issued_at_ms: Option<u64>,
 }
 
 /// Request body for POST /api/exports/{name}/tag.
@@ -1639,27 +1642,34 @@ where
 
         // POST /api/exports/{name}/snapshot - Snapshot export to S3 manifest
         (Method::POST, ["api", "exports", name, "snapshot"]) => {
-            // Parse optional body for tag
-            let (tag, owner) = match req.into_body().collect().await {
-                Ok(b) => {
-                    let bytes = b.to_bytes();
-                    if bytes.is_empty() {
-                        (None, None)
-                    } else {
-                        match serde_json::from_slice::<SnapshotRequest>(&bytes) {
-                            Ok(r) => (r.tag, r.owner),
-                            Err(e) => {
-                                return Ok(error_response(
-                                    StatusCode::BAD_REQUEST,
-                                    &format!("Invalid JSON: {}", e),
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(_) => (None, None),
+            let bytes = match req.into_body().collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "Incomplete snapshot request")),
             };
-            match router.snapshot_export_owned(name, tag.as_deref(), owner.as_deref()).await {
+            let (tag, owner, issued) = if bytes.is_empty() {
+                (None, None, None)
+            } else {
+                match serde_json::from_slice::<SnapshotRequest>(&bytes) {
+                    Ok(r) => (r.tag, r.owner, r.issued_at_ms),
+                    Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {e}"))),
+                }
+            };
+            // Include the time before the first read. A delayed delivery or a retry
+            // must not get another full window after an owner's close marker expires.
+            let received = Instant::now();
+            let started = match (&owner, issued) {
+                (None, None) => received,
+                (Some(_), Some(issued)) => {
+                    let age = u64::try_from(chrono::Utc::now().timestamp_millis()).ok()
+                        .and_then(|now| glidefs_kernels::snapshot_owner::ingress_age_ms(issued, now));
+                    let Some(started) = age.and_then(|ms| received.checked_sub(std::time::Duration::from_millis(ms))) else {
+                        return Ok(error_response(StatusCode::REQUEST_TIMEOUT, "Invalid or expired snapshot issue time"));
+                    };
+                    started
+                }
+                _ => return Ok(error_response(StatusCode::BAD_REQUEST, "owner and issued_at_ms must be supplied together")),
+            };
+            match router.snapshot_export_owned_at(name, tag.as_deref(), owner.as_deref(), started).await {
                 Ok(result) => json_response(StatusCode::OK, &result),
                 Err(e) => refusal(name, e),
             }
