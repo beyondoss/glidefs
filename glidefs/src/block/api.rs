@@ -1324,7 +1324,7 @@ where
             let node = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "node").and_then(|(_, v)| v.parse::<u64>().ok());
             let only = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned());
             if let Some(Err(e)) = only.as_deref().map(crate::block::router::validate_export_name) {
-                return error_response(StatusCode::BAD_REQUEST, &e.to_string());
+                return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string()));
             }
             match (q.pool.as_deref().filter(|p| valid_pool(p)), node) {
                 (None, _) => error_response(StatusCode::BAD_REQUEST, "missing_pool: GET /api/heads takes ?pool=<pool>&node=<node_id>"),
