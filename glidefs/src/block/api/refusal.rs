@@ -135,6 +135,7 @@ fn store_answer(outer: &dyn std::fmt::Display, s: &ContentStoreError) -> Answer 
         S::HeadLineageLost => With(StatusCode::GONE, format!("lineage_lost: {outer}")),
         // A name no sidecar may be written for stays one.
         S::BaseNameRefused(_) => With(StatusCode::BAD_REQUEST, outer.to_string()),
+        S::OwnedCutExpired => With(StatusCode::REQUEST_TIMEOUT, outer.to_string()),
         // `DeletedDuringPut` is one small object's concurrent delete, which proves nothing about the volume: the next request reads the head.
         S::ManifestFenced { .. } | S::ManifestGone(_) | S::DeletedDuringPut(_) | S::ObjectStore(_) | S::PreconditionFailed(_) | S::CircuitOpen
         | S::SemaphoreClosed | S::PurgeRefused(..) | S::Undecodable(_) | S::ManifestUnversioned(_) | S::ScratchMayNotPublish(..)

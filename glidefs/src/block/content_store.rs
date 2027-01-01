@@ -94,6 +94,9 @@ pub enum ContentStoreError {
     #[error("snapshot {0} is already published with other bytes")]
     SnapshotConflict(String),
 
+    #[error("the owned snapshot expired before the store write")]
+    OwnedCutExpired,
+
     /// A conditional PUT of a small JSON object was refused and the key then read absent: a concurrent DELETE won (S3 answers a create-only PUT
     /// with a 409 in that case). Nothing was written and the key was not re-created.
     #[error("{0} was deleted while it was being written: nothing written, not re-created")]
@@ -449,6 +452,19 @@ pub async fn put_json_guarded(
     path: &ObjectPath,
     json: Vec<u8>,
 ) -> Result<(), ContentStoreError> {
+    put_json_guarded_for(store, path, json, None).await
+}
+
+fn check_cut(hold: &crate::block::cut_hold::CutHold<'_>) -> Result<(), ContentStoreError> {
+    if hold.may_write() { Ok(()) } else { Err(ContentStoreError::OwnedCutExpired) }
+}
+
+async fn put_json_guarded_for(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    json: Vec<u8>,
+    cut: Option<&crate::block::cut_hold::CutHold<'_>>,
+) -> Result<(), ContentStoreError> {
     use glidefs_kernels::manifest_publish::{JsonFate, Mode, PutErr, json_fate, publish_mode, reread_after};
     let seen = match store.head(path).await {
         Ok(meta) => ManifestSeen::read(true, meta.e_tag),
@@ -462,6 +478,8 @@ pub async fn put_json_guarded(
         Mode::Overwrite => PutOptions::default(),
     };
     let json = bytes::Bytes::from(json);
+    // The HEAD can have spent the last of the cut's time.
+    if let Some(hold) = cut { check_cut(hold)?; }
     let e = match store.put_opts(path, PutPayload::from(json.clone()), opts).await {
         Ok(_) => return Ok(()),
         Err(e) => e,
@@ -1376,8 +1394,10 @@ impl ContentStore {
             state = next;
             match action {
                 PutAction::PutCreate => {
-                    let result =
-                        self.object_store.put_opts(&path, PutPayload::from(data.clone()), PutOptions::from(PutMode::Create)).await;
+                    // Check again on the ReadExisting → Gone retry, too.
+                    let payload = PutPayload::from(data.clone());
+                    check_cut(_hold)?;
+                    let result = self.object_store.put_opts(&path, payload, PutOptions::from(PutMode::Create)).await;
                     match &result {
                         Err(object_store::Error::AlreadyExists { .. }) => self.record_s3_result(&Ok(())),
                         r => self.record_s3_result(r),
@@ -1620,6 +1640,7 @@ impl ContentStore {
     /// so a re-read that finds it (`on_ambiguous`) means the write took effect and the error was the lost response. Called under a cut's hold of
     /// the export's flush lock, so no other writer of the export's markers runs.
     async fn put_empty_marker(&self, _hold: &crate::block::cut_hold::CutHold<'_>, path: ObjectPath) -> Result<(), ContentStoreError> {
+        check_cut(_hold)?;
         let result = self.object_store.put(&path, PutPayload::default()).await;
         self.record_s3_result(&result);
         match result {
@@ -1761,12 +1782,17 @@ impl ContentStore {
     }
 
     /// The snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (`cut_plan::Next::PutIx`), written once the snapshot landed and its cut was rechecked.
-    pub async fn put_snapshot_index(&self, db_path: &str, entry: &crate::block::registry::SnapshotEntry) -> Result<(), ContentStoreError> {
+    pub async fn put_snapshot_index(
+        &self,
+        hold: &crate::block::cut_hold::CutHold<'_>,
+        db_path: &str,
+        entry: &crate::block::registry::SnapshotEntry,
+    ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let path = crate::block::registry::snapshot_index_path(db_path, &entry.id)
             .ok_or(ContentStoreError::PurgeIncomplete("a snapshot index entry's id is not {volume}@{inc}@{sequence}"))?;
         let json = serde_json::to_vec(entry).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-        put_json_guarded(self.object_store.as_ref(), &path, json).await
+        put_json_guarded_for(self.object_store.as_ref(), &path, json, Some(hold)).await
     }
 
     /// Whether the snapshot's index entry `D/ix/...` is in the store (a HEAD): a snapshot with an entry passed its cut's recheck.
@@ -3535,6 +3561,20 @@ mod tests {
     #[tokio::test]
     async fn a_published_snapshot_is_never_replaced() {
         let store = test_store("test-bucket");
+        // Bypass admission deliberately. No store sink may accept an expired
+        // cut, even when its metadata reads and the write are all ready.
+        let lock = crate::block::cut_hold::CutLock::new();
+        let guard = lock.lock().await;
+        let bound = std::time::Duration::from_secs(glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS);
+        let expired = guard.hold().for_cut(Some(std::time::Instant::now() - bound));
+        let swept = glidefs_kernels::purge_plan::markers_swept(1).unwrap();
+        assert!(matches!(store.put_snapshot_owner(&expired, swept, "vol", 0x7e57, "cap-a", 7).await, Err(ContentStoreError::OwnedCutExpired)));
+        assert!(matches!(store.put_snapshot(&expired, "vol", 0x7e57, 7, b"late".to_vec()).await, Err(ContentStoreError::OwnedCutExpired)));
+        let ix = ObjectPath::from("ix/expired");
+        assert!(matches!(put_json_guarded_for(store.object_store.as_ref(), &ix, vec![], Some(&expired)).await, Err(ContentStoreError::OwnedCutExpired)));
+        assert!(store.list_snapshots_owned("vol", 0x7e57, "cap-a").await.unwrap().is_empty());
+        assert!(matches!(store.object_store.head(&ix).await, Err(object_store::Error::NotFound { .. })));
+
         let first = store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
         let again = store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
         assert_eq!(first.etag, again.etag, "an identical retry is acknowledged with the stored object's etag");

@@ -140,7 +140,8 @@ mod tests {
             rest[..rest.find("\n    }\n").unwrap_or(rest.len())].to_string()
         };
         assert!(body("pub async fn publish_manifest(").contains("publish_mode("));
-        assert!(body("pub async fn put_json_guarded(").contains("publish_mode("));
+        assert!(body("pub async fn put_json_guarded(").contains("put_json_guarded_for("));
+        assert!(body("async fn put_json_guarded_for(").contains("publish_mode("));
         // No other function builds a manifest key and PUTs it.
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         let writers = prod.matches("manifest_s3_key(name)").count();

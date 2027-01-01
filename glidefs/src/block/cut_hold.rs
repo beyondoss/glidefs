@@ -64,12 +64,27 @@ impl Default for CutLock {
 /// the guard is borrowed. Every step of an owned cut takes `&CutHold`.
 pub struct CutHold<'g> {
     held: PhantomData<&'g ()>,
+    issued: Option<std::time::Instant>,
+}
+
+impl CutHold<'_> {
+    /// Bind the sender's original start to the same hold that travels to
+    /// every owned snapshot write, including retries inside the store.
+    pub(crate) fn for_cut(mut self, issued: Option<std::time::Instant>) -> Self {
+        self.issued = issued;
+        self
+    }
+
+    pub(crate) fn may_write(&self) -> bool {
+        use glidefs_kernels::snapshot_owner::{cut_may_write, OWNED_CUT_REQUEST_BOUND_SECS};
+        self.issued.is_none_or(|start| cut_may_write(start.elapsed().as_secs(), OWNED_CUT_REQUEST_BOUND_SECS))
+    }
 }
 
 impl CutGuard<'_> {
     /// The one mint: the hold borrows this guard, so it cannot outlive the lock. glidefs's `cut_hold_structure` test pins every call to a place
     /// that has just taken the lock.
     pub fn hold(&self) -> CutHold<'_> {
-        CutHold { held: PhantomData }
+        CutHold { held: PhantomData, issued: None }
     }
 }

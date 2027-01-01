@@ -125,6 +125,9 @@ pub struct SnapshotRequest {
     /// idempotent per owner (a retry answers the same sequence).
     #[serde(default)]
     pub owner: Option<String>,
+    /// Original issue time of the owner in Unix milliseconds, unchanged across retries.
+    #[serde(default)]
+    pub issued_at_ms: Option<u64>,
 }
 
 /// Request body for POST /api/exports/{name}/tag.
@@ -1639,27 +1642,37 @@ where
 
         // POST /api/exports/{name}/snapshot - Snapshot export to S3 manifest
         (Method::POST, ["api", "exports", name, "snapshot"]) => {
-            // Parse optional body for tag
-            let (tag, owner) = match req.into_body().collect().await {
-                Ok(b) => {
-                    let bytes = b.to_bytes();
-                    if bytes.is_empty() {
-                        (None, None)
-                    } else {
-                        match serde_json::from_slice::<SnapshotRequest>(&bytes) {
-                            Ok(r) => (r.tag, r.owner),
-                            Err(e) => {
-                                return Ok(error_response(
-                                    StatusCode::BAD_REQUEST,
-                                    &format!("Invalid JSON: {}", e),
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(_) => (None, None),
+            let bytes = match req.into_body().collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "Incomplete snapshot request")),
             };
-            match router.snapshot_export_owned(name, tag.as_deref(), owner.as_deref()).await {
+            let (tag, owner, issued) = if bytes.is_empty() {
+                (None, None, None)
+            } else {
+                match serde_json::from_slice::<SnapshotRequest>(&bytes) {
+                    Ok(r) => (r.tag, r.owner, r.issued_at_ms),
+                    Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {e}"))),
+                }
+            };
+            // Include the time before the first read. A delayed delivery or a retry
+            // must not get another full window after an owner's close marker expires.
+            let received = Instant::now();
+            if owner.is_some() && tag.is_some() {
+                return Ok(error_response(StatusCode::BAD_REQUEST, "An owned cut cannot publish a separate tag"));
+            }
+            let started = match (&owner, issued) {
+                (None, None) => received,
+                (Some(_), Some(issued)) => {
+                    let age = u64::try_from(chrono::Utc::now().timestamp_millis()).ok()
+                        .and_then(|now| glidefs_kernels::snapshot_owner::ingress_age_ms(issued, now));
+                    let Some(started) = age.and_then(|ms| received.checked_sub(std::time::Duration::from_millis(ms))) else {
+                        return Ok(error_response(StatusCode::REQUEST_TIMEOUT, "Invalid or expired snapshot issue time"));
+                    };
+                    started
+                }
+                _ => return Ok(error_response(StatusCode::BAD_REQUEST, "owner and issued_at_ms must be supplied together")),
+            };
+            match router.snapshot_export_owned_at(name, tag.as_deref(), owner.as_deref(), started).await {
                 Ok(result) => json_response(StatusCode::OK, &result),
                 Err(e) => refusal(name, e),
             }
@@ -6117,11 +6130,45 @@ mod tests {
     /// `POST .../snapshot {"owner"}` is idempotent per owner and `GET .../snapshot-owners/{owner}` lists by it.
     #[tokio::test]
     async fn test_snapshot_owner_is_idempotent_and_listed() {
+        use futures::TryStreamExt;
         let temp = TempDir::new().unwrap();
-        let router = create_test_router(&temp).await;
-        request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(blank_config(), false, None, None).await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let issued = now - 1000 * (glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS as i64 + 1);
+        let held = serde_json::json!({"owner": "cap-old", "issued_at_ms": issued}).to_string();
 
-        let body = Some(r#"{"owner":"cap-1"}"#);
+        // The sender already issued the request, but it has never reached this server.
+        router.close_snapshot_owner("vol1", "cap-old").await.unwrap();
+        let closed: Vec<_> = store.list(None)
+            .try_filter(|m| std::future::ready(m.location.filename() == Some("closed")))
+            .try_collect().await.unwrap();
+        assert_eq!(closed.len(), 1);
+        store.delete(&closed[0].location).await.unwrap(); // the marker has aged out
+        let late = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&held)).await;
+        assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT, "an unread request started a cut after its owner was closed");
+        let no_clock = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(r#"{"owner":"cap-old"}"#)).await;
+        assert_eq!(no_clock.status(), StatusCode::BAD_REQUEST);
+        let future = serde_json::json!({"owner":"cap-old","issued_at_ms":u64::MAX}).to_string();
+        let invalid = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&future)).await;
+        assert_eq!(invalid.status(), StatusCode::REQUEST_TIMEOUT);
+
+        // A transport error must not turn a tagged cut into an anonymous one.
+        let info = router.get_export_info("vol1").await.unwrap();
+        let uri = format!("/api/exports/vol1/snapshot?pool={}&inc={}", info.pool, inc_hex(info.inc));
+        let broken = http_body_util::StreamBody::new(futures::stream::once(Box::pin(async {
+            Err::<hyper::body::Frame<Bytes>, _>(std::io::Error::other("body interrupted"))
+        })));
+        let req = Request::builder().method(Method::POST).uri(uri).body(broken).unwrap();
+        assert_eq!(handle_request(Arc::clone(&router), req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert!(router.list_export_snapshots("vol1").await.unwrap().is_empty());
+        assert!(router.list_export_snapshots_owned("vol1", Some("cap-old")).await.unwrap().is_empty());
+
+        let mixed = serde_json::json!({"owner":"cap-1","tag":"other","issued_at_ms":now}).to_string();
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&mixed)).await.status(), StatusCode::BAD_REQUEST);
+        let valid = serde_json::json!({"owner":"cap-1", "issued_at_ms": now}).to_string();
+        let body = Some(valid.as_str());
         let a = body_json(request(&router, Method::POST, "/api/exports/vol1/snapshot", body).await).await;
         let b = body_json(request(&router, Method::POST, "/api/exports/vol1/snapshot", body).await).await;
         assert_eq!(a["sequence"], b["sequence"], "the same owner's retry is one cut");
@@ -6131,7 +6178,7 @@ mod tests {
         let other = body_json(request(&router, Method::GET, "/api/exports/vol1/snapshot-owners/cap-2", None).await).await;
         assert_eq!(other, serde_json::json!([]));
 
-        let bad = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(r#"{"owner":"a/b"}"#)).await;
+        let bad = request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&serde_json::json!({"owner":"a/b","issued_at_ms":now}).to_string())).await;
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -7501,7 +7548,7 @@ mod tests {
         };
         // Deep sleep's cut: owned, nothing dirty.
         store.reset();
-        let resp = request(&a, Method::POST, "/api/exports/golden/snapshot", Some(r#"{"owner": "sleep-1"}"#)).await;
+        let resp = request(&a, Method::POST, "/api/exports/golden/snapshot", Some(&serde_json::json!({"owner":"sleep-1","issued_at_ms":chrono::Utc::now().timestamp_millis()}).to_string())).await;
         assert_eq!(resp.status(), StatusCode::OK, "{}", store.table());
         let id = body_json(resp).await["snapshot_id"].as_str().unwrap().to_string();
         op(&mut got, "deep sleep cut (owned), nothing dirty");

@@ -2943,7 +2943,7 @@ impl WriteCache<Active> {
         let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { _own_lock.lock().await } else { self.inner.flush_lock.lock().await };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
-        let hold = _flush_guard.hold();
+        let hold = _flush_guard.hold().for_cut(owner.map(|_| started));
 
         // A retry of an owned cut answers the sequence the first one persisted. Decided under the flush lock, so a
         // retry that overlaps its still-running first cut waits for it and then answers it, never cuts a second.
@@ -3064,10 +3064,6 @@ impl WriteCache<Active> {
                     }
                 }
                 Next::PutSnapshot { slot } => {
-                    // A failed PUT is sent again after a doubling wait (100 ms, 200 ms).
-                    if cut.failed > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
-                    }
                     match self.put_cut_manifest(&hold, content_store, slot, manifest_bytes.clone()).await {
                         Ok(put) => {
                             acked_manifest = put.manifest;
@@ -3165,12 +3161,15 @@ impl WriteCache<Active> {
                     }));
                 }
             };
-            let may_write = owner.is_none()
-                || glidefs_kernels::snapshot_owner::cut_may_write(
-                    started.elapsed().as_secs(),
-                    glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS,
-                );
-            (cut, next) = step(cut, obs, may_write);
+            let plan = step(cut, obs, hold.may_write());
+            (cut, next) = if matches!(plan.1, Next::PutSnapshot { .. }) && plan.0.failed > 0 {
+                // Charge backoff to the same window. Expiry during this wait
+                // follows the kernel's normal tomb path for an ambiguous PUT.
+                tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (plan.0.failed - 1)))).await;
+                step(cut, obs, hold.may_write())
+            } else {
+                plan
+            };
         }
     }
 
@@ -3313,7 +3312,7 @@ impl WriteCache<Active> {
         entry.id = crate::block::registry::snapshot_id(&self.inner.export_name, inc, sequence);
         entry.inc = inc;
         entry.sequence = sequence;
-        content_store.put_snapshot_index(&index.db_path, &entry).await?;
+        content_store.put_snapshot_index(_hold, &index.db_path, &entry).await?;
         Ok(())
     }
 

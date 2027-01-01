@@ -4533,7 +4533,7 @@ impl ExportRouter {
         self.snapshot_export_owned_at(name, tag, owner, std::time::Instant::now()).await
     }
 
-    /// [`Self::snapshot_export_owned`] for a request that arrived at `started`: an owned cut older than the bound writes nothing.
+    /// [`Self::snapshot_export_owned`] for a request issued at `started`: an owned cut older than the bound writes nothing.
     pub(crate) async fn snapshot_export_owned_at(
         &self,
         name: &str,
@@ -4545,7 +4545,11 @@ impl ExportRouter {
             return self.snapshot_export_owned_inner(name, tag, owner, started).await;
         }
         let bound = std::time::Duration::from_secs(glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS);
-        match tokio::time::timeout(bound, self.snapshot_export_owned_inner(name, tag, owner, started)).await {
+        if started.elapsed() >= bound {
+            return Err(RouterError::Cache(crate::block::write_cache::CacheError::OwnedCutExpired));
+        }
+        let deadline = tokio::time::Instant::from_std(started + bound);
+        match tokio::time::timeout_at(deadline, self.snapshot_export_owned_inner(name, tag, owner, started)).await {
             Ok(r) => r,
             Err(_) => Err(RouterError::Manifest(format!(
                 "owned snapshot of '{name}' exceeded {}s and was cancelled",
