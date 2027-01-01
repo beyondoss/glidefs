@@ -87,7 +87,8 @@ impl Stream {
 
 #[derive(Clone, Copy)]
 enum Packet {
-    Syn { from: usize, to: SocketAddrV4 },
+    /// `again`: how many times it was sent before.
+    Syn { from: usize, to: SocketAddrV4, again: u32 },
     SynAck { to: usize },
     Data { from: usize, to: usize, len: usize },
     Fin { to: usize },
@@ -132,6 +133,9 @@ fn would_block(blocking: bool) -> i64 {
     }
     i64::from(-libc::EAGAIN)
 }
+
+/// Linux's `net.ipv4.tcp_syn_retries`.
+const SYN_RETRIES: u32 = 6;
 
 /// Nanoseconds from one end to the other: mostly microseconds, now and then long enough for timers to fire meanwhile.
 fn delay(c: &mut Ctx) -> u64 {
@@ -210,6 +214,10 @@ impl Net {
     fn post(&mut self, c: &mut Ctx, from: usize, packet: Packet) {
         let at = self.socks[from].sent.max(c.now() + delay(c));
         self.socks[from].sent = at;
+        self.put(c, at, packet);
+    }
+
+    fn put(&mut self, c: &mut Ctx, at: u64, packet: Packet) {
         let i = self.wire.partition_point(|e| e.0 <= at);
         self.wire.insert(i, (at, packet));
         c.wake(Wait::Epoll, usize::MAX);
@@ -226,7 +234,7 @@ impl Net {
 
     fn arrive(&mut self, c: &mut Ctx, packet: Packet) {
         match packet {
-            Packet::Syn { from, to } => self.syn(c, from, to),
+            Packet::Syn { from, to, again } => self.syn(c, from, to, again),
             Packet::SynAck { to } => {
                 if let Some(s) = self.stream(to) {
                     s.connecting = false;
@@ -258,7 +266,7 @@ impl Net {
         }
     }
 
-    fn syn(&mut self, c: &mut Ctx, from: usize, to: SocketAddrV4) {
+    fn syn(&mut self, c: &mut Ctx, from: usize, to: SocketAddrV4, again: u32) {
         if matches!(self.socks[from].role, Role::Closed) {
             return;
         }
@@ -266,8 +274,15 @@ impl Net {
             self.post(c, from, Packet::Rst { to: from, errno: libc::ECONNREFUSED });
             return;
         };
+        // As Linux: dropped without a word, and the client sends it again after 1 s, 2 s, 4 s and so on, `tcp_syn_retries` times.
         if self.backlog_full(listener) {
-            unsimulated(format_args!("a connection to a full accept backlog"));
+            let wait = 1_000_000_000 << again;
+            if again == SYN_RETRIES {
+                self.put(c, c.now() + wait, Packet::Rst { to: from, errno: libc::ETIMEDOUT });
+            } else {
+                self.put(c, c.now() + wait, Packet::Syn { from, to, again: again + 1 });
+            }
+            return;
         }
         let server = self.queue(listener, from);
         self.stream(from).expect("a connecting socket is a stream").peer = Some(server);
@@ -390,7 +405,7 @@ impl Net {
             self.socks[id].local = Addr::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         }
         self.socks[id].role = Role::Stream(Stream::new(None, Addr::Inet(to)));
-        self.post(c, id, Packet::Syn { from: id, to });
+        self.post(c, id, Packet::Syn { from: id, to, again: 0 });
         // Not writable until the answer is here.
         self.signal(c, id);
         i64::from(-libc::EINPROGRESS)
