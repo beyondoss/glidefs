@@ -1496,7 +1496,7 @@ where
             let from = match FromRef::parse(put_req.from.as_deref()) {
                 Ok(f) => f,
                 Err(e) => {
-                    return error_response(StatusCode::BAD_REQUEST, &e.to_string());
+                    return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string()));
                 }
             };
 
