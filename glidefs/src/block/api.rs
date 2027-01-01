@@ -1657,6 +1657,9 @@ where
             // Include the time before the first read. A delayed delivery or a retry
             // must not get another full window after an owner's close marker expires.
             let received = Instant::now();
+            if owner.is_some() && tag.is_some() {
+                return Ok(error_response(StatusCode::BAD_REQUEST, "An owned cut cannot publish a separate tag"));
+            }
             let started = match (&owner, issued) {
                 (None, None) => received,
                 (Some(_), Some(issued)) => {
@@ -6162,6 +6165,8 @@ mod tests {
         assert!(router.list_export_snapshots("vol1").await.unwrap().is_empty());
         assert!(router.list_export_snapshots_owned("vol1", Some("cap-old")).await.unwrap().is_empty());
 
+        let mixed = serde_json::json!({"owner":"cap-1","tag":"other","issued_at_ms":now}).to_string();
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/snapshot", Some(&mixed)).await.status(), StatusCode::BAD_REQUEST);
         let valid = serde_json::json!({"owner":"cap-1", "issued_at_ms": now}).to_string();
         let body = Some(valid.as_str());
         let a = body_json(request(&router, Method::POST, "/api/exports/vol1/snapshot", body).await).await;
