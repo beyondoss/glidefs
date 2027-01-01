@@ -2952,11 +2952,17 @@ impl WriteCache<Active> {
         if let Some(owner) = owner {
             let view = self.owned_cut_view(&hold, content_store, owner).await?;
             let closed = content_store.owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
-            match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
-                glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
-                    // A snapshot with no index entry never passed its recheck (its cut gave up and the PUT landed late, or the cut crashed before the entry):
-                    // it is answered only if the recheck commits now, else it is tombed and this retry cuts again above its slot (`cut_plan::retry_plan`).
-                    if self.retry_answers(&hold, content_store, index, sequence).await? {
+            use glidefs_kernels::snapshot_owner::{CutDecision, owned_cut_decision, owned_cut_plan};
+            // A retry can reject and tomb an unindexed manifest. It then
+            // has no answer. The same closure still forbids a fresh slot.
+            let plan = match owned_cut_plan(&view, closed) {
+                CutDecision::Answer(seq) if !self.retry_answers(&hold, content_store, index, seq, closed).await? => {
+                    owned_cut_decision(closed, None)
+                }
+                plan => plan,
+            };
+            match plan {
+                CutDecision::Answer(sequence) => {
                     return Ok(SnapshotResult {
                         manifest_etag: None,
                         sequence,
@@ -2967,11 +2973,8 @@ impl WriteCache<Active> {
                         already_cut: true,
                     });
                 }
-}
-                glidefs_kernels::snapshot_owner::CutDecision::Refuse => {
-                    return Err(CacheError::OwnerClosed(owner.to_string()));
-                }
-                glidefs_kernels::snapshot_owner::CutDecision::Cut => {}
+                CutDecision::Refuse => return Err(CacheError::OwnerClosed(owner.to_string())),
+                CutDecision::Cut => {}
             }
         }
 
@@ -3178,9 +3181,9 @@ impl WriteCache<Active> {
         self.pack_slot().map(|s| s.inc)
     }
 
-    /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
-    /// refused: once this returns the tag's listing only shrinks (`snapshot_owner::a_closed_tags_listing_is_final`). Idempotent. Also
-    /// removes the export's closed markers older than the request bound.
+    /// Close the tag under the flush lock. A retry may still answer an existing
+    /// sequence. A PUT already dispatched can arrive until the write window ends.
+    /// This same close retires expired markers left by earlier closes of the volume.
     ///
     /// A volume that was never cut takes one W-cut first: the purge of a head with no cut is one DELETE of the head, which would leave the
     /// marker (`purge_plan::markers_swept`). Once the head has a cut, a close commits nothing.
@@ -3188,6 +3191,7 @@ impl WriteCache<Active> {
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        db_path: &str,
         owner: &str,
     ) -> Result<(), CacheError> {
         use glidefs_kernels::purge_plan::markers_swept;
@@ -3212,9 +3216,9 @@ impl WriteCache<Active> {
             drop(_flush_guard);
             let other = crate::block::cut_hold::CutLock::new();
             let guard = other.lock().await;
-            content_store.gc_closed_owners(&crate::block::cut_hold::CutGuard::hold(&guard), &self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await
+            content_store.gc_closed_owners(&crate::block::cut_hold::CutGuard::hold(&guard), db_path, &self.inner.export_name, self.snap_inc()?).await
         } else {
-            content_store.gc_closed_owners(&hold, &self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await
+            content_store.gc_closed_owners(&hold, db_path, &self.inner.export_name, self.snap_inc()?).await
         };
         swept?;
         Ok(())
@@ -3239,7 +3243,7 @@ impl WriteCache<Active> {
     }
 
     /// Whether an owned retry answers the snapshot an earlier cut left at `sequence`: `cut_plan::retry_plan` over its index entry and, with none, the recheck of its
-    /// manifest against the fresh head (`copy_verdict::cut_recheck`, as the cut's own). A refused snapshot is tombed (the retry then cuts again); a head or a
+    /// manifest against the fresh head (`copy_verdict::cut_recheck`, as the cut's own). A refused snapshot is tombed (only an open owner may cut again); a head or a
     /// manifest that cannot be read fails the retry loudly, nothing answered.
     async fn retry_answers(
         &self,
@@ -3247,6 +3251,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         index: Option<&super::CutIndex>,
         sequence: u64,
+        closed: bool,
     ) -> Result<bool, CacheError> {
         use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict};
         use glidefs_kernels::cut_plan::{retry_plan, Retry2};
@@ -3256,6 +3261,11 @@ impl WriteCache<Active> {
             Some(ix) => content_store.snapshot_indexed(&ix.db_path, &crate::block::registry::snapshot_id(name, inc, sequence)).await?,
             None => false,
         };
+        // Closure permits answering a committed cut, never publishing an
+        // index entry that a delete may have removed.
+        if closed && !indexed {
+            return Ok(false);
+        }
         let verdict = if indexed {
             Verdict::Commit
         } else {
@@ -3278,7 +3288,12 @@ impl WriteCache<Active> {
             cut_recheck(CutCommit { inc, published: sequence, man: crate::head::content_id(&bytes), ver: 0 }, head)
         };
         match retry_plan(indexed, verdict) {
-            Retry2::Answer => Ok(true),
+            Retry2::Answer => {
+                if !indexed && let Some(ix) = index {
+                    self.put_cut_index(_hold, content_store, ix, sequence).await?;
+                }
+                Ok(true)
+            }
             Retry2::TombAndCut => {
                 content_store.put_snapshot_tomb(name, inc, sequence).await?;
                 Ok(false)

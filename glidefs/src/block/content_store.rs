@@ -1700,11 +1700,14 @@ impl ContentStore {
     /// Takes the export's [`CutHold`](crate::block::cut_hold::CutHold): a re-close of an owner cannot land between the listing and the delete only
     /// while `flush_lock` is held (`WriteCache::close_owner` holds it across the closing PUT and this sweep).
     #[instrument(skip(self, _hold), fields(name = %name))]
-    pub async fn gc_closed_owners(&self, _hold: &crate::block::cut_hold::CutHold<'_>, name: &str, inc: u128, bound_secs: u64) -> Result<usize, ContentStoreError> {
+    pub async fn gc_closed_owners(&self, _hold: &crate::block::cut_hold::CutHold<'_>, db_path: &str, name: &str, inc: u128) -> Result<usize, ContentStoreError> {
         self.check_circuit()?;
         let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         let now = chrono::Utc::now();
         let mut due = Vec::new();
+        // The same listing also contains the numeric markers. A timed-out PUT
+        // can have landed after the owner's last two (empty) listings.
+        let mut slots = std::collections::HashMap::<String, Vec<u64>>::new();
         let mut stream = self.object_store.list(Some(&prefix));
         while let Some(result) = stream.next().await {
             let meta = match result {
@@ -1714,17 +1717,47 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            if meta.location.filename() == Some("closed") {
+            let Some(rest) = meta.location.prefix_match(&prefix) else { continue };
+            let mut parts = rest.map(|p| p.as_ref().to_owned());
+            let (Some(owner), Some(file), None) = (parts.next(), parts.next(), parts.next()) else { continue };
+            drop(parts);
+            if file == "closed" && meta.last_modified.timestamp() > 0 {
                 let age = u64::try_from((now - meta.last_modified).num_seconds()).unwrap_or(0);
-                if glidefs_kernels::snapshot_owner::closed_marker_removable(age, bound_secs) {
-                    due.push(meta.location);
+                if glidefs_kernels::snapshot_owner::writes_settled(age) {
+                    due.push((owner, meta.location));
                 }
+            } else if file.len() == 20 && file.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(sequence) = file.parse::<u64>()
+            {
+                slots.entry(owner).or_default().push(sequence);
             }
         }
-        let n = due.len();
-        for marker in due {
+        let mut n = 0;
+        for (owner, marker) in due {
+            // Only a mature closure with a surviving slot needs point reads.
+            // Never erase the retry route while the manifest or index exists.
+            // Keep this closure on uncertainty and still process other slots.
+            let mut resolved = true;
+            for seq in slots.remove(&owner).into_iter().flatten() {
+                let id = super::registry::snapshot_id(name, inc, seq);
+                if !matches!(self.head_snapshot_etag(name, inc, seq).await, Ok(StoreHead::Absent))
+                    || !matches!(self.snapshot_indexed(db_path, &id).await, Ok(false))
+                {
+                    resolved = false;
+                    continue;
+                }
+                let key = format!("{}/{}", self.base_path, snapshot_owner_s3_key(name, inc, &owner, seq));
+                match self.object_store.delete(&ObjectPath::from(key)).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => {
+                        tracing::warn!(%e, seq, "could not retire a closed cut marker");
+                        resolved = false;
+                    }
+                }
+            }
+            if !resolved { continue }
             match self.object_store.delete(&marker).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => n += 1,
                 Err(e) => return Err(e.into()),
             }
         }

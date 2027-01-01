@@ -266,7 +266,7 @@ impl Io<'_> {
             match self.heads.names().await {
                 Ok(names) => names
                     .iter()
-                    .map(|n| Listed { key: head_key(self.base, n), size: 0 })
+                    .map(|n| Listed { key: head_key(self.base, n), size: 0, age_secs: 0 })
                     .collect::<Vec<_>>(),
                 Err(e) => {
                     warn!(error = %e, "the heads could not be listed");
@@ -290,6 +290,9 @@ impl Io<'_> {
             }
             let Some(p) = path(&prefix) else { return err(prefix) };
             let mut out = Vec::new();
+            // Pin time before the first page. A tomb on page two may refer to an absent
+            // manifest on page one. A slow LIST must never make that absence look final.
+            let list_start = chrono::Utc::now();
             let mut it = self.cs.object_store().list(Some(&p));
             while let Some(m) = it.next().await {
                 match m {
@@ -299,7 +302,12 @@ impl Io<'_> {
                         if key.starts_with(format!("{}/p/", self.base).as_bytes()) || key.starts_with(format!("{}/m/", self.base).as_bytes()) {
                             self.sizes.lock().unwrap().insert(key.clone(), m.size);
                         }
-                        out.push(Listed { key, size: m.size });
+                        let age_secs = if prefix == s && m.last_modified.timestamp() > 0 {
+                            u64::try_from((list_start - m.last_modified).num_seconds()).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        out.push(Listed { key, size: m.size, age_secs });
                         if out.len() % HOLD_EVERY == 0
                             && let Err(e) = self.charge().await
                         {
