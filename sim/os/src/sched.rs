@@ -116,7 +116,7 @@ impl Wait {
             (Self::AnyFutex(at, n), Self::Futex(word)) => {
                 // SAFETY: the waiter's array, whose thread has not run since it began to wait.
                 let words = unsafe { std::slice::from_raw_parts(at as *const Waitv, n) };
-                words.iter().any(|w| w.uaddr == word as u64)
+                words.iter().any(|w| crate::hooks_fs::futex_key(w.uaddr as usize, w.flags & libc::FUTEX_PRIVATE_FLAG as u32 != 0) == word)
             }
             _ => self == by,
         }

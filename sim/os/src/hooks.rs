@@ -429,7 +429,7 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
 
 /// The kernel's answer, negative errno included.
 unsafe fn futex(ctx: &mut sched::Ctx, addr: c_long, op: c_int, val: u32, timeout: *const timespec, bits: u32) -> i64 {
-    let key = Wait::Futex(addr as usize);
+    let key = Wait::Futex(crate::hooks_fs::futex_key(addr as usize, op & libc::FUTEX_PRIVATE_FLAG != 0));
     let bitset = matches!(op & libc::FUTEX_CMD_MASK, libc::FUTEX_WAIT_BITSET | libc::FUTEX_WAKE_BITSET);
     if bitset && bits != u32::MAX {
         unsimulated(format_args!("a futex with a bitset"));

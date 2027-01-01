@@ -661,7 +661,10 @@ unsafe fn map(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_i
         enter(|c| {
             let open = sys(libc::SYS_fcntl, [i64::from(fd), i64::from(libc::F_DUPFD_CLOEXEC), 0, 0, 0, 0]);
             assert!(open >= 0, "one more descriptor");
-            mapped().push(Mapping { proc: c.proc(), at, len: len as i64, open });
+            // SAFETY: zeroed is a `stat`, which the kernel then fills.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            assert!(sys(libc::SYS_fstat, [open, std::ptr::from_mut(&mut stat) as i64, 0, 0, 0, 0]) == 0, "a mapped file has a status");
+            mapped().push(Mapping { proc: c.proc(), at, len: len as i64, open, file: stat.st_ino, off: off as u64 });
         });
     }
     errno_result(at) as *mut c_void
@@ -673,6 +676,23 @@ struct Mapping {
     at: i64,
     len: i64,
     open: i64,
+    /// The file it is of and where in it: what a futex that processes share is known by.
+    file: u64,
+    off: u64,
+}
+
+/// What the futex word at `addr` is known by. As the kernel does: a private one by its address, one that is shared and in a mapped file by the
+/// file and the place in it, so that a wake through one mapping of it finds who waits through another.
+pub(crate) fn futex_key(addr: usize, private: bool) -> usize {
+    if private {
+        return addr;
+    }
+    let at = addr as i64;
+    match mapped().iter().find(|m| (m.at..m.at + m.len).contains(&at)) {
+        // No address has the top bit.
+        Some(m) => (1 << 63) | ((m.file << 32) ^ (m.off + (at - m.at) as u64)) as usize,
+        None => addr,
+    }
 }
 
 static MAPPED: std::sync::Mutex<Vec<Mapping>> = std::sync::Mutex::new(Vec::new());
