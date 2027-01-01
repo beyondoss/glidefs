@@ -16,6 +16,7 @@
 //! * A pack or spill is deleted only if `pack_window::dead_exec` says so over the names THIS pass decoded and the heads THIS pass read.
 //! * A snapshot object is removed (object first, then its tomb) only when it is persistent (its tomb or its incarnation's tomb is in THIS pass's
 //!   `s/` listing) and the set of open records recorded when it was first seen persistent has no member in this pass's phase-4 listing (s9.4).
+//! * No snapshot deletion barrier is trusted for reclamation until its age at the start of the inventory exceeds the cut write window.
 //! * An incarnation tomb is deleted only when this pass's `s/` listing has no key under that incarnation.
 //! * With `margin` on (always, in [`Gc::new`]; s5.2, until M3 is green with the one-pass feature) a pack is deleted only if the last pass of this process was complete and found it dead too
 //!   (`prev`); a pass that decides nothing clears `prev`, and a process restart starts with none (later, never earlier).
@@ -75,6 +76,8 @@ pub struct Listed {
     pub key: Vec<u8>,
     /// The object's size in bytes, as the LIST answered it (0 where a store gives none): the pending-unnamed metric's bytes (s4.6).
     pub size: u64,
+    /// Whole seconds at the start of the listing, zero if unknown. Never the age at delete time.
+    pub age_secs: u64,
 }
 
 /// What the store answered (or the operator's start).
@@ -1401,13 +1404,15 @@ impl Gc {
     {
         match obs {
             Obs::Page { prefix, keys, next } => {
-                let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
+                if !same(prefix.as_slice(), self.cont_prefix.as_slice()) {
+                    return self.no_verdict(Reason::Protocol);
+                }
                 let mut i: usize = 0;
-                while i < ks.len()
-                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
-                    decreases ks.len() - i,
+                while i < keys.len()
+                    invariant i <= keys.len(), self.wf(), !(self.ph is Gc),
+                    decreases keys.len() - i,
                 {
-                    let k = ks[i].as_slice();
+                    let k = keys[i].key.as_slice();
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), k);
                     match r.fam {
                         Fam::Snap => {
@@ -1421,8 +1426,12 @@ impl Gc {
                         },
                         Fam::Tomb => {
                             // `.../{seq}.tomb`: the group is the key without `/{seq}.tomb` (26 bytes), the snapshot's key without `.tomb`.
-                            self.tomb_keys.push(bytes(k));
-                            self.tomb_set.insert(bytes(k), ());
+                            // Both deletion routes consume this same mature set. A create-only duplicate
+                            // can still land after an earlier copy and its tomb have both been removed.
+                            if crate::snapshot_owner::writes_settled(keys[i].age_secs) {
+                                self.tomb_keys.push(bytes(k));
+                                self.tomb_set.insert(bytes(k), ());
+                            }
                             if k.len() >= 26 {
                                 self.inc_groups.insert(bytes(vstd::slice::slice_subrange(k, 0, k.len() - 26)), ());
                             }
@@ -1430,8 +1439,8 @@ impl Gc {
                         },
                         Fam::IncTomb => {
                             // `.../{inc}.purged`: the group is the key without `.purged` (7 bytes).
-                            self.inc_keys.push(bytes(k));
-                            if k.len() >= 7 {
+                            if k.len() >= 7 && crate::snapshot_owner::writes_settled(keys[i].age_secs) {
+                                self.inc_keys.push(bytes(k));
                                 self.inc_set.insert(bytes(vstd::slice::slice_subrange(k, 0, k.len() - 7)), ());
                             }
                             self.s_listed = sat(self.s_listed, 1);

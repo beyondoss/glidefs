@@ -21,7 +21,8 @@
 //! A snapshot PUT that is given up on (its tries ran out, or an owned cut expired after one failed) may still land later: the request is abandoned, not
 //! cancelled. It is closed by a tomb of its slot first (`Abandon`, `AbandonExpired`): a snapshot under a tomb is hidden from list, fork and an owned retry's answer
 //! (`owned_cut_view`), so what lands later is never reported or indexed. Only the landed tomb ends the cut (`Done { persisted: false }`, or `Fail::Expired`); a tomb that
-//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]). The tomb holds while it stands; the collector may remove a tomb whose snapshot is not listed (`gc_pass::tomb_f`) and an abandoned request still in flight can then land. So
+//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]). The tomb holds while it stands; the collector retains even an absent slot through the owned write window (`gc_pass::tomb_f`).
+//! The recheck also protects a cut that crashed before indexing or a writer beyond that window. So
 //! an owned retry answers a snapshot with no index entry (a late landing, or a cut that crashed before its entry) only after its recheck commits ([`retry_plan`]); a refused one is tombed and cut again
 //! ([`thm_an_unindexed_snapshot_is_answered_only_after_a_committing_recheck`]).
 //!

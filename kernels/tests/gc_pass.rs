@@ -48,6 +48,7 @@ struct Store {
     /// The own record is deleted behind the pass's back before its phase-4 GET.
     lose_own: bool,
     deleted: Vec<Vec<u8>>,
+    age: Option<u64>,
 }
 
 impl Store {
@@ -78,7 +79,7 @@ fn pass(gc: &mut Gc, st: &mut Store, quarantine: Vec<Vec<u8>>, pool_drained: boo
                 if st.list_err.as_deref() == Some(prefix.as_slice()) {
                     Obs::ListErr { prefix: prefix.clone() }
                 } else {
-                    let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0 }).collect();
+                    let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0, age_secs: st.age.unwrap_or(u64::MAX) }).collect();
                     Obs::Page { prefix: prefix.clone(), keys, next: None }
                 }
             }
@@ -239,14 +240,32 @@ fn a_tombed_snapshot_goes_only_after_every_record_open_at_first_sight_has_ended(
     assert_eq!(order, vec![snap(b"1"), tomb(b"1")], "object first, then tomb");
 }
 
-/// A tomb whose snapshot object is not listed is an orphan and goes.
+/// A create-only PUT or its duplicate is still in flight when deletion
+/// completes. Let it arrive before, between or after two young passes.
 #[test]
 fn an_orphan_tomb_goes() {
-    let mut st = Store::with_head(b"1", 5, &[]);
-    st.m.insert(tomb(b"1"), Obj::Plain);
-    let n = pass(&mut fresh(), &mut st, vec![], false);
-    assert!(matches!(n, Next::Done { .. }), "{n:?}");
-    assert!(st.gone(&tomb(b"1")));
+    use glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS as KEEP;
+    for barrier in [tomb(b"1"), inc_tomb(b"1")] {
+        for duplicate in [false, true] {
+            for land in 0..=3 {
+                let mut st = Store::with_head(b"other", 5, &[]);
+                let mut gc = fresh();
+                let slot = snap(b"1");
+                let put = |s: &mut Store| { s.m.entry(slot.clone()).or_insert(Obj::Snap { names: vec![] }); };
+                if duplicate { put(&mut st); }
+                st.m.insert(barrier.clone(), Obj::Plain);
+                for (i, age) in [0, KEEP, KEEP + 1, KEEP + 2, KEEP + 3].into_iter().enumerate() {
+                    if land == i && land < 3 { put(&mut st); }
+                    st.age = Some(age);
+                    let n = pass(&mut gc, &mut st, vec![], false);
+                    assert!(matches!(n, Next::Done { .. }), "{n:?}");
+                    if age <= KEEP { assert!(!st.gone(&barrier)); }
+                    if st.gone(&barrier) { assert!(st.gone(&slot)); }
+                }
+                assert!(st.gone(&barrier) && st.gone(&slot));
+            }
+        }
+    }
 }
 
 /// `mut_inc_tomb_with_snapshots_left`: an incarnation tomb goes only in a pass whose `s/` LIST shows no key under that incarnation.
@@ -296,7 +315,7 @@ fn answer(n: &Next, mut st: Store) -> (Obs, Store) {
             Obs::Put { key: key.clone(), end: PutEnd::Applied }
         }
         Next::List { prefix, .. } => {
-            let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0 }).collect();
+            let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0, age_secs: st.age.unwrap_or(u64::MAX) }).collect();
             Obs::Page { prefix: prefix.clone(), keys, next: None }
         }
         Next::Get { key } | Next::Head { key } => match st.m.get(key) {

@@ -32,6 +32,9 @@ const DB: &str = "test";
 #[derive(Debug, Default)]
 struct Store {
     inner: InMemory,
+    hold_next: std::sync::atomic::AtomicBool,
+    held: Mutex<Option<(ObjectPath, PutPayload, PutOptions)>>,
+    age_seconds: std::sync::atomic::AtomicI64,
     fail_list: Mutex<Vec<String>>,
     fail_get: Mutex<Vec<String>>,
     /// Keys each LIST of `.../p/` answered, one entry per LIST.
@@ -62,6 +65,10 @@ fn boom(what: &str) -> object_store::Error {
 impl ObjectStore for Store {
     async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> ObjectStoreResult<PutResult> {
         self.note("PUT", location.as_ref());
+        if self.hold_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            *self.held.lock().unwrap() = Some((location.clone(), payload, opts));
+            return Err(boom("response lost before apply"));
+        }
         self.inner.put_opts(location, payload, opts).await
     }
     async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
@@ -113,7 +120,12 @@ impl ObjectStore for Store {
                 self.p_lists.lock().unwrap().push(keys);
             }
         }
-        self.inner.list(prefix)
+        let age = self.age_seconds.load(std::sync::atomic::Ordering::Relaxed);
+        use futures::TryStreamExt;
+        Box::pin(self.inner.list(prefix).map_ok(move |mut m| {
+            m.last_modified -= chrono::Duration::seconds(age);
+            m
+        }))
     }
     async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> ObjectStoreResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
@@ -625,6 +637,7 @@ async fn a_snapshot_waits_for_a_chunks_pass_record() {
     let snap = format!("{BASE}/{}", crate::block::manifest::snapshot_s3_key("src", 7, 1));
     w.put(&snap, manifest_naming(&[])).await;
     w.put(&format!("{BASE}/{}", crate::block::manifest::snapshot_tomb_s3_key("src", 7, 1)), Vec::new()).await;
+    w.store.age_seconds.store(3600, std::sync::atomic::Ordering::Relaxed);
     // Another collector's chunks pass: the `p/` pass reaps only its own id's records at its start.
     let other = Collector::new("c2", Vec::new()).unwrap();
     let record = super::PassRecord::begin(&w.cs, &other, 5, DB).await.expect("the chunks record begins");
@@ -638,4 +651,102 @@ async fn a_snapshot_waits_for_a_chunks_pass_record() {
     let stats = w.run_with(&collector, false, 100).await;
     assert_eq!(stats.pass_snapshots_removed, 1, "the record ended: the snapshot goes");
     assert!(!w.present(&snap).await);
+}
+
+/// Delay a real content-store PUT through a successful deletion and both passes. The same request
+/// can arrive after a retry has succeeded. A healthy cut in the same listing must survive throughout.
+#[tokio::test]
+async fn a_delayed_cut_cannot_outlive_its_deletion() {
+    use crate::block::cut_hold::CutLock;
+    use glidefs_kernels::purge_plan::markers_swept;
+    use glidefs_kernels::snapshot_delete::{Obs, start_go, step_go};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mut failed = Vec::new();
+    for case in ["manifest", "duplicate", "purged", "marker"] {
+        let w = World::new();
+        w.head("live", &[]).await;
+        let lock = CutLock::new();
+        let guard = lock.lock().await;
+        let hold = guard.hold();
+        let tag = || markers_swept(2).unwrap();
+        let pack = vol_pack("base", 5);
+        let data = || manifest_naming(&[pack]);
+        // Leave the purged incarnation empty. Even one unrelated live
+        // manifest there would prevent the old collector dropping its tomb.
+        if case != "purged" {
+            w.cs.put_snapshot_owner(&hold, tag(), "src", 7, "kept", 1).await.unwrap();
+            w.cs.put_snapshot(&hold, "src", 7, 1, manifest_naming(&[])).await.unwrap();
+        }
+        if case == "marker" {
+            w.store.hold_next.store(true, Relaxed);
+            assert!(w.cs.put_snapshot_owner(&hold, tag(), "src", 7, "lost", 2).await.is_err());
+        } else {
+            w.cs.put_snapshot_owner(&hold, tag(), "src", 7, "lost", 2).await.unwrap();
+            w.store.hold_next.store(true, Relaxed);
+            assert!(w.cs.put_snapshot(&hold, "src", 7, 2, data()).await.is_err());
+            if case == "duplicate" {
+                w.cs.put_snapshot(&hold, "src", 7, 2, data()).await.unwrap();
+            }
+        }
+        w.cs.put_owner_closed(&hold, tag(), "src", 7, "lost").await.unwrap();
+        if case == "purged" {
+            w.cs.put_inc_tomb("src", 7, None).await.unwrap();
+            w.cs.delete_all_snapshots(DB, &w.cs.owner_markers_prefix("src", 7)).await.unwrap();
+        } else if case != "marker" {
+            w.cs.put_snapshot_tomb("src", 7, 2).await.unwrap();
+            let ((d, _), _) = start_go(7, 2);
+            let ((d, _), _) = step_go(d, Obs::Ok, 7, 2);
+            let (_, go) = step_go(d, Obs::Ok, 7, 2);
+            w.cs.delete_snapshot("src", 7, 2, go.unwrap()).await.unwrap();
+        }
+        let lost = || w.cs.list_snapshots_owned("src", 7, "lost");
+        assert!(lost().await.unwrap().is_empty());
+        assert!(lost().await.unwrap().is_empty());
+        assert_eq!(w.run(false, 100).await.pass_no_verdict, 0);
+        let (key, body, options) = w.store.held.lock().unwrap().take().unwrap();
+        let result = w.store.inner.put_opts(&key, body, options).await;
+        assert!(matches!(result, Ok(_) | Err(object_store::Error::AlreadyExists { .. })));
+        let listed = w.cs.list_snapshots("src", 7).await.unwrap();
+        let leaked = w.pack(pack).await;
+        // The existing per-volume close path sees any numeric marker that
+        // arrived late. Preserve a different closed owner's live manifest.
+        let bound = glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS;
+        if case == "marker" {
+            w.cs.put_owner_closed(&hold, tag(), "src", 7, "kept").await.unwrap();
+            w.cs.put_owner_closed(&hold, tag(), "src", 7, "other").await.unwrap();
+            w.store.age_seconds.store(bound as i64 - 2, Relaxed);
+            assert_eq!(w.cs.gc_closed_owners(&hold, DB, "src", 7).await.unwrap(), 0);
+            assert_eq!(lost().await.unwrap(), [2]);
+        }
+        w.store.age_seconds.store(3600, Relaxed);
+        if case == "marker" {
+            w.store.fail_get.lock().unwrap().push(format!("{:020}", 2));
+            // An unreadable manifest must keep its own closure without
+            // delaying another old owner. The next closure tries again.
+            assert_eq!(w.cs.gc_closed_owners(&hold, DB, "src", 7).await.unwrap(), 1);
+            assert!(w.cs.owner_closed("src", 7, "lost").await.unwrap());
+            assert_eq!(lost().await.unwrap(), [2]);
+            w.store.fail_get.lock().unwrap().clear();
+            let id = crate::block::registry::snapshot_id("src", 7, 2);
+            let ix = crate::block::registry::snapshot_index_path(DB, &id).unwrap();
+            w.store.inner.put(&ix, PutPayload::default()).await.unwrap();
+            assert_eq!(w.cs.gc_closed_owners(&hold, DB, "src", 7).await.unwrap(), 0);
+            assert_eq!(lost().await.unwrap(), [2], "the index still needs a delete retry");
+            w.store.inner.delete(&ix).await.unwrap();
+            assert_eq!(w.cs.gc_closed_owners(&hold, DB, "src", 7).await.unwrap(), 1);
+        }
+        for _ in 0..3 {
+            assert_eq!(w.run(false, 100).await.pass_no_verdict, 0);
+        }
+        if case != "purged" {
+            assert_eq!(w.cs.list_snapshots_owned("src", 7, "kept").await.unwrap(), [1]);
+            assert!(w.cs.list_snapshots("src", 7).await.unwrap().contains(&1));
+        }
+        let left = (w.present(key.as_ref()).await, w.present(&leaked).await, lost().await.unwrap());
+        if left.0 || left.1 || !left.2.is_empty() || (case != "purged" && listed.contains(&2)) {
+            failed.push((case, listed, left));
+        }
+    }
+    assert!(failed.is_empty(), "case, visible after delivery, (key remains, pack pinned, owner listing): {failed:?}");
 }

@@ -24,10 +24,12 @@
 //! `mut_retry_answers_bare_marker`, `mut_retry_answers_lowest`, `mut_closed_tag_still_cuts`, `mut_closed_marker_removed_early`, `mut_expired_cut_writes`, `mut_store_config_unchecked`, `mut_keep_omits_clock_skew`.
 //!
 //! The tag fence: `close` (under the flush lock) marks a tag closed; a cut under a closed tag that cut nothing is refused (`owned_cut_decision`), so
-//! `a_closed_tags_listing_is_final`: after the close returns, the tag's listing only shrinks. A closed marker is removed when older than the
-//! request bound (`closed_marker_removable`, `a_removed_closed_marker_has_no_late_cut_to_stop`) or with its export.
+//! `a_closed_tags_listing_is_final`: after the close returns, the abstract tag only shrinks. In storage an outstanding PUT may still land.
+//! Keep the closure until all remaining slots are resolved and it is past the write window (`closed_marker_removable`, `a_removed_closed_marker_has_no_late_cut_to_stop`) or with its export.
 
 use vstd::prelude::*;
+
+verus! {
 
 /// The longest an owned cut may run before it writes: `WriteCache::snapshot_owned` refuses to write its marker or its manifest once the request
 /// is older than this, checked under the flush lock (`cut_may_write`), and the router cancels the request at it. instd's client times out at the
@@ -52,8 +54,6 @@ pub const REQUEST_TIMEOUT_SECS: u64 = 300;
 /// (`parse_object_store::an_abandoned_put_stops_sending_its_body`).
 pub const STORE_WRITE_SLACK_SECS: u64 = REQUEST_TIMEOUT_SECS + SIGV4_WINDOW_SECS + CLOCK_SKEW_SECS + REQUEST_TIMEOUT_SECS;
 
-const _: () = assert!(STORE_WRITE_SLACK_SECS == 2 * 300 + 900 + 60, "store_config_admitted's 300 is REQUEST_TIMEOUT_SECS");
-
 /// The age a closed marker must pass before it is removed: the bound, the slack, and once more the clock skew, because the age is read
 /// against the marker's `last_modified`, which is S3's clock, while the cuts' times are GlideFS's (`a_removed_closed_marker_has_no_late_cut_to_stop`).
 #[cfg(not(feature = "mut_keep_omits_clock_skew"))]
@@ -61,6 +61,10 @@ pub const CLOSED_MARKER_KEEP_SECS: u64 = OWNED_CUT_REQUEST_BOUND_SECS + STORE_WR
 /// Mutation: the age is not widened for the clock skew (the proof's red; the code's was this value before).
 #[cfg(feature = "mut_keep_omits_clock_skew")]
 pub const CLOSED_MARKER_KEEP_SECS: u64 = OWNED_CUT_REQUEST_BOUND_SECS + STORE_WRITE_SLACK_SECS;
+
+} // verus!
+
+const _: () = assert!(STORE_WRITE_SLACK_SECS == 2 * 300 + 900 + 60, "store_config_admitted's 300 is REQUEST_TIMEOUT_SECS");
 
 #[cfg(not(feature = "mut_keep_omits_clock_skew"))]
 const _: () = assert!(CLOSED_MARKER_KEEP_SECS == 900 + (300 + 900 + 60 + 300) + 60, "keep_s() in the proof is this value");
@@ -1014,6 +1018,7 @@ pub open spec fn plan_row_holds(owned: Seq<Owned>, closed: bool, d: CutDecision,
 /// store the owner's view came from, leaves `inv` and writes exactly what the plan says.
 pub fn owned_cut_plan(owned: &[Owned], closed: bool) -> (d: CutDecision)
     ensures
+        closed ==> !(d is Cut),
         forall|st: Store, o: Seq<u8>, fresh: u64| #[trigger] plan_row_holds(owned@, closed, d, st, o, fresh),
         forall|trace: Seq<Event>| trace_ok(trace) ==> #[trigger] inv(run(trace)),
 {
@@ -1146,6 +1151,15 @@ pub proof fn ingress_spends_the_senders_budget(
 {
 }
 
+/// A slot or incarnation barrier may be collected only after the same window as an owner close.
+/// This covers a PUT whose author disappeared before it was applied, even a duplicate of a successful PUT.
+/// `a_removed_closed_marker_has_no_late_cut_to_stop` instantiates with the barrier's time and the LIST start.
+pub fn writes_settled(age_secs: u64) -> (r: bool)
+    ensures r == (age_secs > keep_s()),
+{
+    closed_marker_removable(age_secs, CLOSED_MARKER_KEEP_SECS)
+}
+
 /// A closed tag's marker may be removed once no request that began before the close can still be running: every owned cut is bounded by
 /// `bound` seconds (the server cancels it), and a cut that begins after the close is refused. Removable when the marker is older than the bound.
 #[cfg(not(feature = "mut_closed_marker_removed_early"))]
@@ -1215,7 +1229,7 @@ pub open spec fn keep_s() -> int { bound_s() + (request_timeout_s() + sigv4_wind
 pub open spec fn keep_s() -> int { bound_s() + (request_timeout_s() + sigv4_window_s() + clock_skew_s() + request_timeout_s()) }
 
 /// The Rust constants are these values: `CLOSED_MARKER_KEEP_SECS` is `keep_s()`, so the age `closed_marker_removable` is asked about (the
-/// production call, `gc_closed_owners` with `CLOSED_MARKER_KEEP_SECS`) is the one the theorem reasons from.
+/// production call through `writes_settled`) is the one the theorem reasons from.
 pub proof fn lemma_the_keep_age_is_the_constants()
     ensures
         keep_s() >= 900 + (300 + 900 + 60 + 300),
