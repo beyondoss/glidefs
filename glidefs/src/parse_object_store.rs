@@ -906,19 +906,38 @@ pub(crate) mod slack_tests {
         assert!(lock[at..].lines().nth(1).unwrap().contains("version = \"0.12.5\""), "object_store moved: re-read its signing (see this test's doc)");
     }
 
-    /// A write is signed after the gate: `snapshot_owned` feeds `may_write` (`cut_may_write`) to `cut_plan::step` before every step, and the plan emits
-    /// a marker or snapshot write only while the request may write (`cut_plan::thm_an_expired_cut_writes_nothing`); the signing happens inside the
-    /// store call that follows (`a_removed_closed_marker_has_no_late_cut_to_stop`: `write_at <= signed_at`). A store write outside the plan's `Next`
-    /// arms, or a step that does not take `may_write`, turns this red.
+    /// A write is signed after the gate: the cut's hold carries the request's issue time, `snapshot_owned` feeds `hold.may_write()` (`cut_may_write`) to
+    /// every `cut_plan::step`, and the plan emits a marker or snapshot write only while the request may write
+    /// (`cut_plan::thm_an_expired_cut_writes_nothing`); the store asks the same hold again right before each send, and the signing happens inside that
+    /// send (`a_removed_closed_marker_has_no_late_cut_to_stop`: `write_at <= signed_at`). A store write outside the plan's `Next` arms, a step that
+    /// does not take the hold's answer, or a send with no check before it, turns this red.
     #[test]
     fn every_owned_write_is_gated_before_it_is_signed() {
         let flush = include_str!("block/write_cache/flush.rs");
         let start = flush.find("pub async fn snapshot_owned").expect("snapshot_owned");
         let body = &flush[start..];
         let body = &body[..body.find("pub(crate) async fn owned_cut_answer").expect("end")];
-        let gate = body.find("snapshot_owner::cut_may_write(").expect("no cut_may_write gate");
-        let step = body.find("step(cut, obs, may_write)").expect("the plan is not stepped with the gate");
-        assert!(gate < step, "the gate is read before the plan is stepped");
+        let mint = body.find(".hold().for_cut(owner.map(|_| started))").expect("the hold does not carry the issue time");
+        let steps: Vec<usize> = body.match_indices("step(cut, obs,").map(|(at, _)| at).collect();
+        assert!(!steps.is_empty(), "the plan is not stepped");
+        for at in steps {
+            assert!(mint < at, "the hold carries the issue time before the plan is stepped");
+            assert!(body[at..].starts_with("step(cut, obs, hold.may_write())"), "a step without the gate");
+        }
+        let hold = include_str!("block/cut_hold.rs");
+        let may = &hold[hold.find("fn may_write(").expect("may_write")..];
+        assert!(may[..may.find("\n    }\n").expect("end")].contains("cut_may_write(start.elapsed().as_secs(), OWNED_CUT_REQUEST_BOUND_SECS)"), "the hold's answer is the kernel's");
+        let store = include_str!("block/content_store.rs");
+        for (sink, check, send) in [
+            ("async fn put_json_guarded_for(", "check_cut(hold)?;", ".put_opts("),
+            ("pub async fn put_snapshot(", "check_cut(_hold)?;", ".put_opts("),
+            ("async fn put_empty_marker(", "check_cut(_hold)?;", ".put("),
+        ] {
+            let f = &store[store.find(sink).unwrap_or_else(|| panic!("no {sink}"))..];
+            let sent = f.find(send).unwrap_or_else(|| panic!("{sink} sends nothing"));
+            let checked = f[..sent].rfind(check).unwrap_or_else(|| panic!("{sink} sends without asking the hold"));
+            assert!(!f[checked..sent].contains(".await"), "{sink} waits between the check and the send");
+        }
         for (write, arm) in [("put_cut_marker(", "Next::PutMarker {"), ("put_cut_manifest(", "Next::PutSnapshot {")] {
             let w = body.find(write).unwrap_or_else(|| panic!("no {write}"));
             let at = body[..w].rfind("Next::").unwrap_or_else(|| panic!("no plan arm before {write}"));
