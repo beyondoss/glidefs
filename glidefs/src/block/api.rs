@@ -1318,14 +1318,18 @@ where
 
     let response = match (method.clone(), path_parts.as_slice()) {
         // GET /api/heads?pool=&node= - the heads of a pool that `node` (a u64 node id) holds. One LIST of the pool's head store and one GET per
-        // head, no index (T4.14 r17). Reads only; a store failure is 503 `retry_later`, never a short answer.
+        // head, no index (T4.14 r17); with `&name=`, that one head and no LIST. Reads only; a store failure is 503 `retry_later`, never a short answer.
         (Method::GET, ["api", "heads"]) => {
             let q = record_query(&uri);
             let node = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "node").and_then(|(_, v)| v.parse::<u64>().ok());
+            let only = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned());
+            if let Some(Err(e)) = only.as_deref().map(crate::block::router::validate_export_name) {
+                return error_response(StatusCode::BAD_REQUEST, &e.to_string());
+            }
             match (q.pool.as_deref().filter(|p| valid_pool(p)), node) {
                 (None, _) => error_response(StatusCode::BAD_REQUEST, "missing_pool: GET /api/heads takes ?pool=<pool>&node=<node_id>"),
                 (_, None) => error_response(StatusCode::BAD_REQUEST, "missing_node: GET /api/heads takes ?pool=<pool>&node=<node_id> (decimal u64)"),
-                (Some(pool), Some(node)) => match router.heads_held_by(pool, node).await {
+                (Some(pool), Some(node)) => match router.heads_held_by(pool, node, only.as_deref()).await {
                     Ok(rows) => json_response(
                         StatusCode::OK,
                         &HeadsResponse {
@@ -1492,7 +1496,7 @@ where
             let from = match FromRef::parse(put_req.from.as_deref()) {
                 Ok(f) => f,
                 Err(e) => {
-                    return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string()));
+                    return error_response(StatusCode::BAD_REQUEST, &e.to_string());
                 }
             };
 

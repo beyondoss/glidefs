@@ -894,6 +894,9 @@ const CACHE_REF_WAIT_POLL: Duration = Duration::from_millis(50);
 /// Exports whose figures one list reads from the store at a time.
 const LIST_READS: usize = 16;
 
+/// Heads one `GET /api/heads` reads at a time. One after the other, the homelab's pool took 42 s.
+const HEAD_READS: usize = 64;
+
 /// Superblock offset in bytes (always 1024 for ext4).
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 
@@ -4991,19 +4994,36 @@ impl ExportRouter {
     }
 
     /// Every head in `pool` whose holder is `node` (the high half of `head.holder`): the listing of the head store plus one GET per head (T4.14
-    /// r17), no index. A head that vanishes between the listing and its read is skipped (it was purged: not held). A store failure is an error.
-    pub async fn heads_held_by(&self, pool: &str, node: u64) -> Result<Vec<HeldHead>, RouterError> {
+    /// r17), no index, `HEAD_READS` at a time: a pool holds the heads of every node. `only` asks for one name, and reads that head alone. A head
+    /// that vanishes between the listing and its read is skipped (it was purged: not held). A store failure is an error.
+    pub async fn heads_held_by(&self, pool: &str, node: u64, only: Option<&str>) -> Result<Vec<HeldHead>, RouterError> {
+        use futures::TryStreamExt;
         let heads = self.content_store_for_prefix(pool).heads().map_err(|e| RouterError::Manifest(format!("head store: {e}")))?;
         let map = |e: crate::head::Error| RouterError::Manifest(format!("head store: {e}"));
-        let mut out = Vec::new();
-        for name in heads.names().await.map_err(map)? {
-            let Some(r) = heads.read(&name).await.map_err(map)? else { continue };
-            let h = r.head();
-            if (h.holder >> 64) as u64 == node {
-                out.push(HeldHead { name, inc: h.inc, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: !r.never_written(), rollbacks: h.rollbacks });
-            }
-        }
-        Ok(out)
+        let names = match only {
+            Some(name) => vec![name.to_string()],
+            None => heads.names().await.map_err(map)?,
+        };
+        let heads = &heads;
+        let held = futures::stream::iter(names)
+            .map(|name| async move {
+                let Some(r) = heads.read(&name).await.map_err(map)? else { return Ok(None) };
+                let h = r.head();
+                Ok::<_, RouterError>(((h.holder >> 64) as u64 == node).then(|| HeldHead {
+                    name,
+                    inc: h.inc,
+                    ver: h.ver,
+                    life: h.life,
+                    holder: h.holder,
+                    class: h.class,
+                    written: !r.never_written(),
+                    rollbacks: h.rollbacks,
+                }))
+            })
+            .buffered(HEAD_READS)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(held.into_iter().flatten().collect())
     }
 
     /// Accept a cache loss (bug 22, the operator's override): the volume `name` of `pool`, not attached here, has a writer mark whose acknowledged writes
