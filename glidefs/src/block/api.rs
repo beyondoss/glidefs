@@ -6131,8 +6131,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let router = create_test_router_on(&temp, store.clone()).await;
-        let created = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
-        assert_eq!(created.status(), StatusCode::CREATED);
+        router.create_export(blank_config(), false, None, None).await.unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let issued = now - 1000 * (glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS as i64 + 1);
         let held = serde_json::json!({"owner": "cap-old", "issued_at_ms": issued}).to_string();
