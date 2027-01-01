@@ -276,11 +276,11 @@ impl Net {
         };
         // As Linux: dropped without a word, and the client sends it again after 1 s, 2 s, 4 s and so on, `tcp_syn_retries` times.
         if self.backlog_full(listener) {
-            let wait = 1_000_000_000 << again;
+            let at = c.now() + (1_000_000_000u64 << again);
             if again == SYN_RETRIES {
-                self.put(c, c.now() + wait, Packet::Rst { to: from, errno: libc::ETIMEDOUT });
+                self.put(c, at, Packet::Rst { to: from, errno: libc::ETIMEDOUT });
             } else {
-                self.put(c, c.now() + wait, Packet::Syn { from, to, again: again + 1 });
+                self.put(c, at, Packet::Syn { from, to, again: again + 1 });
             }
             return;
         }
