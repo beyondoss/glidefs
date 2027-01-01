@@ -5806,7 +5806,7 @@ fn cut_hold_structure() {
     let body = &body[..end];
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("snapshot_owned has no {needle}"));
     let lock = at("flush_lock.lock().await");
-    let mint = at(".hold()");
+    let mint = at(".hold().for_cut(owner.map(|_| started))");
     let check = at("owned_cut_view(&hold");
     let flush_pass = at("flush_until_no_skips(&hold");
     let marker = at("put_cut_marker(&hold");
