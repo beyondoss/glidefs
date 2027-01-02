@@ -407,6 +407,19 @@ pub(crate) unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, tim
     errno_result(sys(libc::SYS_utimensat, [i64::from(dirfd), seen.ptr() as i64, times as i64, i64::from(flags), 0, 0])) as c_int
 }
 
+/// A symlink the run made is a new file, whatever number the filesystem gave it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn symlinkat(target: *const c_char, dirfd: c_int, path: *const c_char) -> c_int {
+    let seen = seen_or!(dirfd, path, How::change(false), -1);
+    // SAFETY: the caller's C string, as libc's contract.
+    let name = unsafe { CStr::from_ptr(seen.ptr()) };
+    let r = sys(libc::SYS_symlinkat, [target as i64, i64::from(dirfd), seen.ptr() as i64, 0, 0, 0]);
+    if r == 0 {
+        enter(|_| made(dirfd, name, libc::AT_SYMLINK_NOFOLLOW));
+    }
+    errno_result(r) as c_int
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn mknodat(dirfd: c_int, path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
     let seen = seen_or!(dirfd, path, How::change(false), -1);
@@ -566,14 +579,14 @@ macro_rules! unrooted_only {
             std::hint::black_box([
                 $($name as *const ()),*,
                 access as *const (), chmod as *const (), chown as *const (), lchown as *const (), fchownat as *const (),
-                utimensat as *const (), mknod as *const (), mknodat as *const (), readlink as *const (), realpath as *const (),
+                utimensat as *const (), mknod as *const (), mknodat as *const (), symlinkat as *const (), readlink as *const (), realpath as *const (),
                 inotify_add_watch as *const (),
             ]);
         }
     };
 }
 
-unrooted_only!(faccessat eaccess euidaccess fchmodat readlinkat symlinkat truncate truncate64 creat creat64 mkfifo mkfifoat utime utimes lutimes
+unrooted_only!(faccessat eaccess euidaccess fchmodat readlinkat truncate truncate64 creat creat64 mkfifo mkfifoat utime utimes lutimes
     futimesat statfs statfs64 getxattr lgetxattr listxattr llistxattr removexattr lremovexattr scandir scandir64 ftw nftw mkstemp mkstemp64 mkostemp
     mkostemps mkstemps mkdtemp freopen freopen64 remove pathconf canonicalize_file_name __open_2 __open64_2 __openat_2
     __openat64_2 __realpath_chk __readlink_chk name_to_handle_at acct);

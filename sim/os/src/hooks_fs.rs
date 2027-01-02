@@ -1289,7 +1289,9 @@ fn name_to_handle(a: [i64; 6]) -> c_int {
         enter(|c| {
             // SAFETY: the caller's C string.
             let path = unsafe { CStr::from_ptr(a[1] as *const c_char) };
-            let st = real_stat(a[0] as c_int, path, a[4] as c_int & libc::AT_EMPTY_PATH).expect("the file just named");
+            // `name_to_handle_at` follows a link only when told to; `fstatat` unless told not to.
+            let follow = if a[4] as c_int & libc::AT_SYMLINK_FOLLOW != 0 { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+            let st = real_stat(a[0] as c_int, path, a[4] as c_int & libc::AT_EMPTY_PATH | follow).expect("the file just named");
             // SAFETY: the caller's handle, which the call filled: a header and `bytes` of handle.
             unsafe {
                 let h = a[2] as *mut Handle;
